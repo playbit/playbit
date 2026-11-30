@@ -49,8 +49,12 @@ impl Render for Control {
                 && self.focus.is_focused(window),
             pressed: !self.disabled && (self.press.active() || self.popup_open),
         };
-        let surface = self.render_surface(&appearance, window);
-        let mut root = self.render_root(surface, &appearance, window);
+        let mut root = if matches!(self.kind, Kind::Link(_)) {
+            self.render_link(&appearance, window)
+        } else {
+            let surface = self.render_surface(&appearance, window);
+            self.render_root(surface, &appearance, window)
+        };
         if !self.disabled {
             root = self.pointer_handlers(root, cx);
             root = self.keyboard_handlers(root, cx);
@@ -62,8 +66,9 @@ impl Render for Control {
             gpui::canvas(
                 move |bounds, window, cx| {
                     if let Some(entity) = entity.upgrade() {
-                        entity
-                            .update(cx, |this, cx| this.publish_accessibility(bounds, window, cx));
+                        entity.update(cx, |this, cx| {
+                            this.publish_accessibility(bounds, true, window, cx)
+                        });
                     }
                 },
                 |_, _, _, _| {},
@@ -75,6 +80,22 @@ impl Render for Control {
 }
 
 impl Control {
+    /// AppKit draws and exposes the titlebar button to accessibility. Keep its
+    /// place in GPUI's Tab order and reuse its ordinary press/release handling.
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    pub(crate) fn titlebar_keyboard_target(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.observe_focus(window, cx);
+        self.clear_native_tooltip(window);
+        self.cancel_pointer_press(cx);
+        let target =
+            div().id("titlebar-button-keyboard").absolute().size_0().track_focus(&self.focus);
+        if self.disabled { target } else { self.keyboard_handlers(target, cx) }
+    }
+
     pub(super) fn color(&self, role: Role) -> gpui::Hsla {
         rgba(self.theme.color(role).0).into()
     }
@@ -116,6 +137,7 @@ impl Control {
 
     fn background(&self, pressed: bool) -> gpui::Hsla {
         match self.kind {
+            Kind::Link(_) => gpui::transparent_black(),
             Kind::Checkbox(_) => {
                 if self.disabled {
                     self.color(Role::ControlBackground).alpha(0.1)
@@ -386,11 +408,14 @@ impl Control {
 
     fn popup_surface(&self, surface: gpui::Div, appearance: &Appearance) -> gpui::Div {
         let sp = |logical| appearance.pixels(logical);
+        let compact_identity =
+            self.popup_context.as_ref().is_some_and(|context| context.abbreviate);
         surface
             .h(sp(24.))
             .min_w(sp(86.))
-            .px(sp(12.))
-            .gap(sp(6.))
+            .pl(sp(if compact_identity { 10. } else { 12. }))
+            .pr(sp(if compact_identity { 6. } else { 12. }))
+            .gap(sp(if compact_identity { 2. } else { 6. }))
             .flex()
             .items_center()
             .font_weight(gpui::FontWeight::MEDIUM)
@@ -419,18 +444,24 @@ impl Control {
             .when_some(
                 self.popup_context.as_ref().filter(|context| !context.detail.is_empty()),
                 |v, context| {
+                    let detail = if context.abbreviate {
+                        context.detail.get(..6).unwrap_or(&context.detail).to_owned().into()
+                    } else {
+                        context.detail.clone()
+                    };
                     v.child(
                         typography::tabular_numerals(div())
                             .debug_selector(|| "popup-context-detail".into())
                             .min_w_0()
                             .max_w(gpui::relative(0.4))
                             .text_ellipsis()
+                            .when(compact_identity, |detail| detail.text_size(sp(10.)))
                             .text_color(self.color(Role::Text).alpha(if self.disabled {
                                 0.2
                             } else {
                                 0.4
                             }))
-                            .child(context.detail.clone()),
+                            .child(detail),
                     )
                 },
             )
@@ -703,6 +734,22 @@ impl Control {
         }
     }
 
+    fn render_link(&self, appearance: &Appearance, window: &Window) -> gpui::Stateful<gpui::Div> {
+        let text = self.color(Role::Text);
+        let mut link = div().id("link").relative().flex().track_focus(&self.focus);
+        link.style().align_self = Some(gpui::AlignSelf::FlexStart);
+        *link.text_style() = Some(label_style(window));
+        link.line_height(appearance.pixels(12.))
+            .whitespace_nowrap()
+            .text_color(text.alpha(0.4))
+            .when(!self.disabled, |link| {
+                link.cursor_pointer().when(self.press.hovered || appearance.focused, |link| {
+                    link.text_color(text).underline()
+                })
+            })
+            .child(format!("{} →", self.label))
+    }
+
     fn render_root(
         &self,
         surface: gpui::Div,
@@ -723,7 +770,7 @@ impl Control {
                 } else if self.navigation.is_some() {
                     32.
                 } else {
-                    24.
+                    STANDARD_HEIGHT
                 },
                 |(_, height)| height,
             )))
@@ -817,7 +864,11 @@ impl Control {
                 }
                 cx.notify();
             }
-            if this.press.pointer || this.copy_value.is_some() || this.sidebar_icon.is_some() {
+            if this.press.pointer
+                || this.copy_value.is_some()
+                || this.sidebar_icon.is_some()
+                || matches!(this.kind, Kind::Link(_))
+            {
                 cx.notify();
             }
         }))
@@ -935,9 +986,13 @@ impl Control {
         let mut node = Node::new(match self.kind {
             Kind::Checkbox(_) => Role::CheckBox,
             Kind::Button(_) => Role::Button,
+            Kind::Link(_) => Role::Link,
             Kind::Popup => Role::ComboBox,
         });
         node.set_label(self.accessibility_label.as_ref().unwrap_or(&self.label).to_string());
+        if let Kind::Link(url) = self.kind {
+            node.set_url(url);
+        }
         match &self.session_name {
             Some(SessionName::Loading(_)) => {
                 node.set_description("Loading app information".to_owned())
@@ -994,6 +1049,9 @@ impl Control {
         } else {
             node.add_action(Action::Click);
             node.add_action(Action::Focus);
+            if self.can_scroll_into_view() {
+                node.add_action(Action::ScrollIntoView);
+            }
         }
         node
     }
@@ -1019,15 +1077,22 @@ impl Control {
         }
     }
 
-    fn publish_accessibility(
+    pub(in crate::ui::desktop) fn publish_accessibility(
         &mut self,
         bounds: Bounds<Pixels>,
+        mounted: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use gpui::accesskit::NodeId;
-        self.bounds = Some(bounds);
-        let node = self.accessibility_node(bounds);
+        self.bounds = mounted.then_some(bounds);
+        // Keep offscreen rows discoverable without giving them a hit target
+        // outside the scroll viewport. Reveal uses the actual row geometry.
+        let node = self.accessibility_node(if mounted {
+            bounds
+        } else {
+            Bounds::new(bounds.origin, Default::default())
+        });
         let focused = !self.disabled && self.focus.is_focused(window);
         if std::mem::take(&mut self.accessibility_scroll) {
             window.request_autoscroll(bounds.dilate(zoom::pixels(window, 8.)));
@@ -1064,8 +1129,16 @@ impl Control {
                 self.accessibility_scroll = true;
                 cx.notify();
             }
+            Action::ScrollIntoView if self.can_scroll_into_view() => {
+                self.accessibility_scroll = true;
+                cx.notify();
+            }
             _ => {}
         }
+    }
+
+    fn can_scroll_into_view(&self) -> bool {
+        matches!(self.kind, Kind::Checkbox(_)) || self.navigation.is_some()
     }
 }
 
@@ -1080,7 +1153,7 @@ mod tests {
         cx.update(zoom::install);
         for scale in [10_000, 20_000] {
             cx.update(|cx| zoom::set_scale(scale, cx).expect("supported scale"));
-            for presentation in 0..3 {
+            for presentation in 0..4 {
                 let window = cx.add_window(|window, cx| {
                     zoom::apply(window, cx);
                     let mut control = Control::new(
@@ -1098,6 +1171,9 @@ mod tests {
                     match presentation {
                         1 => control.set_popup_context(Some("permission-person-popup"), DETAIL, cx),
                         2 => control.set_popup_context(None, "", cx),
+                        3 => {
+                            control.set_popup_identity(Some("permission-person-popup"), DETAIL, cx)
+                        }
                         _ => {}
                     }
                     control
@@ -1108,7 +1184,10 @@ mod tests {
                         let node = control.accessibility_node(Bounds::default());
                         assert_eq!(node.role(), gpui::accesskit::Role::ComboBox);
                         assert_eq!(node.label(), Some(control.label.as_ref()));
-                        assert_eq!(node.description(), (presentation == 1).then_some(DETAIL));
+                        assert_eq!(
+                            node.description(),
+                            matches!(presentation, 1 | 3).then_some(DETAIL)
+                        );
                     })
                     .expect("popup identity");
                 let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -1133,7 +1212,7 @@ mod tests {
                 );
                 assert_eq!(glyph.size.height, px(16. * factor));
                 assert_eq!(glyph.left(), slot.left());
-                if presentation == 1 {
+                if matches!(presentation, 1 | 3) {
                     let icon = visual.debug_bounds("popup-context-icon").expect("subject glyph");
                     let icon_slot =
                         visual.debug_bounds("popup-context-icon-slot").expect("subject slot");

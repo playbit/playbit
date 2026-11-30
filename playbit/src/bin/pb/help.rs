@@ -83,7 +83,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         usage: "pb init [PATH] [--name NAME] [--app-id ID] [--lang rust|ocaml]",
-        description: "Create a Rust or OCaml project in an empty directory, or initialize an existing Playbit source project for the signed-in publisher. Existing source files and data are retained. App IDs default from the directory name; --app-id chooses an exact ID. Interrupted scaffolding resumes from .pb-init.json using its original profile. The default World root derives from the publisher and app ID, with no root identity saved in source.",
+        description: "Create a Rust or OCaml project in a directory empty apart from an optional .git entry, or initialize an existing Playbit source project for the signed-in publisher. Git setup uses an existing repository in the project or a parent directory. Existing source files and data are retained. App IDs default from the directory name; --app-id chooses an exact ID. Interrupted scaffolding resumes from .pb-init.json using its original profile. The default World root derives from the publisher and app ID, with no root identity saved in source.",
         command: &["init"],
         core: true,
     },
@@ -151,6 +151,12 @@ const COMMANDS: &[Command] = &[
         usage: "pb app delete PUBLISHER/APP-ID",
         description: "Delete a disabled app publication without deleting volumes or retained sessions.",
         command: &["app", "delete"],
+        core: false,
+    },
+    Command {
+        usage: "pb app set-notes PUBLISHER/APP-ID BUILD-ID --notes TEXT",
+        description: "Edit a published build’s release notes as its publisher. Use an empty string to clear them.",
+        command: &["app", "set-notes"],
         core: false,
     },
     Command {
@@ -382,8 +388,8 @@ const COMMANDS: &[Command] = &[
         core: false,
     },
     Command {
-        usage: "pb input SESSION click TARGET [--instance ID]\npb input SESSION submit TARGET TEXT [--instance ID]\npb input SESSION key TARGET KEY down|up [--instance ID]\npb input SESSION pointer TARGET move|down|up|cancel X Y [none|primary] [--instance ID]",
-        description: "Admit one input to the selected GUI owner. Canvas keys: left, right, up, down, space. Pointer X and Y are logical canvas-local coordinates; a down defaults to primary, other phases to none. A move with primary drags. A lost reply never repeats input.",
+        usage: "pb input SESSION click TARGET [--instance ID]\npb input SESSION submit TARGET TEXT [--instance ID]\npb input SESSION key [TARGET] KEY down|up [--instance ID]\npb input SESSION pointer TARGET move|down|up|cancel X Y [none|primary] [--instance ID]",
+        description: "Admit one input to the selected GUI owner. Use a Playbit key name for window input. An explicit canvas target accepts left, right, up, down, or space. Pointer X and Y are logical canvas-local coordinates; a down defaults to primary, other phases to none. A move with primary drags. A lost reply never repeats input.",
         command: &["input"],
         core: false,
     },
@@ -398,6 +404,7 @@ pub(super) fn render(args: &[String]) -> Option<String> {
     let mut output = String::new();
 
     match args {
+        ["app", "set-notes", _, _, "--notes", _] => return None,
         [] | ["help"] | ["--help"] => {
             COMMANDS.iter().filter(|c| c.core).for_each(|c| c.add_to_output(&mut output));
             output.push_str("Run again with --help-all for a complete list\n");

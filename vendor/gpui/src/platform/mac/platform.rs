@@ -155,6 +155,10 @@ unsafe fn build_classes() {
                 sel!(onKeyboardLayoutChange:),
                 on_keyboard_layout_change as extern "C" fn(&mut Object, Sel, id),
             );
+            decl.add_method(
+                sel!(onScrollbarStyleChange:),
+                on_scrollbar_style_change as extern "C" fn(&mut Object, Sel, id),
+            );
 
             decl.register()
         }
@@ -175,6 +179,7 @@ pub(crate) struct MacPlatformState {
     metadata_pasteboard_type: id,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
+    on_scrollbar_style_change: Option<Box<dyn FnMut()>>,
     quit: Option<Box<dyn FnMut()>>,
     quit_requested: Option<Box<dyn FnMut()>>,
     quit_pending: bool,
@@ -237,6 +242,7 @@ impl MacPlatform {
             finish_launching: None,
             dock_menu: None,
             on_keyboard_layout_change: None,
+            on_scrollbar_style_change: None,
             menus: None,
             keyboard_mapper,
         }))
@@ -1059,6 +1065,10 @@ impl Platform for MacPlatform {
         }
     }
 
+    fn on_scrollbar_style_change(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().on_scrollbar_style_change = Some(callback);
+    }
+
     fn write_to_clipboard(&self, item: ClipboardItem) {
         use crate::ClipboardEntry;
 
@@ -1128,23 +1138,30 @@ impl Platform for MacPlatform {
         }
     }
 
-    fn read_text_from_clipboard(&self, max_bytes: usize) -> Option<String> {
+    fn read_text_from_clipboard(
+        &self,
+        max_bytes: usize,
+    ) -> Result<Option<String>, crate::ClipboardTextTooLong> {
         let state = self.0.lock();
         unsafe {
             let types = state.pasteboard.types();
             let has_text: bool = msg_send![types, containsObject: NSPasteboardTypeString];
             if !has_text {
-                return None;
+                return Ok(None);
             }
             let data = state.pasteboard.dataForType(NSPasteboardTypeString);
-            if data == nil || data.length() as usize > max_bytes {
-                return None;
+            if data == nil {
+                return Ok(None);
             }
-            if data.length() == 0 {
-                return Some(String::new());
+            let len = data.length() as usize;
+            if len > max_bytes {
+                return Err(crate::ClipboardTextTooLong);
             }
-            let bytes = slice::from_raw_parts(data.bytes() as *const u8, data.length() as usize);
-            str::from_utf8(bytes).ok().map(str::to_owned)
+            if len == 0 {
+                return Ok(Some(String::new()));
+            }
+            let bytes = slice::from_raw_parts(data.bytes() as *const u8, len);
+            Ok(str::from_utf8(bytes).ok().map(str::to_owned))
         }
     }
 
@@ -1440,6 +1457,12 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
             name: name
             object: nil
         ];
+        let name = ns_string("NSPreferredScrollerStyleDidChangeNotification");
+        let _: () = msg_send![notification_center, addObserver: this as id
+            selector: sel!(onScrollbarStyleChange:)
+            name: name
+            object: nil
+        ];
 
         let platform = get_mac_platform(this);
         let callback = platform.0.lock().finish_launching.take();
@@ -1523,6 +1546,15 @@ extern "C" fn on_keyboard_layout_change(this: &mut Object, _: Sel, _: id) {
         drop(lock);
         callback();
         platform.0.lock().on_keyboard_layout_change.get_or_insert(callback);
+    }
+}
+
+extern "C" fn on_scrollbar_style_change(this: &mut Object, _: Sel, _: id) {
+    let platform = unsafe { get_mac_platform(this) };
+    let callback = platform.0.lock().on_scrollbar_style_change.take();
+    if let Some(mut callback) = callback {
+        callback();
+        platform.0.lock().on_scrollbar_style_change.get_or_insert(callback);
     }
 }
 
@@ -1891,14 +1923,14 @@ mod tests {
     fn test_text_clipboard_bounds_and_image_only_contents() {
         // Use a private pasteboard; never change the user's clipboard.
         let platform = build_platform();
-        assert_eq!(platform.read_text_from_clipboard(8), None);
+        assert_eq!(platform.read_text_from_clipboard(8), Ok(None));
         platform.write_to_clipboard(ClipboardItem::new_string("🚀🚀".into()));
-        assert_eq!(platform.read_text_from_clipboard(7), None);
-        assert_eq!(platform.read_text_from_clipboard(8).as_deref(), Some("🚀🚀"));
+        assert_eq!(platform.read_text_from_clipboard(7), Err(crate::ClipboardTextTooLong));
+        assert_eq!(platform.read_text_from_clipboard(8), Ok(Some("🚀🚀".into())));
         platform.write_to_clipboard(ClipboardItem::new_string(String::new()));
-        assert_eq!(platform.read_text_from_clipboard(0), Some(String::new()));
+        assert_eq!(platform.read_text_from_clipboard(0), Ok(Some(String::new())));
         platform.write_to_clipboard(ClipboardItem::new_image(&Image::empty()));
-        assert_eq!(platform.read_text_from_clipboard(8), None);
+        assert_eq!(platform.read_text_from_clipboard(8), Ok(None));
     }
 
     fn build_platform() -> MacPlatform {

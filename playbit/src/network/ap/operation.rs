@@ -5,15 +5,120 @@
 //! payloads before service admission. It does not confer authorization. The base58, hex-payload
 //! and base64 scans are data-plane loops bounded by their validated lengths.
 
+use crate::store::Id;
 use serde::{Deserialize, Serialize};
 
 mod denial;
 pub use denial::{MAX_DENIAL_BYTES, ServiceDenial};
 
 pub const SERVICE_DESTINATION: &[u8] = b"service";
+pub(crate) const MAX_APP_NOTES_BYTES: usize = 32 * 1024;
+#[cfg(feature = "network")]
+pub(crate) const APP_BUILD_PAGE_BYTES: usize = 128 * 1024;
 pub const BUILD_DISPLAY_LIMIT: usize = 132 * 1024;
+/// At most one inspector page, including its owner row.
+pub const ACCOUNT_DISPLAY_NAMES_MAX: usize = 17;
+pub const ACCOUNT_DISPLAY_NAMES_RESPONSE_BYTES: usize = 24 * 1024;
 /// Decoded bound of a registered invitation envelope; the store seals within it.
 pub const INVITATION_ENVELOPE_LIMIT: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeInvitationOffer {
+    pub share_key_with_service: bool,
+    /// Recipient-encrypted descriptor and volume credentials. AP never opens it.
+    pub envelope: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeInvitationItem {
+    pub volume: Id,
+    pub owner: Id,
+    pub owner_name: Option<String>,
+    pub clock: u64,
+    pub share_key_with_service: bool,
+    pub envelope: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VolumeInvitationEvent {
+    Upsert { item: VolumeInvitationItem },
+    Remove { volume: Id, clock: u64 },
+    KeyReady,
+    PeerAvailable { volume: Id },
+    Ready,
+    Gap,
+}
+
+pub fn volume_invitation_key_message(account: Id, public_key: &[u8; 32]) -> Vec<u8> {
+    let mut bytes = b"app.playbit.volume-invitation.key.v1\0".to_vec();
+    bytes.extend_from_slice(account.as_bytes());
+    bytes.extend_from_slice(public_key);
+    bytes
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "app-host", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct AccountDisplayName {
+    pub account_id: crate::store::Id,
+    pub display_name: String,
+}
+
+pub(crate) fn validate_display_name_ids(ids: &[crate::store::Id]) -> Result<(), &'static str> {
+    if ids.is_empty() || ids.len() > ACCOUNT_DISPLAY_NAMES_MAX {
+        return Err("invalid account display-name batch size");
+    }
+    if ids.iter().enumerate().any(|(index, id)| ids[..index].contains(id)) {
+        return Err("duplicate account ID in display-name batch");
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub(super) struct DisplayNameIds(
+    #[serde(deserialize_with = "deserialize_display_name_ids")] pub(super) Vec<crate::store::Id>,
+);
+
+fn deserialize_display_name_ids<'de, D>(deserializer: D) -> Result<Vec<crate::store::Id>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{DeserializeSeed, Error, SeqAccess, Visitor};
+
+    struct AccountIds;
+    struct Excess;
+
+    impl<'de> DeserializeSeed<'de> for Excess {
+        type Value = ();
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+            Err(D::Error::custom("invalid account display-name batch size"))
+        }
+    }
+
+    impl<'de> Visitor<'de> for AccountIds {
+        type Value = Vec<crate::store::Id>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {ACCOUNT_DISPLAY_NAMES_MAX} account IDs")
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut sequence: S) -> Result<Self::Value, S::Error> {
+            let mut ids = Vec::new();
+            for _ in 0..ACCOUNT_DISPLAY_NAMES_MAX {
+                let Some(id) = sequence.next_element()? else { return Ok(ids) };
+                ids.push(id);
+            }
+            sequence.next_element_seed(Excess)?;
+            Ok(ids)
+        }
+    }
+
+    deserializer.deserialize_seq(AccountIds)
+}
 
 /// The account replica orders concurrent writes by clock, then by the original
 /// envelope bytes. Use the same order for its service-readable name projection.
@@ -113,6 +218,11 @@ pub fn app_update_channel(app: &crate::package::AppIdentity) -> Result<[u8; 32],
     app.update_channel_id()
 }
 
+/// Public publication-history address. Note edits wake readers of the app overview.
+pub fn app_history_channel(app: &crate::package::AppIdentity) -> Result<[u8; 32], &'static str> {
+    Ok(blake3::derive_key("app.playbit.app-history.v1", &app.update_channel_id()?))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServiceRequest {
@@ -151,6 +261,51 @@ pub enum ServiceRequest {
         operation_id: String,
         volume_id: String,
         email: String,
+    },
+    RegisterVolumeInvitationKey {
+        operation_id: String,
+        public_key: [u8; 32],
+        signature: Vec<u8>,
+    },
+    GetVolumeInvitationKey {
+        operation_id: String,
+        volume: Id,
+        recipient: Id,
+    },
+    PutVolumeInvitationPolicy {
+        operation_id: String,
+        volume: Id,
+        clock: u64,
+        recipients: Vec<Id>,
+    },
+    PutVolumeInvitation {
+        operation_id: String,
+        volume: Id,
+        recipient: Id,
+        clock: u64,
+        invitation: Option<VolumeInvitationOffer>,
+    },
+    ListVolumeInvitationRecipients {
+        operation_id: String,
+        volume: Id,
+        after: Option<Id>,
+    },
+    WatchVolumeInvitations {
+        operation_id: String,
+    },
+    VolumePeerListen {
+        operation_id: String,
+        volume: Id,
+    },
+    VolumePeerSubscribe {
+        operation_id: String,
+        volume: Id,
+    },
+    VolumePeerRequest {
+        operation_id: String,
+        volume: Id,
+        database_id: crate::store::DatabaseId,
+        direction: SyncDirection,
     },
     RegisterVolume {
         operation_id: String,
@@ -228,6 +383,13 @@ pub enum ServiceRequest {
         enabled: bool,
         expected_revision: u64,
     },
+    SetAppBuildNotes {
+        operation_id: String,
+        app: crate::package::AppIdentity,
+        build_id: String,
+        notes: String,
+        expected_revision: u64,
+    },
     DeleteApp {
         operation_id: String,
         app: crate::package::AppIdentity,
@@ -291,6 +453,11 @@ pub enum ServiceRequest {
         record_key: String,
         clock: String,
         ciphertext: String,
+    },
+    GetAccountDisplayNames {
+        operation_id: String,
+        #[serde(deserialize_with = "deserialize_display_name_ids")]
+        account_ids: Vec<crate::store::Id>,
     },
     /// None uses direct account authority; Some requires session admission on
     /// this connection. Catalog maintenance requires the owner. Named backing
@@ -394,6 +561,19 @@ pub enum ServiceRequest {
     },
 }
 
+// fuzz: ap_codec
+fn validate_provider_push(token: &str, bundle: &str) -> Result<(), &'static str> {
+    if token.is_empty()
+        || token.len() > 256
+        || !token.len().is_multiple_of(2)
+        || !is_hex(token, token.len())
+        || !["playbit.engine", "playbit.engine.debug"].contains(&bundle)
+    {
+        return Err("invalid File Provider push registration");
+    }
+    Ok(())
+}
+
 impl ServiceRequest {
     pub fn operation_id(&self) -> &str {
         match self {
@@ -404,6 +584,15 @@ impl ServiceRequest {
             | Self::RegisterFileProviderAccountPush { operation_id, .. }
             | Self::InvalidateFileProviderAccountPush { operation_id, .. } => operation_id,
             Self::ResolveVolumeGrantee { operation_id, .. }
+            | Self::RegisterVolumeInvitationKey { operation_id, .. }
+            | Self::GetVolumeInvitationKey { operation_id, .. }
+            | Self::PutVolumeInvitationPolicy { operation_id, .. }
+            | Self::PutVolumeInvitation { operation_id, .. }
+            | Self::ListVolumeInvitationRecipients { operation_id, .. }
+            | Self::WatchVolumeInvitations { operation_id }
+            | Self::VolumePeerListen { operation_id, .. }
+            | Self::VolumePeerSubscribe { operation_id, .. }
+            | Self::VolumePeerRequest { operation_id, .. }
             | Self::RegisterVolume { operation_id, .. }
             | Self::RegisterSession { operation_id, .. }
             | Self::UploadBuild { operation_id, .. }
@@ -416,6 +605,7 @@ impl ServiceRequest {
             | Self::ListApps { operation_id, .. }
             | Self::ListAppBuilds { operation_id, .. }
             | Self::SetAppEnabled { operation_id, .. }
+            | Self::SetAppBuildNotes { operation_id, .. }
             | Self::DeleteApp { operation_id, .. }
             | Self::PublishApp { operation_id, .. }
             | Self::ResolveSession { operation_id, .. }
@@ -427,6 +617,7 @@ impl ServiceRequest {
             | Self::SubscribeAccount { operation_id }
             | Self::PublishAccount { operation_id }
             | Self::PutAccountDisplayName { operation_id, .. }
+            | Self::GetAccountDisplayNames { operation_id, .. }
             | Self::SyncDatabase { operation_id, .. }
             | Self::WorldReplica { operation_id, .. }
             | Self::SubscribeReplica { operation_id, .. }
@@ -448,6 +639,18 @@ impl ServiceRequest {
         self.validate_identity()?;
         self.validate_running_scope()?;
         match self {
+            Self::RegisterVolumeInvitationKey { .. }
+            | Self::PutVolumeInvitation { .. }
+            | Self::PutVolumeInvitationPolicy { .. } => self.validate_volume_invitation(),
+            Self::GetVolumeInvitationKey { .. }
+            | Self::ListVolumeInvitationRecipients { .. }
+            | Self::WatchVolumeInvitations { .. }
+            | Self::VolumePeerListen { .. }
+            | Self::VolumePeerSubscribe { .. }
+            | Self::VolumePeerRequest { .. } => Ok(()),
+            Self::GetAccountDisplayNames { account_ids, .. } => {
+                validate_display_name_ids(account_ids)
+            }
             Self::PutAccountDisplayName { name, record_key, clock, ciphertext, .. } => {
                 validate_id32(record_key, "invalid display name record key")?;
                 display_name_version(name, clock, ciphertext).map(|_| ())
@@ -457,23 +660,14 @@ impl ServiceRequest {
             | Self::RevokePublisherKey { .. } => self.validate_publisher(),
             Self::RegisterFileProviderAccountPush { token, bundle, .. }
             | Self::InvalidateFileProviderAccountPush { token, bundle, .. } => {
-                if token.is_empty()
-                    || token.len() > 256
-                    || token.len() % 2 != 0
-                    || !is_hex(token, token.len())
-                    || !["playbit.engine", "playbit.engine.debug"].contains(&bundle.as_str())
-                {
-                    return Err("invalid File Provider push registration");
-                }
-                Ok(())
+                validate_provider_push(token, bundle)
             }
-            Self::GetBuildIdentity { build_id, .. } => {
-                validate_id32(build_id, "invalid build identity")
-            }
-            Self::ListAppBuilds { .. }
+            Self::GetBuildIdentity { .. }
+            | Self::ListAppBuilds { .. }
             | Self::GetApp { .. }
             | Self::GetAppDisplay { .. }
             | Self::SetAppEnabled { .. }
+            | Self::SetAppBuildNotes { .. }
             | Self::DeleteApp { .. }
             | Self::PublishApp { .. } => self.validate_app(),
             Self::ListApps { .. } => self.validate_list_apps(),
@@ -508,6 +702,39 @@ impl ServiceRequest {
                 request.validate_scope(session_id, build_id, volume_id)
             }
             Self::UploadBuild { .. } => self.validate_upload_build(),
+        }
+    }
+
+    // fuzz: ap_codec
+    fn validate_volume_invitation(&self) -> Result<(), &'static str> {
+        match self {
+            Self::RegisterVolumeInvitationKey { public_key, signature, .. } => {
+                (*public_key != [0; 32] && signature.len() == 64)
+                    .then_some(())
+                    .ok_or("invalid volume invitation public key proof")
+            }
+            Self::PutVolumeInvitation { clock, invitation, .. } => {
+                if *clock == 0 {
+                    return Err("invalid volume invitation clock");
+                }
+                if let Some(offer) = invitation {
+                    canonical_base64url(&offer.envelope, INVITATION_ENVELOPE_LIMIT)
+                        .map_err(|_| "invalid volume invitation envelope")?;
+                }
+                Ok(())
+            }
+            Self::PutVolumeInvitationPolicy { clock, recipients, .. } => {
+                // Encoded once in an AP record, within the request and 400-KiB
+                // central item limits even at maximum canonical ID width.
+                if *clock == 0
+                    || recipients.len() > 12_000
+                    || recipients.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err("invalid volume invitation recipient policy");
+                }
+                Ok(())
+            }
+            _ => unreachable!("volume invitation validation has a volume invitation operation"),
         }
     }
 
@@ -586,9 +813,13 @@ impl ServiceRequest {
 
     fn validate_app(&self) -> Result<(), &'static str> {
         let app = match self {
+            Self::GetBuildIdentity { build_id, .. } => {
+                return validate_id32(build_id, "invalid build identity");
+            }
             Self::GetApp { app, .. }
             | Self::GetAppDisplay { app, .. }
             | Self::SetAppEnabled { app, .. }
+            | Self::SetAppBuildNotes { app, .. }
             | Self::DeleteApp { app, .. }
             | Self::PublishApp { app, .. }
             | Self::ListAppBuilds { app, .. } => app,
@@ -607,7 +838,8 @@ impl ServiceRequest {
         ) {
             return Err("invalid app revision");
         }
-        if let Self::PublishApp { build_id, notes, expected_revision, .. } = self
+        if let Self::PublishApp { build_id, notes, expected_revision, .. }
+        | Self::SetAppBuildNotes { build_id, notes, expected_revision, .. } = self
             && (!crate::identifier::valid(build_id, 32)
                 || !valid_app_notes(notes)
                 || *expected_revision == u64::MAX)
@@ -1000,6 +1232,8 @@ pub enum InvitationStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerEvent {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
     pub build_id: String,
     pub request_id: String,
     pub requester_account_id: String,
@@ -1015,7 +1249,7 @@ pub const SESSION_PROOF_DOMAIN: &[u8] = b"app.playbit.session.join.v1\0";
 
 /// Bound stored/returned JSON, including escapes, not just source string bytes.
 pub fn valid_app_notes(notes: &str) -> bool {
-    notes.len() <= 32768
+    notes.len() <= MAX_APP_NOTES_BYTES
         && notes
             .bytes()
             .try_fold(0usize, |size, byte| {
@@ -1024,7 +1258,7 @@ pub fn valid_app_notes(notes: &str) -> bool {
                     0..=31 => 6,
                     _ => 1,
                 };
-                (size + encoded <= 32768).then_some(size + encoded)
+                (size + encoded <= MAX_APP_NOTES_BYTES).then_some(size + encoded)
             })
             .is_some()
 }
@@ -1075,11 +1309,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publication_and_code_observers_have_distinct_stable_addresses() {
+        let app = crate::package::AppIdentity {
+            publisher: crate::store::Id::parse("NCX9PNbvZtwyXe5YjATFzi").unwrap(),
+            app_id: "test".into(),
+        };
+        assert_eq!(
+            crate::identifier::encode(&app_update_channel(&app).unwrap()),
+            "AdpCU7eSiVo4sGJGuCnGuVVno6qKwHvhoGcK66vCeYQK"
+        );
+        assert_eq!(
+            crate::identifier::encode(&app_history_channel(&app).unwrap()),
+            "2kWLDfhBr4cnUm6EGtBRrfxuuSgxYMwSGSWVkU3rmDR8"
+        );
+    }
+
+    #[test]
     fn every_operation_kind_validates_identity_and_round_trips() {
         // Exercise every wire operation with valid fields, then corrupt each identity.
         let fixtures: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("../../../tests/fixtures/ap-requests.json")).unwrap();
-        assert_eq!(fixtures.len(), 43);
+        assert_eq!(fixtures.len(), 54);
         for fixture in fixtures {
             let request: ServiceRequest = serde_json::from_value(fixture.clone()).unwrap();
             assert_eq!(request.validate(), Ok(()), "{}", fixture["op"]);
@@ -1197,6 +1447,18 @@ mod tests {
         assert!(!valid_app_notes(&"\n".repeat(16385)));
         assert!(!valid_app_notes(&"\u{0001}".repeat(5462)));
         let operation_id = crate::identifier::encode(&[0x11; 16]);
+        let app = crate::package::AppIdentity {
+            publisher: crate::store::Id::from_bytes([0x22; 16]),
+            app_id: "test".into(),
+        };
+        let edit = serde_json::json!({
+            "op": "set_app_build_notes", "operation_id": operation_id, "app": app,
+            "build_id": crate::identifier::encode(&[0x33; 32]), "expected_revision": 1,
+        });
+        assert!(
+            serde_json::from_value::<ServiceRequest>(edit).is_err(),
+            "clearing notes requires explicit text"
+        );
         for after in [None, Some("test.app".into())] {
             let request = ServiceRequest::ListApps { operation_id: operation_id.clone(), after };
             assert!(request.validate().is_ok());
@@ -1220,19 +1482,20 @@ mod tests {
             for request in [
                 ServiceRequest::SetAppEnabled {
                     operation_id: operation_id.clone(),
-                    app: crate::package::AppIdentity {
-                        publisher: crate::store::Id::from_bytes([0x22; 16]),
-                        app_id: "test".into(),
-                    },
+                    app: app.clone(),
                     enabled: false,
                     expected_revision: revision,
                 },
                 ServiceRequest::DeleteApp {
                     operation_id: operation_id.clone(),
-                    app: crate::package::AppIdentity {
-                        publisher: crate::store::Id::from_bytes([0x22; 16]),
-                        app_id: "test".into(),
-                    },
+                    app: app.clone(),
+                    expected_revision: revision,
+                },
+                ServiceRequest::SetAppBuildNotes {
+                    operation_id: operation_id.clone(),
+                    app: app.clone(),
+                    build_id: crate::identifier::encode(&[0x33; 32]),
+                    notes: String::new(),
                     expected_revision: revision,
                 },
             ] {

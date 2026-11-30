@@ -1,7 +1,7 @@
 //! App, session, logical scope and instance columns reuse native controls and Browser.
 use super::scrolling::vertical_viewport;
 use super::*;
-use crate::ui::desktop::zoom::length as ui;
+use crate::ui::desktop::zoom::{length as ui, scaled};
 
 impl Shell {
     pub(super) fn application_text(
@@ -229,26 +229,32 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        if !self.showing_application_path()
-            || self.inline_session_form(cx).is_some()
-            || self.personal.is_some()
-            || self.invitation.is_some() && !self.session_dialog_open(cx)
-        {
-            return None;
-        }
-        let app = self
-            .applications
-            .apps
-            .iter()
-            .find(|app| Some(&app.identity) == self.applications.selected.as_ref())?
-            .clone();
-        if self.sidebar_volumes && !app.can_open {
-            return None;
-        }
+        let browsing = self.showing_application_path()
+            && self.inline_session_form(cx).is_none()
+            && self.personal.is_none()
+            && (self.invitation.is_none() || self.session_dialog_open(cx));
+        let app = if browsing {
+            self.applications
+                .apps
+                .iter()
+                .find(|app| {
+                    Some(&app.identity) == self.applications.selected.as_ref()
+                        && (!self.sidebar_volumes || app.can_open)
+                })
+                .cloned()
+        } else {
+            None
+        };
         let selected = self.selected_session_id().map(str::to_owned);
+        let overview = !self.sidebar_volumes && selected.is_none() && !self.applications.root_open;
+        self.sync_application_details(
+            app.as_ref().filter(|_| overview).map(|app| (&app.identity, app.build.as_str())),
+            cx,
+        );
+        let app = app?;
         let busy = self.applications.action_busy
-            || self.applications.uncertain_app.as_ref() == Some(&app.identity)
-                && app.sessions.is_empty()
+            || self.applications.creating
+            || selected.is_none() && self.applications.creation_uncertain(&app.identity)
             || selected.as_ref().is_some_and(|id| self.launches.contains_key(id));
         let header = self
             .application_heading(
@@ -262,7 +268,8 @@ impl Shell {
             .when(!self.sidebar_volumes && app.can_open, |header| {
                 header.child(self.application_toggle(busy, cx))
             });
-        let mut sessions = list("application-sessions");
+        let row_height = scaled(window, 32.);
+        let mut session_rows = Vec::with_capacity(app.sessions.len() + app.invitations.len());
         for id in &app.sessions {
             let title = self.session_list_title(id, &app.sessions);
             let control = self.application_row(
@@ -302,7 +309,7 @@ impl Shell {
                     }));
                 });
             }
-            sessions = sessions.child(div().h(ui(32.)).child(control));
+            session_rows.push(control);
         }
         if !self.sidebar_volumes {
             for (session, root_name) in &app.invitations {
@@ -318,8 +325,25 @@ impl Shell {
                     false,
                     cx,
                 );
-                sessions = sessions.child(div().h(ui(32.)).child(control));
+                session_rows.push(control);
             }
+        }
+        let mut sessions = list("application-sessions");
+        if self.sidebar_volumes {
+            sessions =
+                sessions.children(session_rows.into_iter().map(|row| div().h(ui(32.)).child(row)));
+        } else if !session_rows.is_empty() {
+            sessions = sessions.child(controls::virtual_rows(session_rows, row_height, px(0.)));
+        } else if overview {
+            sessions = sessions.child(
+                self.application_text("application-no-sessions", "No sessions", cx)
+                    .h(ui(32.))
+                    .pl(ui(30.))
+                    .py(ui(6.))
+                    .text_size(ui(14.))
+                    .line_height(ui(20.))
+                    .text_color(rgba(0x00000066)),
+            );
         }
         if app.can_open {
             sessions =
@@ -357,6 +381,12 @@ impl Shell {
             .and_then(|id| self.applications.catalog.iter().find(|session| session.id == id))
             .cloned()
         else {
+            if overview {
+                let inspector = self.app_overview_inspector(&app, window, cx);
+                let upper =
+                    self.application_columns_viewport(content.child(column()).child(inspector), cx);
+                return Some(split_content(upper, self.app_release_notes(&app, window, cx)));
+            }
             return Some(self.application_columns_viewport(
                 content.child(div().flex_1().min_w_0().bg(rgb(0xececec))),
                 cx,
@@ -393,7 +423,7 @@ impl Shell {
             Vec::new()
         };
         if !self.sidebar_volumes {
-            instances = self.instance_rows(instances, &session, &owners, cx);
+            instances = self.instance_rows(instances, &session, &owners, row_height, cx);
             instances = instances.child(self.application_section(
                 "application-session-data",
                 "Session data",
@@ -447,16 +477,7 @@ impl Shell {
             .cloned();
         let inspector = self.application_inspector(&session, owner.as_ref(), window, cx);
         let upper = self.application_columns_viewport(content.child(inspector), cx);
-        Some(
-            div()
-                .h_full()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().h(ui(286.)).max_h(gpui::relative(0.8)).flex_none().flex().child(upper))
-                .child(self.application_log(cx)),
-        )
+        Some(split_content(upper, self.application_log(cx)))
     }
 
     fn session_list_title(&self, id: &str, siblings: &[String]) -> String {
@@ -511,9 +532,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<controls::Control> {
         let target = self.application_stop_target();
+        let label = if target.is_some() {
+            "Stop instance"
+        } else if self.selected_session_id().is_some() {
+            "Resume session"
+        } else {
+            "Start new session"
+        };
         let toggle = self.host_callback(
             if target.is_some() { "application-stop" } else { "application-play" },
-            if target.is_some() { "Stop instance" } else { "Open app" },
+            label,
             busy,
             |host, cx| host.toggle_application(cx),
             cx,
@@ -543,8 +571,10 @@ impl Shell {
         mut instances: gpui::Stateful<gpui::Div>,
         session: &Session,
         owners: &[LaunchOwner],
+        row_height: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let mut rows = Vec::with_capacity(owners.len());
         for (index, owner) in owners.iter().enumerate() {
             let id = owner.instance.id;
             let row = self.application_row(
@@ -573,9 +603,11 @@ impl Shell {
                     });
                 }));
             });
-            instances = instances.child(div().h(ui(32.)).child(row));
+            rows.push(row);
         }
-        if owners.is_empty() {
+        if !rows.is_empty() {
+            instances = instances.child(controls::virtual_rows(rows, row_height, px(0.)));
+        } else {
             let text = if let Some(error) = &self.applications.instance_error {
                 error.clone()
             } else if self.applications.refreshing {
@@ -595,13 +627,12 @@ impl Shell {
         instances
     }
 
-    pub(super) fn application_metadata(
+    pub(super) fn selectable_metadata_value(
         &mut self,
         key: &'static str,
-        label: &str,
         value: &str,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> Entity<text_editor::TextEditor> {
         let editor = self
             .applications
             .identifiers
@@ -609,6 +640,17 @@ impl Shell {
             .or_insert_with(|| cx.new(|cx| text_editor::TextEditor::new(value, cx).selectable_id()))
             .clone();
         editor.update(cx, |editor, cx| editor.acknowledge(None, value, cx));
+        editor
+    }
+
+    pub(super) fn application_metadata(
+        &mut self,
+        key: &'static str,
+        label: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let editor = self.selectable_metadata_value(key, value, cx);
         div()
             .h(ui(24.))
             .flex_none()
@@ -660,6 +702,17 @@ fn column() -> gpui::Div {
         .border_r_1()
         .border_color(theme::column_divider_color())
         .horizontal_focus_reveal_scope()
+}
+
+fn split_content(upper: gpui::Div, lower: gpui::Div) -> gpui::Div {
+    div()
+        .h_full()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(div().h(ui(286.)).max_h(gpui::relative(0.8)).flex_none().flex().child(upper))
+        .child(lower)
 }
 
 fn list(key: &'static str) -> gpui::Stateful<gpui::Div> {

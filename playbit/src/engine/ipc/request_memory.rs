@@ -528,6 +528,15 @@ pub fn required(request: &R) -> Result<usize> {
         R::Schema { schema, .. } => b.schema(schema)?,
         R::CreateObject { fields, .. } | R::EditObject { fields, .. } => b.fields(fields)?,
         R::PublishApp { bundle, notes, .. } => b.payloads(&[bundle.len(), notes.len()])?,
+        R::SetAppBuildNotes { app, build, notes } => {
+            if !crate::package::valid_app_id(app.app_id.as_str())
+                || !crate::identifier::valid(build.as_str(), 32)
+                || !crate::network::ap::operation::valid_app_notes(notes.as_str())
+            {
+                return Err("invalid build ID, app ID or release notes".into());
+            }
+            b.payloads(&[app.app_id.len(), build.len(), notes.len()])?
+        }
         R::KvRename { mutation, .. } => {
             let (old_key, new_key, value) = (&mutation.old_key, &mutation.new_key, &mutation.value);
             b.add(std::mem::size_of::<crate::engine::KvRenameMutation>())?;
@@ -542,6 +551,21 @@ pub fn required(request: &R) -> Result<usize> {
             b.payloads(&[old_key.len(), new_key.len(), value.len()])?;
         }
         R::UpdateSession { session, bundle } => b.payloads(&[session.len(), bundle.len()])?,
+        R::GetAccountDisplayNames { account_ids, .. } => {
+            if account_ids.is_empty()
+                || account_ids.len() > crate::network::ap::operation::ACCOUNT_DISPLAY_NAMES_MAX
+            {
+                return Err("invalid account display-name batch size".into());
+            }
+            b.add(std::mem::size_of_val(account_ids.as_slice()))?;
+        }
+        R::WatchAppBuilds { app } => b.add(app.app_id.len())?,
+        R::ListAppBuilds { app, after } => {
+            b.add(app.app_id.len())?;
+            if let Some(cursor) = after.as_ref() {
+                b.add(cursor.len())?;
+            }
+        }
         R::SelectPersonalVolumes { session: version, grants }
         | R::AddPersonalVolumes { session: version, grants } => {
             b.personal_volumes(version, grants.len())?
@@ -551,7 +575,7 @@ pub fn required(request: &R) -> Result<usize> {
         | R::InstanceLaunchFailed { .. } | R::InstanceChannelsAck { .. } | R::InstanceChannelsClose { .. } | R::InstanceEvents { .. } | R::ToolContextClose { .. }
         | R::ToolContextOpen { scope: crate::engine::service_call::ArchivedToolScope::Account }
         | R::ToolContextOpen { scope: crate::engine::service_call::ArchivedToolScope::Volume(_) | crate::engine::service_call::ArchivedToolScope::BrowserVolume(_) }
-        | R::DeleteVolume { .. } | R::DuplicateVolume { .. } | R::DuplicateEntry { .. }
+        | R::DecideVolumeInvitation { .. } | R::DeleteVolume { .. } | R::DuplicateVolume { .. } | R::DuplicateEntry { .. }
         | R::LocalProtocol | R::AcceptAgreement { .. } | R::Entries { .. } | R::DirectoryEntries { .. } | R::VolumeDetails { .. } | R::EntryDetails { .. }
         | R::EntryRevisions { .. } | R::RejectedEntries { .. } | R::Objects { .. } | R::ReadObject { .. }
         | R::RemoveObject { .. } | R::RemoveEntry { .. } | R::Status | R::DesktopLaunch | R::WaitChanges { .. }

@@ -94,23 +94,12 @@ pub(super) fn init(
         let (manifest, declaration) = project.validate()?;
         playbit::package::metadata::generate(&directory, &manifest)?;
         let root = initialize_app(&manifest, declaration, call)?;
-        let mut options = git2::RepositoryInitOptions::new();
-        options.initial_head("main").external_template(false).no_reinit(true);
-        let repository = match git2::Repository::init_opts(&directory, &options) {
-            Ok(repository) => repository,
-            Err(error) if error.code() == git2::ErrorCode::Exists => {
-                git2::Repository::open(&directory)?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if repository.workdir() != Some(directory.as_path()) {
-            return Err("initialization repository belongs to another directory".into());
-        }
+        project.initialize_git()?;
         Ok(root)
     })()
     .map_err(|error| project.recovery_error(error))?;
     project.finish()?;
-    playbit::diagnostic!("Created .git, src, playbit.toml, the app icon and README.md");
+    playbit::diagnostic!("Created src, playbit.toml, the app icon and README.md");
     playbit::diagnostic!(
         "Run the app with `pb run` and use `pb schema-gen src/schema.json` if you change the schema"
     );
@@ -973,7 +962,15 @@ fn source_watch(
         artifact.parent().and_then(Path::parent).and_then(Path::parent)
     }
     .ok_or("invalid build artifact path")?;
-    Ok(Some(crate::watch::SourceWatch::start(directory, &artifact, output_directory, profile)?))
+    let installation =
+        playbit::engine::installation::Installation::for_executable(&std::env::current_exe()?)?;
+    Ok(Some(crate::watch::SourceWatch::start(
+        directory,
+        &artifact,
+        output_directory,
+        profile,
+        installation.as_ref(),
+    )?))
 }
 
 #[cfg(target_os = "macos")]
@@ -1228,6 +1225,28 @@ pub(super) fn app_lifecycle(
         _ => return Err(usage_error("expected pb app enable, disable or delete")),
     };
     call(request)
+}
+
+pub(super) fn set_app_notes(
+    args: &[String],
+    call: &impl Fn(Request) -> Result<Reply>,
+) -> Result<Reply> {
+    let usage = || usage_error("expected pb app set-notes PUBLISHER/APP-ID BUILD-ID --notes TEXT");
+    let [app, build, options @ ..] = args else { return Err(usage()) };
+    let notes = match options {
+        [flag, text] if flag == "--notes" => Some(text.as_str()),
+        [inline] => inline.strip_prefix("--notes="),
+        _ => None,
+    }
+    .ok_or_else(usage)?;
+    let app = app_identity(app).map_err(usage_error)?;
+    if !valid_id(build, 32) {
+        return Err(usage_error("invalid build ID"));
+    }
+    if !playbit::network::ap::operation::valid_app_notes(notes) {
+        return Err(usage_error("publication notes exceed 32 KiB of JSON-escaped text"));
+    }
+    call(Request::SetAppBuildNotes { app, build: build.clone(), notes: notes.to_owned() })
 }
 
 #[cfg(test)]

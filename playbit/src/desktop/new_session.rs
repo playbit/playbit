@@ -1414,24 +1414,26 @@ mod tests {
             },
             root_name: "Playbit".into(),
         };
-        let label = |invitation: &ReceivedInvitation, realm| {
-            host.read_with(cx, |host, _| {
-                Form::invitation(invitation, host.send.clone())
-                    .review
-                    .unwrap()
-                    .published_name(realm)
+        let mut label = |invitation: &ReceivedInvitation, realm| {
+            host.update(cx, |host, _| {
+                host.channel = realm;
+                let review = Form::invitation(invitation, host.send.clone()).review.unwrap();
+                host.app_publisher_name(review.app.as_ref().unwrap(), &review.build)
             })
         };
-        assert_eq!(label(&invitation, ReleaseChannel::Testing), Some("Playbit"));
-        assert_eq!(label(&invitation, ReleaseChannel::Public), None);
+        assert_eq!(label(&invitation, ReleaseChannel::Testing), "Playbit");
+        assert_eq!(label(&invitation, ReleaseChannel::Public), publisher.to_string());
         invitation.session.app.app_id = "pretender".into();
-        assert_eq!(label(&invitation, ReleaseChannel::Testing), None);
+        assert_eq!(label(&invitation, ReleaseChannel::Testing), publisher.to_string());
         invitation.session.app.app_id = "football".into();
         invitation.session.app.publisher = Id::from_bytes([4; 16]);
-        assert_eq!(label(&invitation, ReleaseChannel::Testing), None);
+        assert_eq!(
+            label(&invitation, ReleaseChannel::Testing),
+            invitation.session.app.publisher.to_string()
+        );
         invitation.session.app.publisher = publisher;
         invitation.session.resolved_build_id = crate::identifier::encode(&[5; 32]);
-        assert_eq!(label(&invitation, ReleaseChannel::Testing), None);
+        assert_eq!(label(&invitation, ReleaseChannel::Testing), publisher.to_string());
     }
 
     #[gpui::test]
@@ -2048,7 +2050,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn permission_popup_preserves_editor_width_and_submits_only_on_start(
+    fn permission_popup_preserves_editor_width_and_submits_only_on_open(
         cx: &mut gpui::TestAppContext,
     ) {
         // Selecting a permission updates the draft and preserves the label editor's width.
@@ -2135,7 +2137,7 @@ mod tests {
                     window
                         .accessibility_nodes_for_test()
                         .any(|(_, node)| node.role() == gpui::accesskit::Role::Button
-                            && node.label() == Some("Start Session"))
+                            && node.label() == Some("Open Session"))
                 );
                 assert!(
                     window
@@ -2265,7 +2267,7 @@ mod tests {
                 let nodes =
                     window.accessibility_nodes_for_test().map(|(_, node)| node).collect::<Vec<_>>();
                 assert!(nodes.iter().any(
-                    |node| node.role() == Role::Heading && node.label() == Some("New Session")
+                    |node| node.role() == Role::Heading && node.label() == Some("Open Session")
                 ));
                 assert!(nodes.iter().any(|node| node.value() == Some("/tmp/Café")));
                 assert!(nodes.iter().any(|node| node.label() == Some("Remove folder")));

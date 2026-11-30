@@ -267,6 +267,8 @@ pub(crate) trait Platform: 'static {
 
     fn set_cursor_style(&self, style: CursorStyle);
     fn should_auto_hide_scrollbars(&self) -> bool;
+    #[cfg(target_os = "macos")]
+    fn on_scrollbar_style_change(&self, _callback: Box<dyn FnMut()>) {}
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn write_to_primary(&self, item: ClipboardItem);
@@ -275,7 +277,10 @@ pub(crate) trait Platform: 'static {
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     #[cfg(target_os = "macos")]
-    fn read_text_from_clipboard(&self, max_bytes: usize) -> Option<String>;
+    fn read_text_from_clipboard(
+        &self,
+        max_bytes: usize,
+    ) -> Result<Option<String>, ClipboardTextTooLong>;
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
@@ -489,6 +494,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_macos_window_style(&self, style: MacWindowStyle);
     #[cfg(target_os = "macos")]
     fn titlebar_height(&self) -> Pixels;
+    #[cfg(target_os = "macos")]
+    fn traffic_light_right(&self) -> Pixels;
+    #[cfg(target_os = "macos")]
+    fn on_titlebar_action(&self, callback: Box<dyn FnMut(&'static str)>);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
     fn minimize(&self);
     fn zoom(&self);
@@ -1415,10 +1424,32 @@ pub struct MacWindowSizeConstraints {
     pub aspect_ratio: f32,
 }
 
+/// A right-hand AppKit titlebar button that dispatches a registered GPUI action.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MacTitlebarButton {
+    /// Encoded monochrome artwork, drawn at toolbar opacity.
+    pub image: &'static [u8],
+    /// The tooltip and accessibility label.
+    pub label: &'static str,
+    /// The name of the action in the owning window.
+    pub action: &'static str,
+    /// Whether the action is available.
+    pub enabled: bool,
+    /// GPUI's keyboard target is holding the activation key.
+    pub keyboard_pressed: bool,
+    /// Translucent backing over the titlebar.
+    pub background: crate::Rgba,
+    /// Outline color while the corresponding GPUI tab stop has keyboard focus.
+    pub focus_ring: Option<crate::Rgba>,
+}
+
 /// Mutable appearance and decorations of a normal AppKit window.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MacWindowStyle {
+    /// An optional control in the system titlebar.
+    pub titlebar_button: Option<MacTitlebarButton>,
     /// Constraints on the size of the drawable content.
     pub size_constraints: MacWindowSizeConstraints,
     /// Draw the system titlebar.
@@ -1674,6 +1705,11 @@ pub enum CursorStyle {
     /// Hide the cursor
     None,
 }
+
+/// Plain clipboard text exceeded the requested byte limit.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClipboardTextTooLong;
 
 /// A clipboard item that should be copied to the clipboard
 #[derive(Clone, Debug, Eq, PartialEq)]

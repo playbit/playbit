@@ -11,13 +11,19 @@ use gpui::{
 };
 use playbit_api::ui::{ButtonStyle, CheckState, Theme, ThemeColor as Role};
 use std::{borrow::Cow, rc::Rc};
+pub(super) const SESSION_ICON: &[u8] = include_bytes!("../../../assets/session-icon.svg");
+pub(super) const CHECKMARK_ICON: &[u8] = include_bytes!("../../../assets/checkmark.svg");
 mod navigation;
 mod rename;
 mod render;
 mod session_placeholder;
+mod virtual_list;
+
+pub(crate) use virtual_list::virtual_rows;
 
 pub const MAX_CONTROLS: usize = 256;
 pub const MAX_LABEL_BYTES: usize = 1024 * 1024;
+const STANDARD_HEIGHT: f32 = 24.;
 pub(super) const UPDATE_GREEN: u32 = 0x15bd55;
 pub type Activate = Rc<dyn Fn(u32, &mut gpui::App)>;
 pub type ContextMenu = Rc<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App)>;
@@ -63,9 +69,13 @@ pub fn element(
         lines.iter().fold(px(0.), |width, line| width.max(line.unwrapped_layout.width).ceil())
             + zoom::pixels(window, 24.);
     let mut layout =
-        div().w(width).min_w(zoom::pixels(window, 24.)).max_w_full().h(zoom::pixels(window, 24.));
+        div().w(width).min_w(zoom::pixels(window, 24.)).max_w_full().h(checkbox_height(window));
     layout.style().align_self = Some(gpui::AlignSelf::FlexStart);
     gpui::AnyView::from(control.clone()).cached(layout.style().clone()).into_any_element()
+}
+
+pub(super) fn checkbox_height(window: &Window) -> Pixels {
+    zoom::pixels(window, STANDARD_HEIGHT)
 }
 
 pub struct Assets;
@@ -130,10 +140,8 @@ impl AssetSource for Assets {
                 Some(Cow::Borrowed(include_bytes!("../../../assets/session-share.svg")))
             }
             "add" => Some(Cow::Borrowed(include_bytes!("../../../assets/add.svg"))),
-            "session-icon" => {
-                Some(Cow::Borrowed(include_bytes!("../../../assets/session-icon.svg")))
-            }
-            "checkmark" => Some(Cow::Borrowed(include_bytes!("../../../assets/checkmark.svg"))),
+            "session-icon" => Some(Cow::Borrowed(SESSION_ICON)),
+            "checkmark" => Some(Cow::Borrowed(CHECKMARK_ICON)),
             "menu-avatar" => Some(Cow::Borrowed(include_bytes!("../../../assets/menu-avatar.svg"))),
             "menu-signature" => {
                 Some(Cow::Borrowed(include_bytes!("../../../assets/menu-signature.svg")))
@@ -288,6 +296,7 @@ impl AssetSource for Assets {
 pub enum Kind {
     Checkbox(CheckState),
     Button(ButtonStyle),
+    Link(&'static str),
     Popup,
 }
 
@@ -431,6 +440,7 @@ struct TableCells {
 struct PopupContext {
     icon: Option<&'static str>,
     detail: SharedString,
+    abbreviate: bool,
 }
 impl Control {
     /// Inspector popups retain the ordinary menu activation and accessible identity.
@@ -440,12 +450,33 @@ impl Control {
         detail: &str,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .popup_context
-            .as_ref()
-            .is_none_or(|context| context.icon != icon || context.detail.as_ref() != detail)
-        {
-            self.popup_context = Some(PopupContext { icon, detail: detail.to_owned().into() });
+        self.set_popup_detail(icon, detail, false, cx);
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn set_popup_identity(
+        &mut self,
+        icon: Option<&'static str>,
+        canonical_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_popup_detail(icon, canonical_id, true, cx);
+    }
+
+    fn set_popup_detail(
+        &mut self,
+        icon: Option<&'static str>,
+        detail: &str,
+        abbreviate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.popup_context.as_ref().is_none_or(|context| {
+            context.icon != icon
+                || context.detail.as_ref() != detail
+                || context.abbreviate != abbreviate
+        }) {
+            self.popup_context =
+                Some(PopupContext { icon, detail: detail.to_owned().into(), abbreviate });
             cx.notify();
         }
     }
@@ -750,6 +781,16 @@ impl Control {
     }
     pub fn focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+    pub(super) fn has_pointer_press(&self) -> bool {
+        self.press.pointer
+    }
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    pub(super) fn has_key_press(&self) -> bool {
+        self.press.key.is_some()
+    }
+    pub(super) fn register_tab_stop(&self, window: &mut Window) {
+        window.register_tab_stop(&self.focus);
     }
     #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn keyboard_focus_visible(&self, window: &Window) -> bool {

@@ -18,6 +18,49 @@ fn construct(
 }
 
 #[test]
+fn event_outcome_during_initial_root_preparation_reaches_the_guest_owner() {
+    for expected in [
+        EventEnd::Disconnected(std::io::ErrorKind::UnexpectedEof),
+        EventEnd::Failed(ipc::REQUEST_QUEUE_FULL.into()),
+    ] {
+        let (directory, _engine, admission, package) = fixture();
+        let profile = directory.path().to_owned();
+        let listener =
+            std::os::unix::net::UnixListener::bind(profile.join(crate::paths::ENGINE_SOCKET))
+                .unwrap();
+        let (send, result) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let error = Guest::prepare(&profile, admission, package, Arc::new(|| {}), None.into())
+                .err()
+                .expect("guest needs its initial roots");
+            send.send(error).unwrap();
+        });
+        assert!(
+            crate::engine::readiness::wait_readable(
+                &listener,
+                Instant::now() + Duration::from_secs(5)
+            )
+            .unwrap()
+        );
+        let (mut events, _) = listener.accept().unwrap();
+        events.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let bytes = ipc::read(&mut events).unwrap();
+        assert!(matches!(
+            ipc::codec::access::<crate::engine::ArchivedRequest>(&bytes).unwrap(),
+            crate::engine::ArchivedRequest::InstanceEvents { .. }
+        ));
+        if let EventEnd::Failed(details) = &expected {
+            let reply = Reply::Error { error: details.clone() };
+            ipc::write(&mut events, &ipc::codec::encode(&reply, 4096).unwrap()).unwrap();
+        }
+        drop(events);
+        let error = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(error.downcast_ref::<EventEnd>(), Some(&expected));
+        thread.join().unwrap();
+    }
+}
+
+#[test]
 fn native_host_supports_scorekeepers_full_automatic_volume_requirement() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../guests/scorekeeper");
     let manifest = crate::package::Manifest::read(&source).unwrap();
@@ -1066,7 +1109,7 @@ fn reconstruction_keeps_ownership_until_accepted_service_work_is_terminal() {
     engine.maintain_service().unwrap();
 }
 
-fn fixture() -> (tempfile::TempDir, Engine, Admission, Package) {
+pub(crate) fn fixture() -> (tempfile::TempDir, Engine, Admission, Package) {
     fixture_package(crate::engine::tests::button_package())
 }
 fn fixture_package(package: Package) -> (tempfile::TempDir, Engine, Admission, Package) {
@@ -1376,7 +1419,7 @@ fn local_guest_yields_and_receives_a_real_engine_syscall_completion() {
     let mut logs = Vec::new();
     guest.deactivate();
     assert_eq!(
-        guest.input(Event { kind: EventKind::Click, target: 1, data: vec![] }),
+        guest.input(Event { object_id: 0, kind: EventKind::Click, target: 1, data: vec![] }),
         Err(HostError::Conflict)
     );
     while guest.accepted_work_pending() {
@@ -1411,8 +1454,12 @@ fn guest_execution_and_input_do_not_create_an_engine_vm() {
     assert_eq!(first.logs, vec!["turn"]);
     assert!(!guest.ready(Instant::now()));
     assert!(!guest.accepted_work_pending());
-    assert!(guest.input(Event { kind: EventKind::Click, target: 999, data: vec![] }).is_err());
-    guest.input(Event { kind: EventKind::Click, target: 1, data: vec![] }).unwrap();
+    assert!(
+        guest
+            .input(Event { object_id: 0, kind: EventKind::Click, target: 999, data: vec![] })
+            .is_err()
+    );
+    guest.input(Event { object_id: 0, kind: EventKind::Click, target: 1, data: vec![] }).unwrap();
     assert!(guest.ready(Instant::now()));
     let frame = guest.pump().unwrap();
     assert!(frame.view.is_some());
@@ -1638,7 +1685,7 @@ fn rename_allows_full_guest_queue_to_drain_before_retrying_channel_completion() 
             .guest
             .queue_event(
                 guest.generation(),
-                Event { kind: EventKind::DataChanged, target: 0, data: vec![] },
+                Event { object_id: 0, kind: EventKind::DataChanged, target: 0, data: vec![] },
             )
             .unwrap();
     }
@@ -1844,7 +1891,7 @@ fn unavailable_gui_folder_can_be_repaired_and_removed_in_the_running_wasm_instan
     assert_eq!(engine.services.store.delivery_revision(), revision);
     assert_eq!(guest.generation(), generation);
     assert_eq!(guest.guest.volume_handle(*binding.root.as_bytes()), Some(root));
-    guest.input(Event { kind: EventKind::Click, target: 1, data: vec![] }).unwrap();
+    guest.input(Event { object_id: 0, kind: EventKind::Click, target: 1, data: vec![] }).unwrap();
     assert!(guest.pump().unwrap().view.is_some());
 }
 

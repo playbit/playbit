@@ -445,14 +445,32 @@ on reconnect. IDs, data, permissions and existing invitations stay the same.
 `pb volume grant VOLUME_ID EMAIL r` sets that existing account's volume grant to
 read-only; `rw` sets read/write. Email resolution goes through AP and requires the
 volume owner. Other subjects and object overrides are preserved; an existing
-public grant still applies. The command does not send mail, transfer credentials,
-or select personal volumes for an app. Share a supported session invitation
-separately; a permission grant alone does not transfer its capability or publish
-unsupported local scopes.
+public grant still applies. For a personal volume, a named grant appears in the
+recipient’s Volumes tab under Invitations. They can use the granted permissions
+as soon as the volume is available. Accept moves it into their ordinary list.
+Decline & Leave hides it across their account, including after a later grant.
+The owner can change or withdraw access in Permissions. Peer-only volumes need
+an online owner device for initial data transfer. App sessions continue to use
+session invitation links.
 Unknown accounts fail without changing permissions. The successful JSON result
 reports the resolved account and access; progress goes to stderr.
 
-Publication notes may contain at most 32 KiB of JSON-escaped text.
+To correct release notes, sign in as the publisher and use the exact `build_id`
+from that build's `pb publish` output or from `list-app-builds` in the
+[Playbit MCP tool](mcp.md). You can edit any published build, including an
+older one. The app keeps its current build selection and each build keeps its
+original publication date.
+
+```sh
+pb app set-notes PUBLISHER/APP-ID BUILD-ID --notes "Corrected release notes"
+pb app set-notes PUBLISHER/APP-ID BUILD-ID --notes ""
+```
+
+The command edits publication metadata directly. An open desktop app overview
+receives the correction automatically. The second command clears the notes.
+The JSON result describes the current publication, even when you edit an older
+build. Use `list-app-builds` to read back that build's notes. Release notes may
+contain at most 32 KiB of JSON-escaped text.
 
 `pb app list` streams bounded catalog pages. `pb app disable PUBLISHER/APP-ID`
 prevents new app-based runs; `enable` permits them again. Existing sessions,
@@ -483,4 +501,4 @@ Find the volume with backing `VOLUME_BUNDLE` (`0x300`) through `volume.list`,
 then open, list and read it with ordinary asynchronous File operations. This
 volume is read-only and has no persistent database or KV addressing. `app/`
 contains signed identity metadata, the portable executable, role declarations and optional
-icon and trace declarations. See [package contents and admission](../playbit/src/package/README.md).
+icon and trace declarations. See [the format specification](pbapp.md).

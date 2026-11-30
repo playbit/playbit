@@ -274,12 +274,228 @@ fn service_guest_owner_delivers_completions_and_drains_without_an_engine_scene_e
     engine.join().unwrap();
 }
 
+#[cfg(feature = "process")]
+fn opened_guest(generation: u64, replaces: Option<u64>) -> Output {
+    let (handle, _inputs) = Handle::fixture(generation);
+    Output::Opened {
+        replaces,
+        handle,
+        errors: async_channel::bounded(1).1,
+        title: "Guest".into(),
+        view: None,
+        logs: vec![],
+        quit_on_last_window: true,
+    }
+}
+
+#[cfg(feature = "process")]
+fn window_before_guest_opens(
+    cx: &mut gpui::TestAppContext,
+    previous_guest: Option<u64>,
+    acknowledged: std::rc::Rc<std::cell::Cell<bool>>,
+) -> (async_channel::Sender<Output>, gpui::AnyWindowHandle) {
+    cx.text_system()
+        .add_fonts(vec![std::borrow::Cow::Borrowed(crate::ui::desktop::UI_FONT_DATA)])
+        .unwrap();
+    let (send, output) = async_channel::bounded(1);
+    cx.update(|cx| {
+        super::super::window::receive(output, acknowledged, Default::default(), true, cx)
+    });
+    if let Some(generation) = previous_guest {
+        send.try_send(opened_guest(generation, None)).unwrap();
+    } else {
+        send.try_send(Output::Recovering {
+            generation: 0,
+            active: Arc::new(AtomicBool::new(true)),
+            started: Instant::now(),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(crate::engine::restart::NOTICE_AFTER);
+    }
+    cx.run_until_parked();
+    let windows = cx.update(|cx| cx.windows());
+    assert_eq!(windows.len(), 1);
+    (send, windows[0])
+}
+
+#[cfg(feature = "process")]
+#[gpui::test]
+fn disconnect_before_opened_closes_the_startup_status_or_previous_window(
+    startup: &mut gpui::TestAppContext,
+    replacement: &mut gpui::TestAppContext,
+) {
+    use std::{cell::Cell, rc::Rc};
+
+    let directory = tempfile::tempdir().unwrap();
+    for (cx, replaces) in [(startup, None), (replacement, Some(7))] {
+        let acknowledged = Rc::new(Cell::new(false));
+        let (send, _) = window_before_guest_opens(cx, replaces, acknowledged.clone());
+
+        let presentation = GuestPresentation { profile: directory.path(), replaces, opened: false };
+        let generation = presentation.presented_generation(8).unwrap_or(0);
+        close_disconnected_guest(directory.path(), None, "event stream closed", generation, &send);
+        drop(send);
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+        assert!(!acknowledged.get(), "a confirmed disconnect completes without a fatal alert");
+    }
+}
+
+#[cfg(feature = "process")]
+#[gpui::test]
+fn recovered_guest_opens_at_full_size_or_keeps_the_previous_guest_window(
+    startup: &mut gpui::TestAppContext,
+    replacement: &mut gpui::TestAppContext,
+) {
+    use gpui::{px, size};
+
+    let directory = tempfile::tempdir().unwrap();
+    for (cx, replaces) in [(startup, None), (replacement, Some(7))] {
+        let (send, before) = window_before_guest_opens(cx, replaces, Default::default());
+        let resized = size(px(750.), px(630.));
+        if replaces.is_some() {
+            cx.simulate_window_resize(before, resized);
+        } else {
+            assert_eq!(
+                before.update(cx, |_, window, _| window.bounds().size).unwrap(),
+                size(px(420.), px(108.)),
+            );
+        }
+
+        // Only the second scenario presented generation 7. Generation 8 failed before Opened.
+        let previous = GuestPresentation {
+            profile: directory.path(),
+            replaces: None,
+            opened: replaces.is_some(),
+        };
+        let failed = GuestPresentation {
+            replaces: previous.presented_generation(7),
+            opened: false,
+            ..previous
+        };
+        send.try_send(opened_guest(9, failed.presented_generation(8))).unwrap();
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1);
+        let after = windows[0];
+        assert_eq!(before == after, replaces.is_some());
+        assert_eq!(
+            after.update(cx, |_, window, _| window.bounds().size).unwrap(),
+            if replaces.is_some() { resized } else { size(px(640.), px(560.)) },
+        );
+        send.try_send(Output::Closed(9)).unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+}
+
 #[test]
 #[cfg(feature = "process")]
-fn automatic_engine_restart_and_revocation_preserve_owner_admission() {
-    use crate::engine::{Engine, Request, admission::AdmissionQueue, ipc, reply::Reply};
+fn missing_engine_endpoint_preserves_the_classified_event_stream_end() {
+    use crate::engine::{guest_host::EventEnd, service_events::StopReason};
+    use std::io::ErrorKind;
+
     let directory = tempfile::tempdir().unwrap();
-    let profile = directory.path().to_owned();
+    for (event_end, close_after_success, close_after_failure) in [
+        (None, false, true),
+        (Some(EventEnd::Disconnected(ErrorKind::ConnectionReset)), true, true),
+        (Some(EventEnd::Stopped(StopReason::SelectedBuildChanged)), false, false),
+        (Some(EventEnd::Stopped(StopReason::ContextUnavailable)), false, false),
+        (Some(EventEnd::Failed("invalid event frame".into())), false, false),
+    ] {
+        for (exchange_failed, close) in [(false, close_after_success), (true, close_after_failure)]
+        {
+            assert_eq!(
+                disconnected_engine(directory.path(), event_end.as_ref(), exchange_failed)
+                    .is_some(),
+                close,
+                "{event_end:?}, exchange_failed={exchange_failed}",
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "process")]
+fn quit_after_guest_reconstruction_checks_the_new_event_stream() {
+    use crate::engine::{Engine, admission::AdmissionQueue, gui_guest};
+    for disconnect in [false, true] {
+        let (directory, original, prior, _) = gui_guest::tests::fixture();
+        drop(original);
+        let profile = directory.path().to_owned();
+        let (ready, started) = mpsc::sync_channel(1);
+        let (shutdown, shutdown_request) = mpsc::channel::<()>();
+        let service = std::thread::spawn(move || {
+            let mut engine = Engine::open(&profile).unwrap();
+            let listener = UnixListener::bind(profile.join(crate::paths::ENGINE_SOCKET)).unwrap();
+            let mut queue = AdmissionQueue::new(listener, &engine).unwrap();
+            ready.send(()).unwrap();
+            while matches!(shutdown_request.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                queue
+                    .run_until(&mut engine, Some(Instant::now() + Duration::from_millis(50)))
+                    .unwrap();
+            }
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (wake, receive) = mpsc::sync_channel(1);
+        let (send, output) = async_channel::bounded(1);
+        let quit = AtomicBool::new(false);
+        let mut recovery = GuestRecovery {
+            profile: directory.path(),
+            engine: std::path::Path::new("/nonexistent"),
+            child: None,
+            wake: &wake,
+            receive: &receive,
+            output: &send,
+            stop: &quit,
+            backoff: Default::default(),
+            fuel_limit: None,
+        };
+        let mut attempted = (prior.context.incarnation, prior.instance.build.clone());
+        let guest = recovery.attempt(&prior, &mut attempted, None).unwrap();
+        assert_ne!(guest.admission().context.incarnation, prior.context.incarnation);
+        quit.store(true, Ordering::Release);
+        let previous_window_generation = 41;
+        let prior_failure = Failure::from("prior guest stopped");
+        let cancel = || {
+            recovery.cancel_recovered_guest(
+                guest,
+                prior_failure.clone(),
+                previous_window_generation,
+            )
+        };
+        if disconnect {
+            // The kernel has closed the new guest's event peer before cancellation begins.
+            drop(shutdown);
+            service.join().unwrap();
+            cancel().unwrap();
+            assert!(
+                matches!(output.try_recv(), Ok(Output::Closed(g)) if g == previous_window_generation)
+            );
+        } else {
+            let failure = cancel().unwrap_err();
+            assert_eq!(failure.details, prior_failure.details);
+            assert_eq!(failure.origin.to_string(), prior_failure.origin.to_string());
+            drop(shutdown);
+            service.join().unwrap();
+        }
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
+#[cfg(feature = "process")]
+fn established_engine_disconnect_closes_the_guest_and_revocation_retires_its_context() {
+    use crate::engine::{Engine, Request, admission::AdmissionQueue, ipc, reply::Reply};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Scenario {
+        Disconnect,
+        DisconnectDuringQuit,
+        Revoke,
+    }
+
     let mut view_state = playbit_api::context::ContextState::default();
     let mut view = view_state.view();
     view.column_start();
@@ -312,174 +528,158 @@ fn automatic_engine_restart_and_revocation_preserve_owner_admission() {
     .unwrap();
     let package = crate::package::Package::new(
         "test".into(),
-        "Recovery fixture".into(),
+        "Disconnect fixture".into(),
         wasm,
         BTreeMap::new(),
     )
     .unwrap();
-    let start = |package: Option<crate::package::Package>| {
-        let owner_profile = profile.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let engine_stop = stop.clone();
+    for scenario in [Scenario::Disconnect, Scenario::DisconnectDuringQuit, Scenario::Revoke] {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().to_owned();
+        let engine_profile = profile.clone();
+        let package = package.clone();
         let (prepared, ready) = mpsc::sync_channel(1);
-        let (deny, denials) = mpsc::sync_channel::<String>(1);
+        let (trigger, action) = mpsc::channel();
+        let (stopped, engine_stopped) = mpsc::channel();
         let engine = std::thread::spawn(move || {
-            let mut engine = Engine::open(&owner_profile).unwrap();
-            let session = package.map(|package| {
-                let root = engine.services.store.create_volume("Recovery fixture", false).unwrap();
-                engine.create_session(package, root.id).unwrap().id
-            });
+            let mut engine = Engine::open(&engine_profile).unwrap();
+            let root = engine.services.store.create_volume("Disconnect fixture", false).unwrap();
+            let session = engine.create_session(package, root.id).unwrap();
             let listener =
-                UnixListener::bind(owner_profile.join(crate::paths::ENGINE_SOCKET)).unwrap();
+                UnixListener::bind(engine_profile.join(crate::paths::ENGINE_SOCKET)).unwrap();
             let mut queue = AdmissionQueue::new(listener, &engine).unwrap();
-            prepared.send(session).unwrap();
-            while !engine_stop.load(Ordering::Acquire) {
-                if let Ok(id) = denials.try_recv() {
-                    let session = engine.services.store.session(&id).unwrap();
-                    engine
-                        .services
-                        .store
-                        .record_session_denial(&session, "fixture revocation")
-                        .unwrap();
+            prepared.send(session.id.clone()).unwrap();
+            loop {
+                match action.try_recv() {
+                    Ok(Scenario::Revoke) => {
+                        let store = &engine.services.store;
+                        let session = store.session(&session.id).unwrap();
+                        assert!(
+                            store.record_session_denial(&session, "fixture revocation").unwrap()
+                        );
+                    }
+                    Ok(_) | Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => (),
                 }
                 queue
                     .run_until(&mut engine, Some(Instant::now() + Duration::from_millis(50)))
                     .unwrap();
             }
+            drop(queue);
+            drop(engine);
+            let _ = stopped.send(());
         });
-        (stop, engine, ready.recv_timeout(Duration::from_secs(5)).unwrap(), deny)
-    };
-    let (stop, engine, session, _) = start(Some(package));
-    let session = session.unwrap();
-    let Reply::InstanceStatus { incarnation, .. } =
-        ipc::call_archive(&profile, &Request::InstanceInspect { request: None })
-            .unwrap()
-            .into_owned()
-            .unwrap()
-    else {
-        panic!()
-    };
-    let Reply::Instance(instance) = ipc::call_archive(
-        &profile,
-        &Request::InstanceReserve {
-            restore_host_mounts: false,
-            request: Id::generate().unwrap(),
-            incarnation,
-            session: session.clone(),
-            extra_volumes: Box::default(),
-            host_mounts: Box::default(),
-        },
-    )
-    .unwrap()
-    .into_owned()
-    .unwrap() else {
-        panic!()
-    };
-    // Hold launch admission while the fixture endpoint is absent. Recovery
-    // must wait rather than executing this test harness as a helper process.
-    let lock_path = crate::paths::Paths::for_profile(&profile).unwrap().launch_lock;
-    let launch_lock = std::fs::File::create(&lock_path).unwrap();
-    launch_lock.try_lock().unwrap();
-    let mut worker =
-        Worker::start_guest(profile.clone(), std::env::current_exe().unwrap(), None, move || {
-            Ok(Some(instance))
-        })
-        .unwrap();
-    let output = worker.output();
-    let done = worker.completion();
-    let Output::Opened { handle, .. } = receive(&output) else { panic!() };
-    let click = || Input { kind: EventKind::Click, target: 1, data: vec![], revision: None };
-    assert!(handle.send(click(), None));
-    // Event headers start with the generation; kind is at byte eight. Prove
-    // this fixture recognizes a real click before checking stale-input loss.
-    loop {
-        let Output::Frame { logs, .. } = receive(&output) else {
-            panic!("missing initial click response");
+        let session = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Reply::InstanceStatus { incarnation, .. } =
+            ipc::call_archive(&profile, &Request::InstanceInspect { request: None })
+                .unwrap()
+                .into_owned()
+                .unwrap()
+        else {
+            panic!()
         };
-        if logs.iter().any(|line| line == "clicked") {
-            break;
-        }
-    }
-    assert!(handle.send(click(), None));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while output.is_empty() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    // The one-slot output blocks subsequent turns, leaving an accepted queue.
-    let mut accepted = 0;
-    for _ in 0..MAX_INPUTS {
-        if handle.send(click(), None) {
-            accepted += 1;
-        }
-    }
-    assert!(accepted > 0);
-    stop.store(true, Ordering::Release);
-    engine.join().unwrap();
-    let active = loop {
-        match receive(&output) {
-            Output::Recovering { generation, active, .. } => {
-                assert_eq!(generation, handle.generation);
-                break active;
-            }
-            Output::Frame { .. } => (),
-            _ => panic!("the surviving owner must begin automatic recovery"),
-        }
-    };
-    assert!(done.is_empty(), "a recoverable worker retains its termination barrier");
-    assert!(!handle.send(click(), None));
-    std::fs::remove_file(profile.join(crate::paths::ENGINE_SOCKET)).unwrap();
-    let (stop, engine, _, deny) = start(None);
-    let Output::Opened { replaces, handle: fresh, logs, .. } = receive(&output) else {
-        panic!("missing reconstructed app");
-    };
-    assert_eq!(replaces, Some(handle.generation));
-    assert_ne!(fresh.generation, handle.generation);
-    assert!(!logs.iter().any(|line| line == "clicked"));
-    assert!(!active.load(Ordering::Acquire));
-    // Keep the reconstructed owner on this engine: a second GUI owner in the
-    // same process would correctly violate the one-instance admission contract.
-    deny.send(session).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut completed = None;
-    let mut failure = None;
-    let mut recovery = None;
-    let mut terminal = None;
-    while Instant::now() < deadline {
-        while let Ok(output) = output.try_recv() {
-            match output {
-                Output::Frame { logs, .. } => assert!(
-                    !logs.iter().any(|line| line == "clicked"),
-                    "old queued clicks must never reach the fresh VM"
-                ),
-                Output::Recovering { active, .. } => recovery = Some(active),
-                Output::ContextUnavailable(generation) => terminal = Some(generation),
-                Output::Failed(error) => failure = Some(error),
-                _ => (),
+        let Reply::Instance(instance) = ipc::call_archive(
+            &profile,
+            &Request::InstanceReserve {
+                restore_host_mounts: false,
+                request: Id::generate().unwrap(),
+                incarnation,
+                session,
+                extra_volumes: Box::default(),
+                host_mounts: Box::default(),
+            },
+        )
+        .unwrap()
+        .into_owned()
+        .unwrap() else {
+            panic!()
+        };
+
+        // The one-slot test output holds the worker at its next input receipt while
+        // the engine closes. The GUI can already have requested Quit at that point.
+        let (send, output) = async_channel::bounded(1);
+        let (wake, receive_wake) = mpsc::sync_channel(1);
+        let (completed, done) = mpsc::channel();
+        let quit = Arc::new(AtomicBool::new(false));
+        let owner_quit = quit.clone();
+        let instance_id = instance.id;
+        let owner = std::thread::spawn(move || {
+            let result = own_guest(
+                profile,
+                (PathBuf::from("/nonexistent"), None),
+                GuestLaunch { instance, fuel_limit: None },
+                wake,
+                receive_wake,
+                &send,
+                owner_quit,
+            );
+            let _ = completed.send(result);
+        });
+        let Output::Opened { handle, .. } = receive(&output) else { panic!("guest must open") };
+        let click = || Input { kind: EventKind::Click, target: 1, data: vec![], revision: None };
+        assert!(handle.send(click(), None));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "the open guest must process input");
+            let Output::Frame { logs, .. } = receive(&output) else { panic!("expected a frame") };
+            if logs.iter().any(|line| line == "clicked") {
+                break;
             }
         }
-        if completed.is_none()
-            && let Ok(result) = done.try_recv()
-        {
-            completed = Some(result);
+        if scenario != Scenario::Revoke {
+            for _ in 0..MAX_INPUTS {
+                assert!(handle.send(click(), None));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !output.is_full() {
+                assert!(Instant::now() < deadline, "guest must publish a pending input receipt");
+                std::thread::yield_now();
+            }
+            assert!(!handle.inputs.is_empty(), "accepted clicks still await the worker");
+            if scenario == Scenario::DisconnectDuringQuit {
+                quit.store(true, Ordering::Release);
+                handle.close();
+            }
         }
-        if completed.is_some() && terminal.is_some() {
-            break;
+        trigger.send(scenario).unwrap();
+        if scenario != Scenario::Revoke {
+            engine_stopped.recv_timeout(Duration::from_secs(5)).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "guest must retire after {scenario:?}");
+            match receive(&output) {
+                Output::Frame { generation, .. } => assert_eq!(generation, handle.generation),
+                Output::Recovering { generation, .. } if scenario == Scenario::Revoke => {
+                    assert_eq!(generation, handle.generation);
+                }
+                Output::ContextUnavailable(generation) if scenario == Scenario::Revoke => {
+                    assert_eq!(generation, handle.generation);
+                    break;
+                }
+                Output::Closed(generation) if scenario != Scenario::Revoke => {
+                    assert_eq!(generation, handle.generation);
+                    break;
+                }
+                _ => panic!("unexpected worker output after {scenario:?}"),
+            }
+        }
+        done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(!handle.send(click(), None));
+        owner.join().unwrap();
+        if scenario != Scenario::Revoke {
+            let log = crate::paths::Paths::diagnostic_log(directory.path()).unwrap();
+            let diagnostics = std::fs::read_to_string(log).unwrap();
+            assert!(
+                diagnostics.contains(&format!(
+                    "local engine connection closed for instance {instance_id}"
+                )),
+                "{scenario:?}: {diagnostics}"
+            );
+        }
+        drop(trigger);
+        engine.join().unwrap();
     }
-    worker.request_stop();
-    worker.shutdown();
-    stop.store(true, Ordering::Release);
-    engine.join().unwrap();
-    drop(launch_lock);
-    std::fs::remove_file(lock_path).unwrap();
-    assert!(completed.is_some(), "revoked owner must retire on its live engine");
-    assert!(completed.unwrap().is_ok(), "revocation is not a fatal worker failure: {failure:?}");
-    assert!(failure.is_none(), "revocation must not emit global failure");
-    assert_eq!(terminal, Some(fresh.generation), "completion belongs to the stopped owner");
-    assert!(recovery.is_none_or(|active| !active.load(Ordering::Acquire)));
-    assert!(!fresh.send(click(), None));
 }
 
 #[test]
@@ -511,8 +711,11 @@ fn submit_during_a_refresh_starts_its_mutation_before_deactivation() {
         .unwrap();
     apps.advance(generation, |_| {}).unwrap();
     let input = submit("Saved while loading");
-    apps.input(generation, Event { kind: input.kind, target: input.target, data: input.data })
-        .unwrap();
+    apps.input(
+        generation,
+        Event { object_id: 0, kind: input.kind, target: input.target, data: input.data },
+    )
+    .unwrap();
     apps.deactivate(generation).unwrap();
     let mut logs = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -566,8 +769,11 @@ fn checkbox_during_a_refresh_keeps_its_known_edit_through_quit() {
         apps.advance(generation, |_| {}).unwrap();
         assert!(apps.drain_pending(generation).unwrap());
         assert_eq!(format!("{:?}", apps.scene(generation).unwrap()), before);
-        apps.input(generation, Event { kind: EventKind::Click, target: 100, data: vec![] })
-            .unwrap();
+        apps.input(
+            generation,
+            Event { object_id: 0, kind: EventKind::Click, target: 100, data: vec![] },
+        )
+        .unwrap();
         if quit {
             apps.deactivate(generation).unwrap();
         }
@@ -726,6 +932,9 @@ fn admission_is_bounded_and_close_keeps_the_accepted_queue() {
     let (wake, _) = mpsc::sync_channel(1);
     let (errors, error_receive) = async_channel::bounded(1);
     let handle = Handle {
+        object_id: Arc::new(AtomicU32::new(1)),
+        #[cfg(feature = "process")]
+        tool_pointer: Default::default(),
         #[cfg(all(feature = "native-audio", target_os = "macos"))]
         audio_instance: None,
         session: None,
@@ -931,6 +1140,7 @@ fn failed_input_invalidates_already_queued_effects_without_replay() {
             &mut apps,
             slot,
             Some(Message {
+                object_id: 1,
                 pending: PendingInput::new(&slot.handle.pending),
                 input,
                 epoch: 0,
@@ -955,6 +1165,7 @@ fn failed_input_invalidates_already_queued_effects_without_replay() {
         &mut apps,
         slot,
         Some(Message {
+            object_id: 1,
             pending: PendingInput::new(&slot.handle.pending),
             input: submit("Explicit retry"),
             epoch: slot.handle.epoch(),
@@ -1197,9 +1408,9 @@ fn setup_acknowledges_drafts_and_rejects_stale_actions() {
 mod frame_input_tests;
 #[cfg(feature = "process")]
 #[test]
-fn tool_pointer_release_uses_the_target_canvas_size_at_execution() {
-    use crate::runtime::syscall::{HostError, validate_input};
-    use playbit_api::abi::syscall::PointerInput;
+fn tool_pointer_uses_window_layout_and_releases_removed_canvas() {
+    use playbit_api::abi::input::Input as RawInput;
+    use playbit_api::abi::input::{self, Pointer, Source};
     let (handle, queue) = Handle::fixture(7);
     let canvas = |id, width, height| ViewNode::Canvas {
         id,
@@ -1210,40 +1421,125 @@ fn tool_pointer_release_uses_the_target_canvas_size_at_execution() {
         clear_color: None,
         items: vec![],
     };
-    let scene = |width, height| {
-        ViewNode::Row(vec![canvas(1, 300, 200), ViewNode::Column(vec![canvas(7, width, height)])])
+    let root = |child| ViewNode::Theme {
+        theme: playbit_api::ui::Theme::light(),
+        window_background_specified: false,
+        window_style: None,
+        window_input: Some(input::POINTER),
+        legacy_canvas: 0,
+        window_size_constraints: None,
+        child: Box::new(child),
     };
-    let press = PointerInput { x: 90, y: 50, phase: 1, buttons: 1 };
-    let release = PointerInput { phase: 2, buttons: 0, ..press };
-    let input = |target, pointer: PointerInput| Input {
-        kind: EventKind::Pointer,
-        target,
-        data: pointer.encode().into(),
+    let scene = |width, height| {
+        root(ViewNode::Row(vec![
+            canvas(1, 300, 200),
+            ViewNode::Column(vec![canvas(7, width, height)]),
+        ]))
+    };
+    handle.object_id.store(7, Ordering::Release);
+    handle.update_tool_canvas_offsets([(1, [0., 0.])]);
+    handle.update_tool_canvas_offsets([(7, [18., 24.])]);
+    let press = Pointer {
+        canvas_x: 90.,
+        canvas_y: 50.,
+        phase: input::POINTER_DOWN,
+        buttons: 1,
+        id: 1,
+        kind: input::MOUSE,
+        button: 0,
+        click_count: 1,
+        flags: input::PRIMARY,
+        x: 0.,
+        y: 0.,
+        dx: 0.,
+        dy: 0.,
+        pen: None,
+    };
+    let release = Pointer { phase: input::POINTER_UP, buttons: 0, ..press };
+    let input = |pointer| Input {
+        kind: EventKind::WindowPointer,
+        target: 7,
+        data: RawInput::Pointer(pointer).encode(Source::default()),
         revision: None,
     };
     let execute = |scene: &ViewNode| {
         let message = queue.try_recv().unwrap();
-        message.source.event(message.input, || Some(scene))
+        let event = message.source.event(message.input, message.object_id, || Some(scene));
+        crate::runtime::syscall::validate_input(scene, &event).unwrap();
+        let (_, RawInput::Pointer(pointer)) = RawInput::decode(event.kind, &event.data).unwrap()
+        else {
+            panic!("expected pointer")
+        };
+        (event.object_id, pointer)
     };
-    let old = scene(100, 60);
-    assert!(handle.send_tool_input(input(7, press)));
-    let event = execute(&old);
-    assert_eq!(PointerInput::decode(&event.data).unwrap(), press);
-    validate_input(&old, &event).unwrap();
-    assert!(handle.send_tool_input(input(7, release)));
+    let send =
+        |packet| handle.send_tool_input(packet, handle.object_id.load(Ordering::Acquire), false);
+    assert!(send(input(press)));
+    assert_eq!(execute(&scene(100, 60)), (7, Pointer { x: 108., y: 74., ..press }));
+    assert!(send(input(release)));
+    handle.object_id.store(8, Ordering::Release);
+    handle.update_tool_canvas_offsets([(7, [30., 40.])]);
     let current = scene(64, 32);
-    let event = execute(&current);
     assert_eq!(
-        PointerInput::decode(&event.data).unwrap(),
-        PointerInput { x: 64, y: 32, ..release }
+        execute(&current),
+        (7, Pointer { x: 82., y: 56., canvas_x: 64., canvas_y: 32., ..release })
     );
-    validate_input(&current, &event).unwrap();
-    assert!(handle.send(input(7, release), None));
-    let physical = execute(&current);
-    assert_eq!(PointerInput::decode(&physical.data).unwrap(), release);
-    assert_eq!(validate_input(&current, &physical), Err(HostError::InvalidArgument));
-    assert!(handle.send_tool_input(input(8, release)));
-    assert_eq!(validate_input(&current, &execute(&current)), Err(HostError::InvalidArgument));
+    assert!(handle.send(input(release), None));
+    assert_eq!(execute(&current), (8, release));
+
+    assert!(send(input(press)));
+    assert_eq!(
+        execute(&current),
+        (8, Pointer { x: 94., y: 72., canvas_x: 64., canvas_y: 32., ..press })
+    );
+    let second = Pointer { button: 1, buttons: 3, ..press };
+    let partial = Pointer { button: 1, buttons: 1, ..release };
+    assert!(send(input(second)));
+    assert_eq!(execute(&current).1.buttons, 3);
+    assert!(send(input(partial)));
+    assert_eq!(execute(&current).1.buttons, 1);
+    handle.update_tool_canvas_offsets([(1, [0., 0.])]);
+    assert!(!send(input(press)));
+    assert!(send(input(release)));
+    assert_eq!(execute(&root(canvas(1, 300, 200))), (8, Pointer { x: 120., y: 90., ..release }));
+    assert!(!send(input(release)));
+    // The same released tool packets address the named canvas in a legacy guest
+    // and its corresponding window subscription after the guest migrates.
+    use playbit_api::abi::syscall::{KeyInput, PointerInput};
+    let mut legacy = scene(64, 32);
+    let ViewNode::Theme { window_input, legacy_canvas, .. } = &mut legacy else { unreachable!() };
+    *window_input = None;
+    *legacy_canvas = 1;
+    let old_key = KeyInput { key: 3, pressed: true };
+    let old_pointer = PointerInput { x: 70, y: 16, phase: 1, buttons: 1 };
+    handle.update_tool_canvas_offsets([(7, [30., 40.])]);
+    let send_old = |kind, data, view: &ViewNode| {
+        assert!(handle.send_tool_input(
+            Input { kind, target: 7, data, revision: None },
+            8,
+            view.legacy_canvas() != 0
+        ));
+        let queued = queue.try_recv().unwrap();
+        queued.source.event(queued.input, queued.object_id, || Some(view))
+    };
+    let event = send_old(EventKind::Key, old_key.encode().to_vec(), &legacy);
+    assert_eq!((event.kind, event.target), (EventKind::Key, 7));
+    assert_eq!(KeyInput::decode(&event.data).unwrap(), old_key);
+    let event = send_old(EventKind::Pointer, old_pointer.encode().to_vec(), &legacy);
+    assert_eq!((event.kind, event.target), (EventKind::Pointer, 7));
+    assert_eq!(PointerInput::decode(&event.data).unwrap(), PointerInput { x: 64, ..old_pointer });
+    let event = send_old(EventKind::Key, old_key.encode().to_vec(), &current);
+    assert_eq!((event.kind, event.target), (EventKind::WindowKeyboard, 0));
+    let (_, RawInput::Keyboard(key)) = RawInput::decode(event.kind, &event.data).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!((key.device_key, key.pressed), (input::Key::Up, true));
+    let event = send_old(EventKind::Pointer, old_pointer.encode().to_vec(), &current);
+    assert_eq!((event.kind, event.target), (EventKind::WindowPointer, 7));
+    let (_, RawInput::Pointer(p)) = RawInput::decode(event.kind, &event.data).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!((p.x, p.y, p.canvas_x, p.canvas_y), (94., 56., 64., 16.));
 }
 
 #[cfg(feature = "process")]
@@ -1263,6 +1559,9 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
     let (wake, awakened) = mpsc::sync_channel(1);
     let (errors, _) = async_channel::bounded(1);
     let handle = Handle {
+        object_id: Arc::new(AtomicU32::new(1)),
+        #[cfg(feature = "process")]
+        tool_pointer: Default::default(),
         #[cfg(all(feature = "native-audio", target_os = "macos"))]
         audio_instance: None,
         session: None,
@@ -1275,6 +1574,7 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
         failures: Arc::new(AtomicU64::new(0)),
         errors,
     };
+    handle.update_tool_canvas_offsets([(7, [18., 24.])]);
     let (outputs, lifecycle) = async_channel::bounded(1);
     let server = Server::start(directory.path(), id, outputs).unwrap();
     let publisher = server.publisher();
@@ -1316,7 +1616,7 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
         assert!(admitted.is_empty() && lifecycle.is_empty());
     }
     publisher.opened(1, crate::identifier::encode(&[0xcd; 32]), handle.clone());
-    publisher.frame(Some(vec![0x80; 1024]), &["Initial owner log".into()]);
+    publisher.frame(Some(vec![0x80; 1024]), None, &["Initial owner log".into()]);
     let Reply::Frame { scene, generation, instance, .. } = call(&owner, Operation::Frame).unwrap()
     else {
         panic!()
@@ -1373,7 +1673,7 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
     let wait = Exchange::connect(directory.path(), &owner, Operation::Logs { after: Some(cursor) })
         .unwrap();
     let waiting = std::thread::spawn(move || wait.receive().unwrap());
-    publisher.frame(None, &["Readiness wakes logs".into()]);
+    publisher.frame(None, None, &["Readiness wakes logs".into()]);
     let Reply::Logs(batch) = waiting.join().unwrap() else { panic!() };
     assert_eq!(batch.lines[0].message, "Readiness wakes logs");
     assert_eq!(batch.cursor.next, 2);
@@ -1384,7 +1684,7 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
     silent.cancellation_handle().unwrap().shutdown(Shutdown::Both).unwrap();
     assert!(silent.receive().is_err());
     let many: Vec<String> = (0..300).map(|n| format!("Log {n}")).collect();
-    publisher.frame(None, &many);
+    publisher.frame(None, None, &many);
     let Reply::Logs(batch) = call(&owner, Operation::Logs { after: None }).unwrap() else {
         panic!()
     };
@@ -1416,21 +1716,78 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
             instance, generation: 1, png: result
         } if instance == id && result == png));
     }
+    // A first guest frame can precede AppKit window creation. Both released
+    // tool packet shapes need a window only when the admitted scene uses window input.
+    let scene = |legacy| ViewNode::Theme {
+        theme: playbit_api::ui::Theme::light(),
+        window_background_specified: false,
+        window_style: None,
+        window_input: if legacy {
+            None
+        } else {
+            Some(playbit_api::abi::input::POINTER | playbit_api::abi::input::KEYBOARD)
+        },
+        legacy_canvas: if legacy { 7 } else { 0 },
+        window_size_constraints: None,
+        child: Box::new(ViewNode::Canvas {
+            id: 7,
+            width: 100,
+            height: 80,
+            frames: playbit_api::ui::CanvasFrames::Static,
+            extent: playbit_api::ui::CanvasExtent::Inline,
+            clear_color: None,
+            items: vec![],
+        }),
+    };
+    let targeted = || {
+        [
+            Operation::key(Some(7), "up", true).unwrap(),
+            Operation::pointer(7, "down", 24, 16, None).unwrap(),
+        ]
+    };
+    handle.object_id.store(0, Ordering::Release);
+    let modern = scene(false);
+    publisher.frame(Some(vec![1]), Some(&modern), &[]);
+    for operation in targeted() {
+        assert!(
+            call(&owner, operation).unwrap_err().to_string().contains("guest window is closed")
+        );
+    }
+    assert!(admitted.is_empty());
+    let legacy = scene(true);
+    publisher.frame(Some(vec![2]), Some(&legacy), &[]);
+    for operation in targeted() {
+        assert!(matches!(call(&owner, operation).unwrap(), Reply::Accepted { .. }));
+        awakened.recv_timeout(Duration::from_secs(5)).unwrap();
+        let message = admitted.try_recv().unwrap();
+        let event = message.source.event(message.input, message.object_id, || Some(&legacy));
+        assert!(matches!(event.kind, EventKind::Key | EventKind::Pointer));
+        assert_eq!((event.target, event.object_id), (7, 0));
+        crate::runtime::syscall::validate_input(&legacy, &event).unwrap();
+    }
+
+    handle.object_id.store(1, Ordering::Release);
+    handle.update_tool_canvas_offsets([]);
+    publisher.frame(Some(vec![3]), Some(&modern), &[]);
+    assert!(call(&owner, Operation::pointer(7, "down", 24, 16, None).unwrap()).is_err());
+    assert!(admitted.is_empty(), "window input needs a layout for the selected canvas");
+    handle.update_tool_canvas_offsets([(7, [18., 24.])]);
     for operation in [
-        Operation::key(7, "up", true).unwrap(),
+        Operation::key(Some(7), "up", true).unwrap(),
+        Operation::key(None, "up", true).unwrap(),
         Operation::pointer(7, "down", 24, 16, None).unwrap(),
-        Operation::key(7, "up", false).unwrap(),
+        Operation::key(None, "up", false).unwrap(),
     ] {
         let Operation::Input { kind, target, ref data } = operation else { unreachable!() };
         let expected = data.clone();
         assert!(matches!(call(&owner, operation).unwrap(), Reply::Accepted { .. }));
         awakened.recv_timeout(Duration::from_secs(5)).unwrap();
         let message = admitted.try_recv().unwrap();
-        assert!(matches!(message.source, InputSource::Tool));
+        assert!(matches!(message.source, InputSource::Tool { .. }));
         let input = message.input;
         assert_eq!((input.kind as u32, input.target, input.data), (kind, target, expected));
     }
-    for kind in [EventKind::Key, EventKind::Pointer] {
+    for kind in [EventKind::WindowKeyboard, EventKind::WindowPointer] {
         assert!(
             call(&owner, Operation::Input { kind: kind as u32, target: 7, data: vec![] }).is_err()
         );
@@ -1547,7 +1904,7 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
         Output::ShowRequested { owner_generation: 2, presentation: 1 }
     ));
     assert!(lifecycle.is_empty());
-    publisher.frame(Some(vec![1, 2, 3]), &["Fresh owner".into()]);
+    publisher.frame(Some(vec![1, 2, 3]), None, &["Fresh owner".into()]);
     let Reply::Logs(resumed) = paused_reader.join().unwrap().unwrap() else { panic!() };
     assert!(resumed.reset && resumed.cursor.generation == 2);
     let Reply::Logs(batch) = call(&owner, Operation::Logs { after: Some(cursor) }).unwrap() else {

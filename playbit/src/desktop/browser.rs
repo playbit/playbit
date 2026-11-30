@@ -24,7 +24,9 @@ mod records;
 mod schema;
 mod scrolling;
 mod values;
+mod volume_invitation;
 pub(super) use failure::Failure;
+pub(super) use files::format_byte_size;
 pub(super) use navigation::ListNavigation;
 pub(super) use records::settle_record_publication;
 #[cfg(test)]
@@ -48,6 +50,10 @@ impl gpui::EventEmitter<Notice> for Browser {}
 
 pub struct Browser {
     pub volume: Volume,
+    pub(super) interaction_revision: u64,
+    pub(super) volume_invitation: Option<super::volume_invitations::Review>,
+    pub(super) owner_name: Option<String>,
+    invitation_link_focus: gpui::FocusHandle,
     volume_details: Option<crate::store::VolumeDetails>,
     permission_refresh: failure::PermissionRefresh,
     payload_size: payload_size::PayloadSize,
@@ -57,6 +63,7 @@ pub struct Browser {
     finder_volume: bool,
     signed_in_account: Option<Id>,
     signed_in_name: Option<String>,
+    permission_names: permissions::Names,
     open_target: Option<values::Target>,
     send: RequestSender,
     catalog: namespace::Catalog,
@@ -133,11 +140,16 @@ impl Browser {
                 .is_ok()
         });
         let mut browser = Self {
+            interaction_revision: 0,
+            volume_invitation: None,
+            owner_name: None,
+            invitation_link_focus: cx.focus_handle().tab_stop(true),
             finder_volume: volume.personal,
             available_volumes: vec![volume.clone()],
             shared_volume_owners: BTreeMap::new(),
             signed_in_account: None,
             signed_in_name: None,
+            permission_names: Default::default(),
             open_target: None,
             volume,
             volume_details: None,
@@ -230,10 +242,18 @@ impl Browser {
         cx.notify();
     }
 
-    pub(super) fn set_account(&mut self, account: Id, display_name: Option<&str>) {
+    pub(super) fn set_account(&mut self, account: Id, display_name: Option<&str>) -> bool {
+        let display_name = display_name.map(str::trim).filter(|name| !name.is_empty());
+        if self.signed_in_account == Some(account) && self.signed_in_name.as_deref() == display_name
+        {
+            return false;
+        }
+        if self.signed_in_account != Some(account) {
+            self.permission_names.reset_account();
+        }
         self.signed_in_account = Some(account);
-        self.signed_in_name =
-            display_name.map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
+        self.signed_in_name = display_name.map(str::to_owned);
+        true
     }
 
     fn request_session(&self) -> Option<Box<[u8; 32]>> {
@@ -297,6 +317,7 @@ impl Browser {
         self.open_target = None;
         self.name.update(cx, |editor, cx| editor.clear(cx));
         if self.selected != Some(entry) {
+            self.did_interact();
             self.catalog_navigation_changed();
         }
         self.selected = Some(entry);
@@ -390,6 +411,10 @@ impl Browser {
         self.selected.is_none()
     }
 
+    fn did_interact(&mut self) {
+        self.interaction_revision = self.interaction_revision.wrapping_add(1);
+    }
+
     pub(in crate::desktop) fn has_pending_entry_operation(&self) -> bool {
         self.creating_entry.is_some() || self.files.busy() || self.renaming.is_some()
     }
@@ -397,6 +422,9 @@ impl Browser {
     pub(in crate::desktop) fn show_volume(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.prepare_navigation(cx) {
             return false;
+        }
+        if !self.is_showing_volume() {
+            self.did_interact();
         }
         self.clear_selected_view(cx);
         true
@@ -622,7 +650,10 @@ impl Browser {
         if details.entry.deleted || !details.readable || self.entry_is_hidden(details.entry.id) {
             self.clear_blob_preview(cx);
         }
-        let Some(details) = self.project_deleted_details(details, cx) else { return true };
+        let Some(mut details) = self.project_deleted_details(details, cx) else { return true };
+        // Availability observations belong to the selected preview. Advancing
+        // past an unrelated hint leaves cached entry metadata and size intact.
+        let availability = std::mem::take(&mut details.file_availability);
         if self.database_open {
             self.database_open = false;
             if details.entry.deleted
@@ -678,8 +709,8 @@ impl Browser {
             self.clear_selected_view(cx);
             return true;
         }
-        self.refresh_blob_preview(cx);
-        changed || opening || history_changed || kv_changed
+        let preview_changed = self.refresh_blob_preview(availability, cx);
+        changed || opening || history_changed || kv_changed || preview_changed
     }
 
     fn deleted_name_discard(
@@ -723,14 +754,13 @@ impl Browser {
         value: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        host_text::element(value.into(), self.text_id(key, cx), false, false)
+    }
+
+    fn text_id(&mut self, key: &str, cx: &mut Context<Self>) -> gpui::accesskit::NodeId {
         self.rendered_text.insert(key.to_owned());
         let identity = self.text_ids.entry(key.to_owned()).or_insert_with(|| cx.new(|_| ()));
-        host_text::element(
-            value.into(),
-            text_editor::accessibility_text_ids(identity.entity_id()).0,
-            false,
-            false,
-        )
+        text_editor::accessibility_text_ids(identity.entity_id()).0
     }
 
     fn control(
@@ -749,6 +779,7 @@ impl Browser {
         let activate: controls::Activate = Rc::new(move |_, cx| {
             let _ = weak.update(cx, |this, cx| {
                 let _timing = crate::trace::Span::new("ui.browser.action");
+                this.did_interact();
                 activate(this, cx);
                 cx.notify();
             });
@@ -798,6 +829,7 @@ impl Browser {
             control.set_activation(Rc::new(move |id, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     let _timing = crate::trace::Span::new("ui.browser.action");
+                    this.did_interact();
                     activate(id, this, cx);
                     cx.notify();
                 });
@@ -817,7 +849,9 @@ impl Render for Browser {
             self.start_detail_loading(cx);
         }
         self.request_payload_size();
+        self.permission_names.rendered = false;
         let panes = self.panes(window, cx);
+        self.permission_names.finish_render();
         self.focus_kv_editor(window, cx);
         self.focus_rename(window, cx);
         if self.error.is_empty() {

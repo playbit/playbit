@@ -477,6 +477,12 @@ impl TestAppContext {
         self.test_window(window).window_can_drag_at(position)
     }
 
+    /// Activate the enabled AppKit titlebar accessory on a test window.
+    #[cfg(target_os = "macos")]
+    pub fn click_titlebar_button(&self, window: AnyWindowHandle) -> bool {
+        self.test_window(window).click_titlebar_button()
+    }
+
     /// Returns the `TestWindow` backing the given handle.
     pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
         self.app
@@ -846,6 +852,12 @@ impl VisualTestContext {
     /// Make sure you've called [VisualTestContext::draw] first!
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
         self.test_window(self.window).simulate_input(event.to_platform_input());
+        self.background_executor.run_until_parked();
+    }
+
+    /// Dispatch a native accessibility request to the completed window frame.
+    pub fn simulate_accessibility_action(&mut self, request: accesskit::ActionRequest) {
+        self.update(|window, cx| window.dispatch_accessibility_action(request, cx));
         self.background_executor.run_until_parked();
     }
 

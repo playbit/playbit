@@ -274,6 +274,7 @@ impl Shell {
             browser.update(cx, |browser, cx| {
                 browser.retire_history();
                 browser.retire_payload_size();
+                browser.set_permission_names_online(false, cx);
                 cx.notify();
             });
         }
@@ -334,15 +335,25 @@ impl Shell {
             let age =
                 response.recovery_started.map_or(std::time::Duration::ZERO, |at| at.elapsed());
             let delay = crate::engine::restart::NOTICE_AFTER.saturating_sub(age);
+            let startup_error =
+                response.recovery_started.and(response.result.as_ref().err()).cloned();
             self.recovery_notice = Some(cx.spawn(async move |shell, cx| {
                 cx.background_executor().timer(delay).await;
                 let _ = shell.update(cx, |shell, cx| {
+                    use crate::ui::desktop::alert::{self, Kind};
                     if shell.engine_recovering {
-                        crate::ui::desktop::alert::show(
-                            crate::ui::desktop::alert::Kind::RecoverySlow,
-                            "Playbit is still trying to reconnect to its background process.",
-                            cx,
-                        );
+                        if let Some(error) = &startup_error
+                            && shell.enrolled.is_none()
+                            && cx.windows().is_empty()
+                        {
+                            alert::show(Kind::EngineStartup, error, cx);
+                        } else {
+                            alert::show(
+                                Kind::RecoverySlow,
+                                "Playbit is still trying to reconnect to its background process.",
+                                cx,
+                            );
+                        }
                     }
                 });
             }));
@@ -524,18 +535,24 @@ impl Shell {
     }
     fn apply_status_volumes(
         &mut self,
-        mut status_volumes: Option<Vec<crate::store::Volume>>,
+        status_volumes: Option<Vec<crate::store::Volume>>,
         scoped_volumes: Vec<crate::store::Volume>,
+        invitations: Vec<crate::store::Id>,
+        invitation_owners: BTreeMap<crate::store::Id, String>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(volumes) = &mut status_volumes {
-            super::sidebar_view::sort_volumes(volumes);
-        }
-        let volumes_changed = status_volumes.as_ref().is_some_and(|volumes| {
-            volumes != &self.volumes || scoped_volumes != self.scoped_volumes
-        });
-        if let Some(volumes) = status_volumes {
+        if let Some(mut volumes) = status_volumes {
+            super::sidebar_view::sort_volumes(&mut volumes);
+            let invitations: std::collections::BTreeSet<_> = invitations.into_iter().collect();
+            let invited: Vec<_> =
+                volumes.extract_if(.., |volume| invitations.contains(&volume.id)).collect();
+            let volumes_changed = volumes != self.volumes
+                || invited != self.invited_volumes
+                || scoped_volumes != self.scoped_volumes
+                || invitation_owners != self.volume_invitation_owners;
             self.volumes = volumes;
+            self.invited_volumes = invited;
+            self.volume_invitation_owners = invitation_owners;
             self.scoped_volumes = scoped_volumes;
             if self.volume_rename.as_ref().is_some_and(|rename| {
                 !self.volumes.iter().any(|volume| volume.id == rename.volume())
@@ -550,16 +567,20 @@ impl Shell {
                 self.browser = None;
             }
             if let Some(browser) = &self.browser {
-                browser.update(cx, |browser, _| {
+                browser.update(cx, |browser, cx| {
                     self.set_browser_volumes(browser);
                     if let Some(volume) = self.catalog_volume(browser.volume.id) {
                         browser.volume = volume.clone();
                     }
                     browser.refresh();
+                    if volumes_changed {
+                        cx.notify();
+                    }
                 });
             }
+            return volumes_changed;
         }
-        volumes_changed
+        false
     }
     fn apply_invitation_status(
         &mut self,
@@ -641,6 +662,7 @@ impl Shell {
         }
         if account_changed {
             self.applications = Default::default();
+            self.volume_decision = None;
         }
         if self.account_profile.unlocked && self.account.id != crate::store::Id::from_bytes([0; 16])
         {
@@ -654,6 +676,8 @@ impl Shell {
         let volumes_changed = self.apply_status_volumes(
             response.status_volumes.take(),
             std::mem::take(&mut response.status_scoped_volumes),
+            std::mem::take(&mut response.volume_invitations),
+            std::mem::take(&mut response.volume_invitation_owners),
             cx,
         );
         let mut saved_invitations_changed =
@@ -778,8 +802,10 @@ impl Shell {
             self.recent_sessions.retain(|session| session != &id);
             self.recent_sessions.insert(0, id.clone());
             self.recent_sessions.truncate(256);
-            self.selected = Some(prepared);
-            self.refresh_logs(cx);
+            if self.opening.as_deref() == Some(&id) || self.selected_session_id() == Some(&id) {
+                self.selected = Some(prepared);
+                self.refresh_logs(cx);
+            }
             if self.opening.as_deref() == Some(&id) {
                 self.opening = None;
                 self.joining = false;
@@ -908,6 +934,7 @@ impl Shell {
         if !self.begin_response(&mut response, cx) {
             return;
         }
+        self.finish_volume_decision(&response, cx);
         if !self.receive_invitation_admission(&response, cx) {
             return;
         }
@@ -936,6 +963,14 @@ impl Shell {
             return;
         }
         let _timing = crate::trace::Span::new("ui.apply_response");
+        if let Some((admission, names)) = response.permission_names.take() {
+            if let Some(browser) = &self.browser {
+                browser.update(cx, |browser, cx| {
+                    browser.receive_permission_names(admission, names, cx)
+                });
+            }
+            return;
+        }
         if let Some(status) = response.status_ap_connection.take() {
             self.ap_status.update(cx, |indicator, cx| indicator.set(Some(status), cx));
         }
@@ -993,6 +1028,23 @@ impl Shell {
         }
         if let Some(sessions) = response.application_catalog.take() {
             self.apply_application_catalog(sessions, cx);
+            if response.result.is_ok()
+                && let Some(credit) = &response.credit
+            {
+                self.applications.checked_creation_catalog(credit.admission());
+            }
+        }
+        if let Some(browser) = &self.browser {
+            let online = self.ap_status.read(cx).live();
+            browser.update(cx, |browser, cx| {
+                if browser
+                    .set_account(self.account.id, self.account_profile.display_name.as_deref())
+                {
+                    cx.notify();
+                }
+                browser.set_permission_names_online(online, cx);
+                browser.set_permission_participant_names(&self.applications.participant_names, cx);
+            });
         }
         if viewing_app_volume && !self.applications.root_open && self.prepare_browser_navigation(cx)
         {
@@ -1000,17 +1052,19 @@ impl Shell {
         }
         if let Some(id) = response.volume_label.take() {
             if let Some(volume) = response.volume_created.take()
-                && let Some(row) = self.volumes.iter_mut().find(|row| row.id == id)
+                && let Some(previous) = self.volumes.iter().position(|row| row.id == id)
             {
-                *row = volume;
-                super::sidebar_view::sort_volumes(&mut self.volumes);
+                self.volumes.remove(previous);
+                let position = self.insert_ordinary_volume(volume);
+                if self.browser.as_ref().is_some_and(|browser| browser.read(cx).volume.id == id) {
+                    self.reveal_ordinary_volume_page(position);
+                }
             }
             self.finish_volume_rename(id, response.result.is_ok(), cx);
         } else if let Some(volume) = response.volume_created.take() {
             let id = volume.id;
             if !self.volumes.iter().any(|row| row.id == id) && self.volumes.len() < 256 {
-                self.volumes.push(volume.clone());
-                super::sidebar_view::sort_volumes(&mut self.volumes);
+                self.insert_ordinary_volume(volume.clone());
             }
             if !self.sidebar_volumes
                 || self.volume_rename.is_some()
@@ -1107,6 +1161,10 @@ impl Shell {
             invitation_resume: None,
             saved_invitations: Vec::new(),
             volumes: Vec::new(),
+            invited_volumes: Vec::new(),
+            volume_invitation_owners: BTreeMap::new(),
+            volume_decision: None,
+            volume_page: 0,
             scoped_volumes: Vec::new(),
             sessions: Vec::new(),
             first_account_update: false,
@@ -1114,6 +1172,7 @@ impl Shell {
             sign_in: None,
             sign_in_opening: false,
             channel_switching: false,
+            show_environment_selector: crate::engine::profile::testing_profile_directory_exists(),
             channel: crate::release_channel::ReleaseChannel::Public,
             account_key_backup: Default::default(),
             account_profile: AccountProfile { agreement_required: false, replacement_required: false, display_name: None, unlocked: false, initialized: false },
@@ -1136,6 +1195,7 @@ impl Shell {
             navigation_controls: BTreeMap::new(),
             browser: None,
             browser_notice: None,
+            browser_decision: None,
             draft_retirement: None,
             _draft_observer: cx.observe_global::<drafts::Drafts>(|host,cx| {
                 if let Some(browser)=&host.browser {
@@ -1239,12 +1299,20 @@ mod status_bar_tests {
                 )
             });
             host.select_sidebar_session(second.clone(), cx);
-            host.apply_prepared(Some(prepared), cx);
+            host.apply_prepared(Some(prepared.clone()), cx);
             assert_eq!(host.selected_session_id(), Some(second.as_str()));
             assert!(host.selected_details().is_none());
             assert_eq!(host.logs.read(cx).session.as_deref(), Some(second.as_str()));
             assert!(
                 !host.logs.read(cx).lines.iter().any(|line| line.message == "first-session log")
+            );
+            // Selecting an app overview clears both sources of session selection.
+            host.sidebar_session = None;
+            host.selected = None;
+            host.apply_prepared(Some(prepared), cx);
+            assert!(
+                host.selected_session_id().is_none(),
+                "late preparation keeps the app overview"
             );
         });
     }

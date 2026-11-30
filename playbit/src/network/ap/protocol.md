@@ -859,7 +859,9 @@ sequenceDiagram
 
 ## Testing HELLO extension
 
-This optional extension authenticates a client in an isolated Testing namespace.
+The client codec and testing service implement this extension. Deployment and
+qualification are tracked separately; protocol support is not evidence that an
+endpoint has passed those gates.
 
 The testing request flag is exactly `0x01`; combinations with any other flag are
 invalid. Source and destination must be empty. The body is:
@@ -888,13 +890,15 @@ Success returns HELLO status 0 with the same credential body as successful
 REGISTER (the four-byte lengths, token, instance ID, CA and instance certificate).
 The client generates and retains its ordinary private key. Key authentication
 skips only email verification, never identity, TLS, encryption, ownership,
-invitation possession, consent or volume/session authorization.
+invitation possession, consent or volume/session authorization. Normal enrollment
+on the testing AP requires a verified address whose exact domain is `playb.it`.
 
 The authenticated namespace is immutable for that connection and all its streams.
 No operation field, source name, destination, logical ID or filesystem path can
 select another namespace. Accounts, enrollment/recovery credentials, operation
 receipts, app publications, replicas, blobs, subscriptions, routing and caches are all
 scoped. Equal logical IDs in different namespaces name independent resources.
+Production has no testing prefix or alternate storage path.
 
 ## Service operations
 
@@ -903,7 +907,7 @@ UTF-8 JSON body. `ServiceRequest` in `operation.rs` is tagged by `op` using
 snake_case; unknown fields are rejected. Every request carries `operation_id`.
 The corresponding `ServiceResponse` echoes it and carries `ok`, `code`, `error`, `denial` and
 operation-specific `data`. Never infer success from EOF or connection health.
-Identifiers use canonical Bitcoin base58 with the decoded byte widths enforced by that schema; see the [identifier codecs](../../identifier.rs).
+Identifiers use canonical Bitcoin base58 with the decoded byte widths enforced by that schema; see [identifier text](../../../../docs/identifiers.md).
 
 Native transports share `ap::service`, available with `ap-protocol`. It validates
 requests before encoding, checks DIRECT/service reply envelopes, correlates the
@@ -939,7 +943,7 @@ flowchart LR
 | Discovery | describe |
 | Registration/content | register_volume, register_session, upload_build, get_blob, resolve_volume_grantee, volume_usage |
 | Publisher signing | issue_publisher_certificate, get_publisher_key_status, revoke_publisher_key |
-| App publications | get_app, get_build_identity, get_app_display, list_apps, list_app_builds, set_app_enabled, delete_app, publish_app |
+| App publications | get_app, get_build_identity, get_app_display, list_apps, list_app_builds, set_app_build_notes, set_app_enabled, delete_app, publish_app |
 | Sessions/invitations | open_session, resolve_session, read_invitation, watch_invitation, advance_session |
 | Replicas | provision_replica, sync_database, subscribe_replica, publish_replica, sync_account, subscribe_account, publish_account |
 | Private peers | peer_listen, peer_request, peer_reply |
@@ -1093,10 +1097,18 @@ binding even when a retained receipt permits an expired certificate's exact buil
 same verified app identity and `expected_revision` (zero for first publication).
 The selected build, first-publication history and operation receipt commit
 atomically, fenced against the exact checked publisher-key state.
+`set_app_build_notes` takes the app identity, a published `build_id`, the current
+`expected_revision` and a required `notes` string. Only the authenticated
+publisher can correct a build's notes. An empty string clears them. The same
+32 KiB JSON-escaped text limit applies to publication and correction.
+The correction retains the build's original `published_at` and the app's
+current build selection. For the current build, `get_app` and
+`list_app_builds` both return the corrected text. A successful edit advances
+the app revision and notifies subscribers on its publication-history channel.
 `set_app_enabled` and `delete_app` also require the publisher and current revision;
 deletion requires a disabled app and is permanent. Retained sessions keep their
 bindings and data. New ordinary App-following registrations require an active
-publication and a build from its immutable history, with availability and signer
+publication and a previously published build, with availability and signer
 conditions checked atomically at registration.
 
 `list_apps` is publisher-account-scoped. App and history pages contain at most
@@ -1177,6 +1189,15 @@ length u32LE and app-ID UTF-8 bytes. The service routes this observer only to it
 internal `app` topic, with no session ID, possession proof, message key or
 membership. It forwards an empty acknowledgment and server-authored
 `UpdateAvailable` controls only. Further client input terminates the observer.
+
+An app overview subscribes in the same way to the publication-history address.
+Derive its 32 bytes with BLAKE3 `derive_key`, using the context
+`app.playbit.app-history.v1` and the app's raw 32-byte update hash as input.
+Publishing and changing availability notify both addresses. Editing notes
+notifies only the history address. On subscription acknowledgment and each
+notification, readers reconcile history through the visibility-checked service
+operations. Notifications carry no notes or build data.
+
 Local Exact selections need no remote observer. Local app instance joins, named
 channels and publications remain unsupported.
 
@@ -1386,6 +1407,15 @@ different committed entry even when the new source's clock is lower. A successfu
 response has no data. Clients can publish an already-synchronized name when
 they connect, including after upgrading a profile that has no pending account writes.
 
+APs advertising `account-display-names.v1` support the authenticated
+`get_account_display_names` operation. Its `account_ids` array contains 1–17
+distinct canonical 16-byte account IDs. Any signed-in caller can look up an
+exact ID in the connection's AP namespace. Success data is an array of
+`{"account_id": "...", "display_name": "..."}` objects in request order. It
+omits accounts without a published name and unknown IDs in the same way. The
+response body is limited to 24 KiB. Names follow the same 256-byte UTF-8 rules
+as publication and serve only as display labels.
+
 The account kvdb's public hash key is BLAKE3 derive-key with context
 `app.playbit.account.tree.v1` and the 16-byte account ID as input. This is a tree
 hashing parameter, not an encryption key. Clients derive two 32-byte keys with
@@ -1458,6 +1488,7 @@ Local mutation commits synchronously. While retaining its existing volume
 operation guard, the store enqueues the actual committed delta without waiting
 for AP. A feed epoch and checked global sequence identify that publication;
 they are not recipient delivery cursors. Failed transactions publish nothing.
+The bounded feed and projection allocations are in the internal performance contract.
 Overflow and oversized transactions produce an explicit recovery boundary.
 
 AP receives the complete bounded delta before acquiring transaction/authority
@@ -1598,6 +1629,152 @@ share the existing recovery importer. Existing device session adoption/denial
 remain local; session-scoped consent retains newer local intent and cannot admit
 an unknown or foreign-owned volume. 
 
+## Direct personal volume invitations
+
+Discovery advertises `volume-invitations.v1` when AP can retain and deliver
+account-addressed volume invitations. Owner operations require the authenticated
+owner of the registered volume. A recipient watches its own inbox on the
+existing connection. Direct volume sharing uses its own operations and requires
+no session, app, invitation link or session possession proof.
+
+1. The client registers a dedicated X25519 public encryption key with
+   `RegisterVolumeInvitationKey`. The immutable account vault verifier must
+   verify an Ed25519 signature over ASCII `app.playbit.volume-invitation.key.v1`,
+   a zero byte, the raw 16-byte account ID, and the 32-byte public key.
+2. The owner publishes the source ACL clock and sorted direct human recipients
+   with `PutVolumeInvitationPolicy`. `ListVolumeInvitationRecipients` pages
+   through prior deliveries, with at most 32 recipient/clock pairs per page.
+   `GetVolumeInvitationKey` accepts a recipient in the current policy. An
+   absent key returns null. An account-neutral `key_ready` wakes a subscribed
+   owner to recheck missing recipients. The bounded AP interest filter can
+   coalesce readiness and can cause an extra recheck.
+3. `PutVolumeInvitation` carries the volume, recipient, original source clock
+   and either a recipient-sealed envelope or a withdrawal. The envelope is
+   unpadded base64url of at most 4096 bytes. The volume name, database key and
+   blob key are inside it. AP checks membership and the precise policy version
+   at commit. An equivalent same-generation offer keeps the existing encrypted
+   bytes. A stale owner cannot restore a withdrawn recipient.
+   The binary envelope begins with version byte 1 and a 32-byte encapsulated
+   key, followed by RFC 9180 base-mode HPKE ciphertext. The suite is
+   X25519/HKDF-SHA256/AES-128-GCM. HPKE info is the ASCII string
+   `app.playbit.volume-invitation.envelope.v1`. Associated data concatenates
+   the raw 16-byte owner, recipient and volume IDs, then the original ACL clock
+   as a little-endian u64. Plaintext is JSON with `volume` and `credentials`.
+4. `WatchVolumeInvitations` first returns a correlated service acknowledgment.
+   Subsequent flags-zero service data frames carry a JSON `VolumeInvitationEvent`.
+   The initial stream sends each current upsert or withdrawal and then `ready`.
+   AP registers the watcher before reading this snapshot. Upserts, removals and
+   readiness events continue on that stream. Clients apply each volume's clock,
+   tolerating duplicates across the snapshot boundary. A terminal `gap` or
+   disconnect requires a replacement subscription.
+
+```mermaid
+sequenceDiagram
+    participant O as Owner device
+    participant A as AP
+    participant R as Recipient device
+    R->>A: Register signed encryption key
+    R->>A: Watch account invitations
+    A-->>R: Retained offers and withdrawals, then ready
+    O->>A: Publish current ACL clock and direct recipients
+    O->>A: Get recipient encryption key
+    A-->>O: Public key
+    O->>A: Store recipient-sealed volume at the ACL clock
+    A-->>R: Upsert
+    R->>R: Decrypt preview and save account decision
+    O->>A: Publish newer ACL removing recipient
+    A-->>R: Remove
+```
+
+A hosted personal volume's current, individually named human grantee may use
+ordinary unscoped catalog replication. AP checks current directory membership,
+the registered owner and personal role, the hosted index's named human grant,
+effective Read and revocation state. Event subscription installation and
+directory withdrawal share the volume ordering guard. Withdrawal retires a
+direct catalog subscription even when the hosted index is still catching up.
+Entry ACLs control each projection. Maintenance and initial control database
+provisioning remain owner operations.
+
+For a private personal volume, the registered owner uses `VolumePeerListen`.
+AP routes a request to an owner connection that successfully reconciled the
+volume's currently committed ACL clock. The connection retains its revision
+across listener setup and refreshes it on later grants. Recipients wait for a
+current owner when all online owner devices hold older revisions. A policy
+advance closes transfers and subscriptions admitted at the earlier revision,
+including when the same recipient retains a different permission.
+Private volume listeners have their own bounded per-account and global
+allowances so active app sessions retain their routing capacity.
+`VolumePeerRequest` and `VolumePeerSubscribe` admit the addressed recipient
+under the current directory policy. AP relays only ciphertext to the owner's
+authenticated connection. Direct `PeerEvent` records have empty session and
+build IDs. A live subscription sets `live` to true, uses the Index/Pull
+designation and keeps the authenticated duplex stream until a policy advance or
+disconnection. The existing `PeerReply` binds the responder's connection and
+request ID. The source checks the current data policy for each transfer.
+After an unavailable peer returns, the recipient receives `peer_available`
+on its inbox stream. AP also wakes a waiting writer when a finite relay slot
+becomes available or an owner claims an offer after its setup deadline.
+An inbox gap triggers a new grant snapshot. A writer with an active
+subscription resumes pending file delivery from its current catalog on
+either the readiness notice or the snapshot. AP keeps the selected owner
+device for later requests, even after its recipients disconnect. A later
+reader obtains metadata and file bodies from the same replica while that
+owner is listening and has reconciled the current ACL revision. If it
+disconnects or falls behind the committed ACL, AP may route to another
+eligible owner. That device can serve
+the file versions for which it has both metadata and retained bytes.
+
+A finite relay closes after 30 seconds without a complete frame forwarded
+in either direction, or after 120 seconds total. A file sender can stream the
+body while the receiver waits to acknowledge the complete version.
+
+A direct peer pull identifies a database, a file version, or an append-log page
+inside the encrypted stream. File bodies travel in bounded chunks. The receiver
+checks the authorized version and digest before admitting the bytes to its
+local cache. Append-log pages use the same source cut as the other backings in
+the volume snapshot, including an empty log.
+
+A direct file push names the entry in the authenticated `PeerEvent`. Its
+encrypted selector carries the exact `BlobVersion` linked in the owner's
+index. The owner checks the writer's current permission and replies ready.
+The writer streams the sealed body in chunks of at most 64 KiB. The owner
+rechecks authority, verifies the body and durably retains it, then returns
+the exact version in an encrypted receipt. Starting at READY, the writer
+allows 60 seconds for body transfer and another 30 seconds for the receipt.
+This includes time for buffered writes to reach the owner. The receipt settles that
+version in the writer's local upload queue. A missing receipt leaves it
+pending, so a reconnect may send the same version again.
+The receiving owner must also have effective Read on the entry. The sealed
+`private_file_owner_read` refusal defers that version while other eligible
+files can continue. A later grant of Read permits delivery of the pending body.
+
+When both file preparation slots are occupied, the private bulk worker waits
+for a slot within the transfer deadline. An owner whose slots stay full
+returns the sealed `private_file_owner_preparation_busy` refusal.
+A writer receiving that exact refusal may send a live `CHECKPOINT` with an
+empty payload. The owner returns an empty `RECEIPT` when a slot is available.
+Each subscription coalesces repeated waits while ordinary 16-byte checkpoints
+and catalog updates continue. The writer retries its durable outbox after
+that receipt, or on local slot release when its own preparation was deferred.
+Only a receipt carrying the exact uploaded version settles the outbox.
+
+A recipient that supports file availability notices sends a checkpoint with a
+16-byte all-zero nonce at the start of its encrypted live stream. The owner
+echoes the checkpoint before emitting notices on that stream. After retaining
+a writer's upload, it may send a `FILE_AVAILABLE` frame (kind 11) containing
+the 15-byte entry ID and 15-byte revision ID. The owner checks that the
+recipient can read that exact current version. The hint lets a recipient
+retry a failed file read or preview. Every fetch still verifies current Read
+permission, the file version and its digest. Older readers receive their
+ordinary live deltas. Older owners echo the checkpoint and continue serving
+their supported operations.
+
+When a recipient explicitly synchronizes a private volume, its publisher drains
+the committed local changes and sends a checkpoint on the live stream after
+those deltas. The owner echoes the checkpoint after applying the preceding
+deltas durably. A disconnected peer, a feed gap or a missed deadline fails
+the checkpoint. Ordinary local edits continue without waiting for this exchange.
+
 ## Invitation envelopes and readiness
 
 `RegisterSession` carries the creator's sealed invitation envelope (base64url,
@@ -1667,9 +1844,27 @@ connection replaces the selected observer; stale/canceled tasks cannot publish
 into its replacement. Web observation uses the shared AP worker and closes
 its stream on cancellation or before app bootstrap. 
 
+The AP reserves at most 128 operation-header readers and 128 account-private raw
+routing streams across testing namespaces. Excess streams are reset without
+admitting work. Raw routing retains at most 128 channels and 8 MiB of shared
+queued frames; capacity exhaustion ends that routing stream. These credits are
+separate from ordinary-operation and replica-subscription budgets, so stalled
+header readers cannot consume ordinary interactive-operation credits.
 Native QUIC endpoints use 512 KiB receive credit per stream and 2 MiB per
 connection, and retain at most 2 MiB of unacknowledged send payload per connection. Frames and streamed
 content larger than these windows are transferred incrementally.
+
+
+The native local engine can opt into privileged integration fixtures with
+`PLAYBIT_CHANNEL=testing` and `PLAYBIT_TESTING_CREDENTIALS`
+pointing to a private, at-most-1-KiB JSON file (`key` and `namespace`, each a base58-encoded 16-byte value), together with a fresh custom `PLAYBIT_PROFILE`. Default Public and Testing
+profiles reject these credentials. Ordinary support-user Testing needs no fixture
+key. The integration profile stores no testing key in
+the profile. A persistent namespace marker prevents ordinary-profile conversion,
+namespace switching and fallback to ordinary account authentication. Binding runs
+under the exclusive store lock before account metadata opens. DNS/TLS/testing HELLO run
+in background account bootstrap after local engine readiness. This local setup
+does not change the wire framing or server authorization rules above.
 
 
 ### Onboarding receipts
@@ -1745,26 +1940,31 @@ or session admission. The response header contains `content_length` and `hash`,
 followed by ordinary transfer chunks and the final service response. Fetching
 code or encrypted bytes never admits a session or grants decryption credentials.
 
-Unauthenticated HTTP reads use `https://blob.playbit.app/{hash}`. Successful
-immutable objects are cacheable for one year. Clients verify the content hash
-before retaining bytes. The HTTP ETag is separate from the BLAKE3 hash.
-An anonymous request for a missing object can return HTTP 403. Authenticated
-`get_blob` distinguishes missing content from storage unavailability.
+Unauthenticated HTTP reads use `https://blob.playbit.app/{hash}`. Cloudflare
+routes directly to S3's HTTPS REST endpoint, rewriting the path to `blobs/{hash}`;
+AP carries no HTTP response bytes. Successful immutable objects are cacheable for
+one year. Redirects and errors are not stored in the edge cache. Clients verify
+the content hash before retaining bytes. S3 supplies Content-Length and its own
+ETag, which is not the content hash. Anonymous missing-object requests can return
+S3's 403 AccessDenied because bucket listing remains private; authenticated
+`get_blob` distinguishes not-found from storage unavailability. AP reads retain
+the ordinary bulk admission limits.
 
-App bundles and encrypted volume blobs share the hash-addressed content store.
-Volume receipts still attribute durable storage to a volume, and upload
-authorization resolves its current immutable reference. Public reads of a
-volume blob return its encrypted envelope.
+App bundles and encrypted volume blobs share the same content store and
+`blobs/{hash}` backing-store keys. Volume receipts still attribute durable storage
+to a volume, and upload authorization still resolves its current immutable
+reference. Public reads return encrypted volume envelopes, never plaintext keys.
 
 ```mermaid
 flowchart LR
-    Session[Encrypted account session record] --> Fetch[Client build fetcher]
-    Fetch -->|get_blob hash| AP[Authenticated AP transport]
-    Fetch -->|GET /hash| HTTP[Public content endpoint]
-    AP --> Verify[Verify hash and package]
-    HTTP --> Verify
-    Verify --> Local[Local build cache]
-    Local -->|Completion notification| Sidebar[Name and build state]
+    Session[Encrypted account session record and last known app name] -->|Session becomes known| Cache[Bounded client build fetcher]
+    Cache -->|get_blob hash| AP[AP content store]
+    HTTP[Unauthenticated GET blob.playbit.app/hash] --> Edge[Cloudflare immutable cache]
+    Edge -->|Cache miss, HTTPS| Backing
+    AP --> Disk[Verified local content cache]
+    AP --> Backing[blobs/hash in durable object storage]
+    Cache -->|Validate package and hash, commit bytes| Local[Local build cache]
+    Local -->|Completion notification| Sidebar[Name and explicit build state]
 ```
 
 An encrypted account invitation record also carries `app_name`, either a last

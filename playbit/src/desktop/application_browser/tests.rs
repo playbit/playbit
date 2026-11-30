@@ -63,6 +63,136 @@ fn draw(visual: &mut gpui::VisualTestContext) {
 }
 
 #[gpui::test]
+fn play_starts_a_session_for_an_app_and_resumes_the_selected_session(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (host, window, requests) = scope(cx);
+    let session = host.update(cx, |host, cx| {
+        let session = host.applications.catalog[0].clone();
+        assert!(host.select_application_target(Target::Application(session.app.clone()), cx));
+        session
+    });
+    cx.run_until_parked();
+    while requests.try_recv().is_ok() {}
+    test_support::focus_button(window, "application-play", cx);
+    test_support::press(window, "enter", cx);
+    host.update(cx, |host, cx| {
+        // A failed connect sent no request, so Play is immediately available again.
+        assert!(!host.applications.creation_uncertain(&session.app));
+        assert!(host.error.contains("Could not contact the local engine"));
+        // If the socket broke after submission, a local status read cannot
+        // establish that the create has finished. Retained sessions still open.
+        let app = host.applications.apps[0].clone();
+        assert!(host.applications.register_uncertain_creation(app, false));
+        host.apply_application_catalog(vec![session.clone()], cx);
+        assert!(host.applications.creation_uncertain(&session.app));
+        assert!(host.selected_session_id().is_none());
+        assert!(host.select_application_target(Target::Application(session.app.clone()), cx));
+        assert!(requests.is_empty(), "a local Status cannot settle a broken creation socket");
+        assert!(host.select_application_target(Target::Session(session.id.clone()), cx));
+    });
+    cx.run_until_parked();
+    test_support::focus_button(window, "application-play", cx);
+    test_support::press(window, "enter", cx);
+    assert!(matches!(requests.try_recv(), Ok(Message::Request(QueuedRequest {
+        request: Request::PrepareSession { session: id }, ..
+    })) if id == session.id));
+    host.update(cx, |host, cx| {
+        let mut created = session.clone();
+        created.id = crate::identifier::encode(&[9; 32]);
+        host.apply_application_catalog(vec![session, created], cx);
+        assert!(host.applications.uncertain_creations.is_empty());
+    });
+}
+
+#[gpui::test]
+fn lost_create_reply_after_catalog_update_leaves_play_available(cx: &mut gpui::TestAppContext) {
+    let (host, _, requests) = scope(cx);
+    host.update(cx, |host, cx| {
+        let session = host.applications.catalog[0].clone();
+        let app = host.applications.apps[0].clone();
+        assert!(host.select_application_target(Target::Application(app.identity.clone()), cx));
+        let mut created = session.clone();
+        created.id = crate::identifier::encode(&[9; 32]);
+        host.apply_application_catalog(vec![session, created], cx);
+        assert!(!host.applications.register_uncertain_creation(app.clone(), false));
+        assert!(!host.applications.creation_uncertain(&app.identity));
+        assert!(host.selected_session_id().is_none());
+        while requests.try_recv().is_ok() {}
+        assert!(host.select_application_target(Target::Application(app.identity), cx));
+        assert!(requests.is_empty(), "the visible session settled the create");
+    });
+}
+
+#[gpui::test]
+fn creation_only_opens_the_new_session_from_its_initiating_view(cx: &mut gpui::TestAppContext) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum View {
+        Overview,
+        User,
+        Entry(u8),
+    }
+    use View::*;
+    let (host, _, requests) = scope(cx);
+    host.update(cx, |host, cx| {
+        let app = host.applications.apps[0].clone();
+        let volume = host.scoped_volumes[0].id;
+        let navigate = |host: &mut Shell, view, cx: &mut Context<Shell>| {
+            if view == Overview {
+                let target = Target::Application(app.identity.clone());
+                assert!(host.select_application_target(target, cx));
+                return;
+            }
+            if !host.applications.root_open {
+                let target = Target::Scope { role: Role::User, volume, session: false };
+                assert!(host.select_application_target(target, cx));
+            }
+            if let Entry(byte) = view {
+                let id = crate::store::EntryId::from_bytes([byte; 15]).expect("nonzero entry ID");
+                let browser = host.browser.as_ref().expect("open app scope");
+                browser.update(cx, |browser, cx| browser.open_database(id, cx));
+            }
+        };
+        let cases: &[(View, &[View])] = &[
+            (Overview, &[]),
+            (Overview, &[User]),
+            (Overview, &[User, Overview]),
+            (User, &[Overview]),
+            (User, &[]),
+            (User, &[Entry(1)]),
+            (Entry(1), &[Entry(2)]),
+            (Entry(1), &[Entry(2), Entry(1)]),
+            (Entry(1), &[]),
+        ];
+        for (index, &(from, visits)) in cases.iter().enumerate() {
+            let mut created = host.applications.catalog[0].clone();
+            created.id = crate::identifier::encode(&[9 + index as u8; 32]);
+            navigate(host, Overview, cx);
+            if from != Overview {
+                navigate(host, from, cx);
+            }
+            let origin = host.application_creation_view(&app.identity, cx).expect("app view");
+            for &to in visits {
+                navigate(host, to, cx);
+            }
+            while requests.try_recv().is_ok() {}
+            host.open_created_application_session(app.clone(), created.clone(), origin, cx);
+            assert!(host.applications.catalog.iter().any(|s| s.id == created.id));
+            assert_eq!(
+                host.selected_session_id(),
+                visits.is_empty().then_some(created.id.as_str())
+            );
+            let opened = std::iter::from_fn(|| requests.try_recv().ok()).any(|message| {
+                matches!(message, Message::Request(QueuedRequest {
+                    request: Request::PrepareSession { session }, ..
+                }) if session == created.id)
+            });
+            assert_eq!(opened, visits.is_empty());
+        }
+    });
+}
+
+#[gpui::test]
 fn loaded_invitation_row_opens_consent_and_becomes_a_retained_session(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -398,6 +528,54 @@ fn ready_shared_browser_keeps_session_only_on_the_selected_route(cx: &mut gpui::
     });
 }
 
+#[gpui::test]
+fn uncertain_fresh_session_requires_an_explicit_successful_catalog_check(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (host, _, requests) = scope(cx);
+    let (send, receive) = async_channel::bounded(1);
+    let session = host.update(cx, |host, cx| {
+        Shell::watch_responses(host.send.clone(), receive, cx);
+        let session = host.applications.catalog[0].clone();
+        assert!(host.select_application_target(Target::Application(session.app.clone()), cx));
+        while requests.try_recv().is_ok() {}
+        host.applications.action_busy = true;
+        host.toggle_application(cx);
+        host.applications.action_busy = false;
+        let app = host.applications.apps[0].clone();
+        assert!(host.applications.register_uncertain_creation(app, true));
+        host.apply_application_catalog(vec![session.clone()], cx);
+        host.toggle_application(cx);
+        assert!(host.selected_session_id().is_none());
+        assert!(requests.is_empty(), "a repeat click must not open an old session");
+        session
+    });
+    for succeeds in [false, true] {
+        host.update(cx, |host, cx| {
+            assert!(host.select_application_target(Target::Application(session.app.clone()), cx));
+            assert!(host.applications.creation_uncertain(&session.app));
+        });
+        let Message::Request(check) = requests.try_recv().expect("explicit catalog check") else {
+            panic!("expected status read");
+        };
+        assert!(matches!(check.request, Request::Status));
+        let mut reply = if succeeds {
+            let mut reply = WorkerResponse::new(Ok(()));
+            reply.application_catalog = Some(vec![session.clone()]);
+            reply
+        } else {
+            WorkerResponse::new(Err("Catalog check interrupted".into()))
+        };
+        reply.credit = check.credit;
+        send.try_send(reply).expect("send status reply");
+        cx.run_until_parked();
+        host.read_with(cx, |host, _| {
+            assert_eq!(host.applications.creation_uncertain(&session.app), !succeeds);
+            assert!(host.selected_session_id().is_none());
+        });
+    }
+}
+
 fn right_edges(visual: &mut gpui::VisualTestContext) -> [f64; 2] {
     visual.update(|window, _| {
         ["Keyboard", "User"].map(|label| {
@@ -498,7 +676,7 @@ fn volumes_lists_apps_by_name_and_browses_session_data(cx: &mut gpui::TestAppCon
     visual.update(|window, _| {
         assert!(window.accessibility_nodes_for_test().all(|(_, node)| !matches!(
             node.label(),
-            Some("Open app" | "New instance" | "Share session" | "Log")
+            Some("Start new session" | "Resume session" | "New instance" | "Share session" | "Log")
         )));
     });
     click("Apps", &mut visual);
@@ -552,6 +730,7 @@ fn app_column_scrolls_with_data_and_sidebar_stays_fixed(cx: &mut gpui::TestAppCo
 fn scoped_browser_fills_its_column_across_window_widths(cx: &mut gpui::TestAppContext) {
     // Exercise both embedding depths around their minimum total widths. The preview
     // and navigator must share the browser width even while the outer columns scroll.
+    cx.set_auto_hide_scrollbars(true);
     let (host, window, requests) = scope(cx);
     let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
     for session_scope in [false, true] {
@@ -608,8 +787,63 @@ fn scoped_browser_fills_its_column_across_window_widths(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn root_override_preview_fills_the_volume_browser(cx: &mut gpui::TestAppContext) {
+    let (host, window, _requests) = scope(cx);
+    let columns = host.update(cx, |host, cx| {
+        let session = host.applications.catalog[0].clone();
+        let volume = session.root_volume;
+        host.scoped_volumes.push(crate::store::Volume {
+            id: volume,
+            name: "Fixture root".into(),
+            owner: session.creator,
+            personal: false,
+            share_key_with_service: false,
+        });
+        let session = session.id;
+        host.applications.slots_session = Some(session.clone());
+        host.applications.session_slots = vec![AutomaticVolumeSlot {
+            role: Role::Root,
+            volume,
+            overridden: true,
+            state: AutomaticVolumeState::Ready,
+        }];
+        assert!(host.select_application_target(Target::Session(session), cx));
+        assert!(host.select_application_target(
+            Target::Scope { role: Role::Root, volume, session: true },
+            cx,
+        ));
+        host.application_scrollbars(cx).read(cx).handle()
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    for auto_hide in [true, false] {
+        cx.set_auto_hide_scrollbars(auto_hide);
+        for width in [1400., 1024., 900., 1400.] {
+            visual.simulate_resize(gpui::size(px(width), px(560.)));
+            draw(&mut visual);
+            let expected = px((width - 720.).max(browser::MIN_WIDTH));
+            let overflow = columns.max_offset().width;
+            for offset in [px(0.), -overflow] {
+                columns.set_offset(gpui::point(offset, px(0.)));
+                draw(&mut visual);
+                let upper = visual.debug_bounds("browser-upper").expect("volume navigator");
+                let lower = visual.debug_bounds("browser-lower").expect("volume preview");
+                let content = visual.debug_bounds("browser-content").expect("No preview panel");
+                assert!((lower.size.width - expected).abs() <= px(1.));
+                let right = columns.bounds().right() + overflow + offset;
+                assert!((upper.right() - right).abs() <= px(1.));
+                assert_eq!(lower.left(), upper.left());
+                assert_eq!(lower.right(), upper.right());
+                assert_eq!(content.left(), lower.left());
+                assert_eq!(content.right(), lower.right());
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn session_and_instance_inspectors_share_the_log_and_align_metadata(cx: &mut gpui::TestAppContext) {
     // Check the actual header button and selectable metadata fields in the full shell.
+    cx.set_auto_hide_scrollbars(true);
     let (host, window, _requests) = scope(cx);
     host.update(cx, |host, cx| {
         let session = host.applications.catalog[0].clone();
@@ -820,7 +1054,7 @@ fn vertical_column_rails_scroll_their_own_viewports(cx: &mut gpui::TestAppContex
     for (index, handle) in handles.iter().enumerate() {
         assert!(handle.max_offset().height > px(0.), "column {index} must overflow");
         let bounds = handle.bounds();
-        let rail = gpui::point(bounds.right() - px(8.), bounds.bottom() - px(8.));
+        let rail = gpui::point(bounds.right() + px(8.), bounds.bottom() - px(8.));
         visual.simulate_mouse_move(rail, None, Default::default());
         visual.simulate_click(rail, Default::default());
         draw(&mut visual);
@@ -833,4 +1067,313 @@ fn vertical_column_rails_scroll_their_own_viewports(cx: &mut gpui::TestAppContex
         handle.set_offset(gpui::Point::default());
         draw(&mut visual);
     }
+}
+
+#[gpui::test]
+fn offscreen_app_browser_rows_keep_keyboard_order_and_accessibility(cx: &mut gpui::TestAppContext) {
+    use gpui::accesskit::{Action, ActionRequest, NodeId, TreeId};
+
+    let (host, window, _requests) = scope(cx);
+    host.update(cx, |host, cx| {
+        let template = host.applications.catalog[0].clone();
+        let session_row = host.sessions[0].clone();
+        let sessions: Vec<_> = (1..=48)
+            .map(|index| Session {
+                id: crate::identifier::encode(&[index; 32]),
+                ..template.clone()
+            })
+            .collect();
+        host.sessions = sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| SessionRow {
+                id: session.id.clone(),
+                reference: crate::identifier::encode(&[index as u8 + 1; 16]),
+                ..session_row.clone()
+            })
+            .collect();
+        let session = sessions[0].clone();
+        host.apply_application_catalog(sessions, cx);
+        assert!(host.select_application_target(Target::Session(session.id.clone()), cx));
+        host.applications.owners_session = Some(session.id.clone());
+        host.applications.owners = (1..=48)
+            .map(|index| {
+                let id = Id::from_bytes([index; 16]);
+                LaunchOwner {
+                    instance: crate::engine::session_instance::SessionInstance {
+                        id,
+                        launch_request: id,
+                        account: session.creator,
+                        session: session.id.clone(),
+                        build: session.resolved_build_id.clone(),
+                        root: session.root_volume,
+                        extra_volumes: Vec::new(),
+                        host_mounts: Box::new([]),
+                        restore_host_mounts: false,
+                        owner_generation: 1,
+                        state: InstanceState::Owned,
+                    },
+                    process: None,
+                    presentation: 1,
+                }
+            })
+            .collect();
+        cx.notify();
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(520.)));
+    visual.update(|window, _| window.activate_window());
+    draw(&mut visual);
+    let ax = |action, target_node| ActionRequest {
+        action,
+        target_node,
+        target_tree: TreeId::ROOT,
+        data: None,
+    };
+
+    // Exercise instances first. Selecting another session subsequently replaces
+    // the instance column and must retire its accessibility actions.
+    let mut retired_instance = None;
+    for column in [2, 1] {
+        let (handle, controls) = host.read_with(&visual, |host, cx| {
+            let bars = if column == 2 {
+                &host.applications.instances_scrolling
+            } else {
+                &host.applications.sessions_scrolling
+            };
+            let controls: Vec<_> = host.applications.columns[column]
+                .iter()
+                .filter(|row| matches!(row.target, Target::Session(_) | Target::Instance(_)))
+                .map(|row| host.navigation_controls[&row.key].clone())
+                .collect();
+            assert_eq!(controls.len(), 48);
+            (bars.as_ref().expect("list viewport").read(cx).handle(), controls)
+        });
+        let node_id = |index: usize| NodeId(controls[index].entity_id().as_u64() * 2);
+        let frame_height = |visual: &mut gpui::VisualTestContext, index| {
+            visual.update(|window, _| {
+                window
+                    .accessibility_nodes_for_test()
+                    .find(|(id, _)| *id == node_id(index))
+                    .expect("row stays in accessibility tree")
+                    .1
+                    .bounds()
+                    .expect("row bounds")
+                    .height()
+            })
+        };
+        assert!(frame_height(&mut visual, 0) > 0.);
+        assert_eq!(frame_height(&mut visual, 30), 0.);
+        visual.simulate_accessibility_action(ax(Action::ScrollIntoView, node_id(30)));
+        draw(&mut visual);
+        assert!(handle.offset().y < px(-700.));
+        assert!(frame_height(&mut visual, 30) > 0.);
+        visual.update(|window, cx| assert!(!controls[30].read(cx).focused(window)));
+
+        handle.set_offset(gpui::Point::default());
+        draw(&mut visual);
+        assert_eq!(frame_height(&mut visual, 30), 0.);
+        visual.simulate_accessibility_action(ax(Action::Focus, node_id(30)));
+        draw(&mut visual);
+        visual.update(|window, cx| assert!(controls[30].read(cx).focused(window)));
+        assert!(frame_height(&mut visual, 30) > 0.);
+        for (key, index) in [("tab", 31), ("shift-tab", 30), ("down", 31)] {
+            handle.set_offset(gpui::Point::default());
+            draw(&mut visual);
+            assert_eq!(frame_height(&mut visual, index), 0.);
+            visual.simulate_keystrokes(key);
+            draw(&mut visual);
+            visual.update(|window, cx| assert!(controls[index].read(cx).focused(window)));
+            assert!(handle.offset().y < px(-700.));
+            assert!(frame_height(&mut visual, index) > 0.);
+        }
+        if column == 2 {
+            retired_instance = Some(node_id(31));
+        }
+    }
+    let retired_instance = retired_instance.expect("instance from the first session");
+    visual.update(|window, _| {
+        assert!(window.accessibility_nodes_for_test().all(|(id, _)| id != retired_instance))
+    });
+    visual.simulate_accessibility_action(ax(Action::Focus, retired_instance));
+    host.read_with(&visual, |host, _| {
+        assert_eq!(host.selected_session_id(), Some(crate::identifier::encode(&[32; 32]).as_str()));
+        assert!(host.applications.instance.is_none());
+    });
+}
+
+#[gpui::test]
+fn app_overview_keeps_data_and_release_notes_with_or_without_sessions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::accesskit::{Action, Role as AxRole};
+
+    let (host, window, _requests) = scope(cx);
+    let (session, empty, session_label) = host.update(cx, |host, _| {
+        let session = host.applications.catalog[0].clone();
+        let empty = AppIdentity { publisher: host.account.id, app_id: "sketch".into() };
+        host.apply_imported_app_catalog(vec![crate::store::ImportedApp {
+            app: empty.clone(),
+            name: "Sketch".into(),
+            build_id: session.resolved_build_id.clone(),
+        }]);
+        let label = short_id(&session.id, std::slice::from_ref(&session.id), &host.sessions);
+        (session, empty, label)
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(px(1041.), px(640.)));
+    visual.update(|window, _| window.activate_window());
+    for app in [&empty, &session.app] {
+        host.update(&mut visual, |host, cx| {
+            assert!(host.select_application_target(Target::Application(app.clone()), cx));
+            host.applications.slots_app = Some(app.clone());
+            host.applications.app_slots = [Role::Root, Role::User, Role::Local]
+                .into_iter()
+                .map(|role| AutomaticVolumeSlot {
+                    role,
+                    volume: Id::from_bytes([role as u8 + 1; 16]),
+                    state: AutomaticVolumeState::Lazy,
+                    overridden: false,
+                })
+                .collect();
+            host.applications.details = details::Details::preview(
+                host.account.id,
+                app,
+                &session.resolved_build_id,
+                Some(1536),
+                details::History {
+                    updated: Some(1_793_229_420),
+                    notes: vec![details::ReleaseNote::new(
+                        session.resolved_build_id.clone(),
+                        "Supports pressure-sensitive input".into(),
+                        1_793_229_420,
+                    )],
+                },
+            );
+        });
+        draw(&mut visual);
+        visual.update(|window, _| {
+            let nodes: Vec<_> =
+                window.accessibility_nodes_for_test().map(|(_, node)| node).collect();
+            for text in [
+                "App",
+                "App data",
+                "Release notes",
+                "1.5 KiB",
+                "Robin",
+                "Supports pressure-sensitive input",
+            ] {
+                assert!(nodes.iter().any(|n| n.value() == Some(text)), "overview shows {text}");
+            }
+            for button in ["Start new session", "World", "User", "Local"] {
+                assert!(
+                    nodes.iter().any(|n| n.role() == AxRole::Button && n.label() == Some(button)),
+                    "overview exposes {button}"
+                );
+            }
+            for value in [app.publisher.to_string(), app.app_id.clone()] {
+                assert!(
+                    nodes.iter().any(|n| n.role() == AxRole::TextInput
+                        && n.value() == Some(&value)
+                        && n.is_read_only()
+                        && n.supports_action(Action::SetTextSelection)),
+                    "selectable identifier {value}"
+                );
+            }
+            assert_eq!(nodes.iter().any(|n| n.value() == Some("No sessions")), app == &empty);
+            assert!(window.accessibility_error().is_none());
+        });
+    }
+    let first_page = "New capability\n".repeat(12);
+    host.update(&mut visual, |host, cx| {
+        let Some(history) = host.applications.details.history.as_mut() else {
+            panic!("preview history is loaded");
+        };
+        history.notes.push(details::ReleaseNote::new(
+            crate::identifier::encode(&[18; 32]),
+            format!("{first_page}One more improvement"),
+            1_792_863_900,
+        ));
+        cx.notify();
+    });
+    draw(&mut visual);
+    for (label, expected) in
+        [("Next page", "One more improvement"), ("Previous page", first_page.as_str())]
+    {
+        let target_node = visual.update(|window, _| {
+            window
+                .accessibility_nodes_for_test()
+                .find(|(_, node)| {
+                    node.label() == Some(label) && node.supports_action(Action::Click)
+                })
+                .expect("accessible note page action")
+                .0
+        });
+        visual.simulate_accessibility_action(gpui::accesskit::ActionRequest {
+            action: Action::Click,
+            target_node,
+            target_tree: gpui::accesskit::TreeId::ROOT,
+            data: None,
+        });
+        draw(&mut visual);
+        visual.update(|window, _| {
+            assert!(window.accessibility_nodes_for_test().any(|(_, n)| n.value() == Some(expected)))
+        });
+        if label == "Next page" {
+            host.update(&mut visual, |host, cx| {
+                host.applications.details.history_error = Some("Connection interrupted".into());
+                cx.notify();
+            });
+            draw(&mut visual);
+            let updated = host.read_with(&visual, |host, _| {
+                text_editor::accessibility_text_ids(
+                    host.applications.texts["application-updated"].entity_id(),
+                )
+                .0
+            });
+            visual.update(|window, _| {
+                let nodes: Vec<_> = window.accessibility_nodes_for_test().collect();
+                let date = crate::desktop::session_log_view::formatted_time(
+                    1_793_229_420,
+                    c"%b %e, %Y at %H:%M",
+                );
+                assert!(
+                    nodes.iter().any(|(id, n)| *id == updated && n.value() == Some(date.as_str()))
+                );
+                for value in [
+                    "Supports pressure-sensitive input",
+                    "One more improvement",
+                    "Couldn’t load more release notes. Connection interrupted",
+                ] {
+                    assert!(nodes.iter().any(|(_, n)| n.value() == Some(value)));
+                }
+                assert!(
+                    nodes.iter().any(
+                        |(_, n)| n.label() == Some("Retry") && n.supports_action(Action::Click)
+                    )
+                );
+            });
+        }
+    }
+    let point = visual.update(|window, _| {
+        let bounds = window
+            .accessibility_nodes_for_test()
+            .find(|(_, node)| {
+                node.role() == AxRole::Button && node.label() == Some(session_label.as_str())
+            })
+            .expect("retained session row")
+            .1
+            .bounds()
+            .expect("visible session row");
+        gpui::point(
+            px(((bounds.x0 + bounds.x1) / 2.) as f32),
+            px(((bounds.y0 + bounds.y1) / 2.) as f32),
+        )
+    });
+    visual.simulate_click(point, Default::default());
+    draw(&mut visual);
+    host.read_with(&visual, |host, _| {
+        assert_eq!(host.selected_session_id(), Some(session.id.as_str()))
+    });
+    assert!(visual.debug_bounds("application-log-pane").is_some());
 }

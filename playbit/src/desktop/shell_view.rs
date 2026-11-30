@@ -20,6 +20,7 @@ pub(super) struct Shell {
     pub(super) sign_in: Option<Entity<crate::ui::desktop::sign_in::SignIn>>,
     pub(super) sign_in_opening: bool,
     pub(super) channel_switching: bool,
+    pub(super) show_environment_selector: bool,
     pub(super) channel: crate::release_channel::ReleaseChannel,
     pub(super) focus: gpui::FocusHandle,
     pub(super) focus_window: bool,
@@ -50,6 +51,10 @@ pub(super) struct Shell {
     pub(super) invitation_resume: Option<u64>,
     pub(super) saved_invitations: Vec<crate::store::InvitationPreview>,
     pub(super) volumes: Vec<crate::store::Volume>,
+    pub(super) volume_page: usize,
+    pub(super) invited_volumes: Vec<crate::store::Volume>,
+    pub(super) volume_invitation_owners: BTreeMap<crate::store::Id, String>,
+    pub(super) volume_decision: Option<(crate::store::Id, u64)>,
     pub(super) scoped_volumes: Vec<crate::store::Volume>,
     pub(super) first_account_update: bool,
     pub(super) account: crate::store::Account,
@@ -76,6 +81,7 @@ pub(super) struct Shell {
     pub(super) navigation_controls: BTreeMap<String, Entity<controls::Control>>,
     pub(super) browser: Option<Entity<browser::Browser>>,
     pub(super) browser_notice: Option<gpui::Subscription>,
+    pub(super) browser_decision: Option<gpui::Subscription>,
     pub(super) _draft_observer: gpui::Subscription,
     pub(super) draft_retirement: Option<draft_lifecycle::Retirement>,
     pub(super) session_icons: session_icons::Icons,
@@ -544,6 +550,7 @@ impl Render for Shell {
         self.rendered_host_text = 0;
         let _timing = crate::trace::Span::new("ui.build_elements");
         if self.channel_switching {
+            self.sync_application_details(None, cx);
             return div()
                 .size_full()
                 .p_6()
@@ -557,6 +564,7 @@ impl Render for Shell {
             "ui.build_empty_sessions"
         });
         if self.signing_out {
+            self.sync_application_details(None, cx);
             let mut content = div()
                 .size_full()
                 .p_6()
@@ -589,6 +597,7 @@ impl Render for Shell {
             return content.into_any_element();
         }
         if self.enrolled.is_none() {
+            self.sync_application_details(None, cx);
             return div().into_any_element();
         }
         self.focus_volume_rename(window, cx);
