@@ -12,13 +12,24 @@ use crate::{
 };
 use playbit_api::abi::kv as abi;
 
+pub(super) enum KvAccess {
+    Read,
+    Mutate(Permission),
+    /// Transfer already committed data under the existing replica authority.
+    Replicate(Permission),
+}
+
 impl Host {
     pub(super) fn kv_backing(
         &self,
         volume: &Volume,
         entry: EntryId,
-        permission: Permission,
+        access: KvAccess,
     ) -> Result<Rc<Database>> {
+        let permission = match access {
+            KvAccess::Read => Permission::Read,
+            KvAccess::Mutate(permission) | KvAccess::Replicate(permission) => permission,
+        };
         self.authorize(volume, Some(entry), permission)?;
         let snapshot = IndexSnapshot::new(volume.index.begin_read().map_err(map_error)?);
         let policy = snapshot.entry_policy(entry).map_err(store_error)?;
@@ -26,6 +37,9 @@ impl Host {
             || policy.protocol != Some(DatabaseProtocol::Kvdb)
         {
             return Err(Error::InvalidArgument);
+        }
+        if policy.legacy_object && matches!(access, KvAccess::Mutate(_)) {
+            return Err(Error::Unsupported);
         }
         if !snapshot.backing_ready(entry).map_err(map_error)? {
             if self.is_projected_world(volume) && permission != Permission::Read {
@@ -84,7 +98,7 @@ pub extern "C" fn pb_web_kv_keys(entry: u32, query: u32, after: u32, length: u32
         }
         let root = query_root(memory, query, 8, 44)?;
         let after = memory.admit(after, length, 1, 1, abi::MAX_KEY_BYTES as u32)?;
-        let database = host.kv_backing(&volume, entry, Permission::Read)?;
+        let database = host.kv_backing(&volume, entry, KvAccess::Read)?;
         let page = key_value::page(
             &database.begin_read().map_err(map_error)?,
             (length != 0).then(|| after.bytes(memory.data)),
@@ -108,7 +122,7 @@ pub extern "C" fn pb_web_kv_read(entry: u32, key: u32, length: u32, query: u32) 
         }
         let root = query_root(memory, query, 24, 20)?;
         let key = memory.admit(key, length, 1, 1, abi::MAX_KEY_BYTES as u32)?;
-        let database = host.kv_backing(&volume, entry, Permission::Read)?;
+        let database = host.kv_backing(&volume, entry, KvAccess::Read)?;
         let chunk = key_value::read(
             &database.begin_read().map_err(map_error)?,
             key.bytes(memory.data),
@@ -138,13 +152,14 @@ pub extern "C" fn pb_web_kv_put(
         let key = key.bytes(memory.data);
         key_value::validate_key(key).map_err(store_error)?;
         let value = value.bytes(memory.data);
-        let (database, append) = match host.kv_backing(&volume, entry, Permission::Write) {
-            Ok(database) => (database, false),
-            Err(Error::AccessDenied) => {
-                (host.kv_backing(&volume, entry, Permission::Append)?, true)
-            }
-            Err(error) => return Err(error),
-        };
+        let (database, append) =
+            match host.kv_backing(&volume, entry, KvAccess::Mutate(Permission::Write)) {
+                Ok(database) => (database, false),
+                Err(Error::AccessDenied) => {
+                    (host.kv_backing(&volume, entry, KvAccess::Mutate(Permission::Append))?, true)
+                }
+                Err(error) => return Err(error),
+            };
         {
             let tx = database.begin_read().map_err(map_error)?;
             if let Some(reader) = tx.value_reader(key).map_err(map_error)? {
@@ -181,7 +196,7 @@ pub extern "C" fn pb_web_kv_delete(entry: u32, key: u32, length: u32) -> i32 {
             host.entry_handle(memory, entry, crate::runtime::host::DataKind::KvDelete)?;
         let key = memory.admit(key, length, 1, 1, abi::MAX_KEY_BYTES as u32)?.bytes(memory.data);
         key_value::validate_key(key).map_err(store_error)?;
-        let database = host.kv_backing(&volume, entry, Permission::Write)?;
+        let database = host.kv_backing(&volume, entry, KvAccess::Mutate(Permission::Write))?;
         if database.begin_read().map_err(map_error)?.value_len(key).map_err(map_error)?.is_none() {
             return Ok(());
         }

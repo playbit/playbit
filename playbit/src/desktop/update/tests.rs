@@ -26,6 +26,7 @@ fn account_menu_tracks_readiness_and_rechecks_before_deferred_upgrade(
             reopen: false,
             quitting: false,
             dialog: None,
+            notice_visible: false,
             choices,
         });
     });
@@ -162,6 +163,39 @@ fn unsigned_bundles_are_disabled_even_outside_applications() {
 }
 
 #[gpui::test]
+fn background_refresh_preserves_reopen_notice_until_dismissed(cx: &mut gpui::TestAppContext) {
+    // Model an already displayed native notice. Refreshes can update the
+    // underlying prepared version while the original Dismiss button stays active.
+    cx.update(|cx| {
+        let (choices, _) = async_channel::bounded(1);
+        cx.set_global(Updates {
+            installation: None,
+            state: State::Checking,
+            busy: true,
+            refresh_pending: false,
+            _observer: None,
+            prepared: Some("0.1.1".into()),
+            explicit: true,
+            reopen: false,
+            quitting: false,
+            dialog: None,
+            notice_visible: true,
+            choices,
+        });
+        check(false, cx);
+        complete(Ok(Response::Refreshed(Some("0.1.2".into()))), cx);
+        choose(Choice::Install, cx);
+        let updates = cx.global::<Updates>();
+        assert!(updates.notice_visible && !updates.reopen);
+        assert!(matches!(&updates.state, State::Ready(version) if version == "0.1.2"));
+        choose(Choice::Dismiss, cx);
+        let updates = cx.global::<Updates>();
+        assert!(!updates.notice_visible && !updates.explicit);
+        assert_eq!(updates.prepared.as_deref(), Some("0.1.2"));
+    });
+}
+
+#[gpui::test]
 fn pending_and_disabled_updates_cannot_start_work(cx: &mut gpui::TestAppContext) {
     // A check before initialization or a readiness/prepare request in a disabled
     // build must not contact the feed or open installation state.
@@ -178,6 +212,7 @@ fn pending_and_disabled_updates_cannot_start_work(cx: &mut gpui::TestAppContext)
             reopen: false,
             quitting: false,
             dialog: None,
+            notice_visible: false,
             choices,
         });
         for disabled in [false, true] {

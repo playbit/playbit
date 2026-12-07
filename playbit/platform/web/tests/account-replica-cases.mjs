@@ -20,7 +20,7 @@ const summary = values => {
 };
 // Exercise the recovery worker with an actual account database at the other
 // end of the pull, then deliver a newer record on the same subscription.
-async function recoveryListCase(account, sender, app, restore) {
+async function recoveryWorkerCase(account, sender, request, app, restore) {
     const worker = new Worker('/runtime-worker.js?channel=public', { type: 'module' });
     const done = Promise.withResolvers();
     const epoch = new Uint8Array(16).fill(7);
@@ -34,6 +34,7 @@ async function recoveryListCase(account, sender, app, restore) {
     const respond = (id, result) => worker.postMessage({ apReply: { id, result } });
     const dispatch = async ({ data }) => {
         if (data.error || data.engineFailure) throw Error(data.error ?? data.engineFailure);
+        if (data.id === 1 && request.method === 'recovery_fences') { done.resolve(data.result); return; }
         if (data.id === 2) { check(data.result.closed, 'Recovery worker did not retire'); done.resolve(); return; }
         if (data.replication) {
             if (data.replication.kind === 'catching_up') return;
@@ -51,12 +52,12 @@ async function recoveryListCase(account, sender, app, restore) {
         const { id, method, args } = data.ap;
         let result;
         switch (method) {
-            case 'connect': result = {}; break;
+            case 'connect': result = { account }; break;
             case 'subscribeReplica':
                 check(!subscribed && args[0].op === 'subscribe_account', 'Recovery list requested a guest subscription');
                 subscribed = true; result = { handle: 1, ack: { epoch: encodeId(epoch), sequence: 0n, policy_revision: 1n } }; break;
             case 'begin':
-                check(subscribed && args[0].op === 'sync_account' && args[0].direction === 'pull', 'Recovery list requested unexpected synchronization');
+                check((request.method === 'recovery_fences' || subscribed) && args[0].op === 'sync_account' && args[0].direction === 'pull', 'Recovery list requested unexpected synchronization');
                 sender.invoke('pb_sync_begin', 0, 1); result = 2; break;
             case 'streamRead': result = sender.invoke('pb_sync_output'); break;
             case 'streamWrite': sender.call('pb_sync_step', args[1]); break;
@@ -73,8 +74,8 @@ async function recoveryListCase(account, sender, app, restore) {
     try {
         worker.onmessage = event => dispatch(event).catch(done.reject);
         worker.onerror = event => done.reject(Error(event.message));
-        worker.postMessage({ id: 1, method: 'watch_recovery', args: { account } });
-        await done.promise;
+        worker.postMessage({ id: 1, ...request });
+        return await done.promise;
     } finally { worker.terminate(); }
 }
 export async function webAccountReplicaCases(accounts, { benchmark = false } = {}) {
@@ -146,12 +147,18 @@ export async function webAccountReplicaCases(accounts, { benchmark = false } = {
         await commitAccountMutation(metadata, account, initial.control, { secret: Array.from(secret), acknowledged: true,
             revision: 1, catalog: { account, volumes: [], invitations: [] } });
         const sender = await open('sender'); let receiver = await open('receiver');
-        const app = { publisher: account, app_id: 'todo' }, appName = `${account}/todo`, appKey = `optional/app_visibility/${appName}`;
+        const app = { publisher: account, app_id: 'shared-note' }, appName = `${account}/shared-note`, appKey = `optional/app_visibility/${appName}`;
         if (!benchmark) {
             const listed = { ...app, app_id: 'recovery-list' }, key = `optional/app_visibility/${account}/recovery-list`;
             sender.call('pb_account_stage', (await record(key, 1n, { kind: 'app_visibility', app: listed, removed: true })).bytes);
             const restore = await record(key, 2n, { kind: 'app_visibility', app: listed, removed: false });
-            try { await recoveryListCase(account, sender, listed, restore); }
+            const deleted = encodeId(crypto.getRandomValues(new Uint8Array(16)));
+            sender.call('pb_account_stage', (await record(`deleted-volume/${deleted}`, 1n, {
+                kind: 'volume_deleted', volume: deleted,
+            })).bytes);
+            const fences = await recoveryWorkerCase(account, sender, { method: 'recovery_fences', args: { account, secret } });
+            check(fences.length === 1 && fences[0] === deleted, 'Fresh recovery missed a terminal record in the account snapshot');
+            try { await recoveryWorkerCase(account, sender, { method: 'watch_recovery', args: { account } }, listed, restore); }
             finally { await root.removeEntry(`playbit-recovery-list.${account}`, { recursive: true }).catch(error => { if (error.name !== 'NotFoundError') throw error; }); }
         }
         const removal = await record(appKey, 1n, { kind: 'app_visibility', app, removed: true });
@@ -314,7 +321,7 @@ export async function webAccountReplicaCases(accounts, { benchmark = false } = {
         });
         restarted.terminate();
         check(persisted.quarantined === true && persisted.code === 'unsupported-account-semantics', 'A new worker lost the persistent account quarantine');
-        return { checks: 'real account owner; recovery-list snapshot, live rejoin and teardown without opening a guest; durable consent outbox; newer intent survives old ACK; retired ACK; authenticated losing records; logical-key binding; OPFS restart; interrupted projection replay; typed metadata receipt; optional ciphertext retained; shared-authority/actor ordering and cross-worker exclusive quarantine; new requests and new workers refuse quarantined authority; unsupported authority retains tree/intent and fences consent after new-worker restart',
+        return { checks: 'real account owner; terminal fences before fresh credential recovery; recovery-list snapshot, live rejoin and teardown without opening a guest; durable consent outbox; newer intent survives old ACK; retired ACK; authenticated losing records; logical-key binding; OPFS restart; interrupted projection replay; typed metadata receipt; optional ciphertext retained; shared-authority/actor ordering and cross-worker exclusive quarantine; new requests and new workers refuse quarantined authority; unsupported authority retains tree/intent and fences consent after new-worker restart',
             max_delta_bytes: maxDelta, ...(benchmark ? { apply_and_project: summary(times) } : {}) };
     } finally {
         metadata.database.close();

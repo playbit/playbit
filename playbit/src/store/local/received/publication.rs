@@ -12,7 +12,7 @@ impl ReceivedDirectory {
     pub(super) fn new(path: PathBuf) -> Self {
         Self(path, AtomicU8::new(0))
     }
-    fn retain(&self, retained: bool) {
+    pub(super) fn retain(&self, retained: bool) {
         self.1.store(u8::from(retained), Ordering::Release);
     }
     fn retain_rejected(&self) {

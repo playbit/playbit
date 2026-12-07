@@ -57,21 +57,17 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let disabled =
-            !self.can_create_entry_in(parent) || self.creating_entry.is_some() || self.files.busy();
-        let items = [
-            (1, "Document database", "entry-object-db"),
-            (0, "Key-value store", "entry-kv-db"),
-            (2, "Append log", "entry-append-log"),
-            (3, "Blob…", "entry-file"),
-        ]
-        .map(|(id, label, asset)| crate::runtime::MenuEntry::Action {
-            icon: Some(crate::runtime::MenuGlyph::Asset(asset)),
-            id,
-            label: label.into(),
-            checked: None,
-            disabled,
-            destructive: false,
-        });
+            !self.can_create_entry_in(parent) || self.creating_name.is_some() || self.files.busy();
+        let items = [(0, "Key-value store", "entry-kv-db"), (1, "Blob…", "entry-file")].map(
+            |(id, label, asset)| crate::runtime::MenuEntry::Action {
+                icon: Some(crate::runtime::MenuGlyph::Asset(asset)),
+                id,
+                label: label.into(),
+                checked: None,
+                disabled,
+                destructive: false,
+            },
+        );
         let key = parent
             .map_or_else(|| "create-entry-menu".to_owned(), |id| format!("create-entry-menu-{id}"));
         let add = self.popup(
@@ -80,14 +76,8 @@ impl Browser {
             disabled,
             &items,
             move |id, this, cx| match id {
-                0 => this.create_entry_in(parent, EntryKind::KvDb {}, cx),
-                1 => this.create_entry_in(
-                    parent,
-                    EntryKind::ObjectDb { schema: Schema::default() },
-                    cx,
-                ),
-                2 => this.create_append_log_in(parent, cx),
-                3 => this.import_file_in(parent, cx),
+                0 => this.create_kv_in(parent, cx),
+                1 => this.import_file_in(parent, cx),
                 _ => {}
             },
             cx,
@@ -131,7 +121,6 @@ impl Browser {
                 "entry-append-log"
             }
             EntryKind::KvDb {} => "entry-kv-db",
-            EntryKind::ObjectDb { .. } => "entry-object-db",
             EntryKind::Blob { .. } => "entry-file",
         };
         let color = super::super::theme::section_title_color(window_active);
@@ -212,7 +201,7 @@ impl Browser {
         window_active: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        if self.retired_kv_draft_pending() || self.retired_record_draft_pending() {
+        if self.retired_kv_draft_pending() {
             return self.draft_recovery_inspector(window_active, cx);
         }
         if let Some(details) = self.details.clone() {

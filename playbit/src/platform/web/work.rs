@@ -105,13 +105,7 @@ impl Owner {
         let kind = DataKind::from_raw(kind)?;
         if !matches!(
             kind,
-            DataKind::SchemaRead
-                | DataKind::SchemaEstablish
-                | DataKind::ResolveEntry
-                | DataKind::Create
-                | DataKind::Read
-                | DataKind::Edit
-                | DataKind::Query
+            DataKind::ResolveEntry
                 | DataKind::FileRead
                 | DataKind::FileWrite
                 | DataKind::FileOpen
@@ -150,7 +144,7 @@ impl Owner {
         if operation.phase.get() != Phase::Complete {
             return Err(Error::WouldBlock);
         }
-        let kind = if operation.kind == DataKind::Create { 7 } else { 16 };
+        let kind = playbit_api::abi::syscall::EventKind::DataReady as u32;
         let root = *self.work.pending.get(&slot).expect("accepted operation retains its root");
         if self.events.values().any(|event| event.operation == Some(slot)) {
             return Err(Error::Conflict);

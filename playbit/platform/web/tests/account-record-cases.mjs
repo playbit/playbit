@@ -17,7 +17,7 @@ export async function accountRecordCases(decode, { benchmark = false } = {}) {
     const volume = { id: encodeId(new Uint8Array(16).fill(0x56)), owner: account, name: 'Personal', share_key_with_service: true, personal: true };
     const credentials = { database_key: Array(32).fill(1), blob_key: Array(32).fill(2) };
     const seed = new Uint8Array(16).fill(5), { session_id: id } = await deriveSessionKeys(seed);
-    const invitation = { seed: Array.from(seed), session: { id, creator: account, app: { publisher: account, app_id: 'todo' },
+    const invitation = { seed: Array.from(seed), session: { id, creator: account, app: { publisher: account, app_id: 'shared-note' },
         root_volume: volume.id,  resolved_build_id: version,
         selector: { kind: 'exact', build_id: version }, update_authority: 'creator' },
         root: volume, root_credentials: credentials};
@@ -28,7 +28,7 @@ export async function accountRecordCases(decode, { benchmark = false } = {}) {
         [`session/${id}`, { kind: 'invitation', app_name: null, invitation }],
         [`session/${id}`, { kind: 'invitation', app_name: 'Notes 雨 🌱', invitation }],
         ['settings/display-name', { kind: 'display_name', name: 'Robin 雨 🌱' }],
-        [`optional/app_visibility/${account}/todo`, { kind: 'app_visibility', app: invitation.session.app, removed: true }],
+        [`optional/app_visibility/${account}/shared-note`, { kind: 'app_visibility', app: invitation.session.app, removed: true }],
         [`deleted-volume/${volume.id}`, { kind: 'volume_deleted', volume: volume.id }],
         [`deleted-volume/${volume.id}`, { kind: 'volume_deleted', volume: volume.id, withdrawal_owner: account }],
     ];

@@ -336,6 +336,59 @@ fn signed_out_launch_and_reopen_only_show_sign_in(cx: &mut gpui::TestAppContext)
     }
 }
 
+fn retained_link_preview(session: &str) -> WorkerResponse {
+    WorkerResponse::from_reply(Ok(Reply::InvitationPreview(crate::store::InvitationPreview {
+        session: session.to_owned(),
+        retained: true,
+        paused: false,
+        received: None,
+    })))
+}
+
+#[gpui::test]
+fn cold_retained_link_presents_native_launch_failure_before_catalog_insertion(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::ui::desktop::alert;
+    let (host, responses, requests) = launch_link(cx);
+    let session = crate::store::session_id(&[7; crate::store::SEED_BYTES]).unwrap();
+    let empty = || saved_status(serde_json::json!({"sessions":[], "enrolled":true}));
+    responses.try_send(empty()).unwrap();
+    cx.run_until_parked();
+    responses.try_send(retained_link_preview(&session)).unwrap();
+    cx.run_until_parked();
+    let prepare = std::iter::from_fn(|| requests.try_recv().ok())
+        .find_map(|message| match message {
+            Message::Request(queued)
+                if matches!(&queued.request, Request::PrepareSession { session: id } if id == &session) => queued.credit,
+            _ => None,
+        })
+        .expect("cold link admitted for preparation");
+    responses.try_send(empty()).unwrap();
+    cx.run_until_parked();
+    host.read_with(cx, |host, _| assert!(host.sessions_window.is_none()));
+    let detail = "Move the generated bundle aside";
+    let mut rejected = WorkerResponse::new(Err(detail.into()));
+    rejected.session = Some(session.clone());
+    rejected.credit = Some(prepare);
+    rejected.launch_failed = true;
+    responses.try_send(rejected).unwrap();
+    cx.run_until_parked();
+    let window = host.read_with(cx, |host, _| {
+        assert_eq!(host.visible_opening_error(), Some(detail));
+        assert!(host.opening.is_none() && !host.joining);
+        assert!(!host.pending_windows.contains_key(&session));
+        assert!(!host.host_controls.contains_key("resume-opening"));
+        host.sessions_window.expect("launch error must open the initial-link window")
+    });
+    assert_eq!(cx.update(alert::take_presented), [(alert::Kind::Recoverable, detail.into())]);
+    responses.try_send(empty()).unwrap();
+    cx.run_until_parked();
+    test_support::press(window, "enter", cx);
+    assert!(cx.update(alert::take_presented).is_empty());
+    assert!(requests.try_recv().is_err());
+}
+
 #[gpui::test]
 fn retained_launch_waits_for_sign_in_and_resumes_once(cx: &mut gpui::TestAppContext) {
     use crate::ui::desktop::sign_in::flow::Step;
@@ -343,16 +396,7 @@ fn retained_launch_waits_for_sign_in_and_resumes_once(cx: &mut gpui::TestAppCont
     let session_id = crate::store::session_id(&[7; crate::store::SEED_BYTES]).unwrap();
     responses.try_send(saved_status(serde_json::json!({"sessions":[], "enrolled":false}))).unwrap();
     cx.run_until_parked();
-    responses
-        .try_send(WorkerResponse::from_reply(Ok(Reply::InvitationPreview(
-            crate::store::InvitationPreview {
-                session: session_id.clone(),
-                retained: true,
-                paused: false,
-                received: None,
-            },
-        ))))
-        .unwrap();
+    responses.try_send(retained_link_preview(&session_id)).unwrap();
     cx.run_until_parked();
     while let Ok(message) = requests.try_recv() {
         assert!(!matches!(
@@ -496,6 +540,81 @@ fn failed_recovery_waits_for_automatic_restart_and_success_clears_it(
 }
 
 #[gpui::test]
+fn refresh_retires_a_removed_cold_opening_before_its_first_catalog_row(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::ui::desktop::alert;
+    let (host, responses, requests) = launch_link(cx);
+    let session = crate::store::session_id(&[7; crate::store::SEED_BYTES]).unwrap();
+    let empty = || saved_status(serde_json::json!({"sessions":[], "enrolled":true}));
+    responses.try_send(empty()).unwrap();
+    cx.run_until_parked();
+    responses.try_send(retained_link_preview(&session)).unwrap();
+    cx.run_until_parked();
+    let prepare = std::iter::from_fn(|| requests.try_recv().ok())
+        .find_map(|message| match message {
+            Message::Request(queued)
+                if matches!(&queued.request, Request::PrepareSession { session: id } if id == &session) => queued.credit,
+            _ => None,
+        })
+        .expect("admitted preparation");
+    let mut running = WorkerResponse::from_reply(Ok(Reply::Transfer {
+        transfer: TransferStatus {
+            kind: TransferKind::Running,
+            session: Some(session.clone()),
+            ..Default::default()
+        },
+    }));
+    running.session = Some(session.clone());
+    running.credit = Some(prepare);
+    responses.try_send(running).unwrap();
+    cx.run_until_parked();
+    host.read_with(cx, |host, _| {
+        assert!(host.joining && host.opening.as_deref() == Some(session.as_str()));
+        assert!(!host.pending_windows.contains_key(&session));
+    });
+
+    let mut refresh = worker_refresh::Refresh::default();
+    refresh.begin();
+    let mut listed = true;
+    while let Some(Message::Request(request)) = refresh.next(|| None) {
+        let mut response = match &request.request {
+            Request::TransferStatus => {
+                // Removal commits immediately after the worker samples the opener.
+                listed = false;
+                WorkerResponse::from_reply(Ok(Reply::Transfer {
+                    transfer: TransferStatus {
+                        kind: TransferKind::Failed,
+                        session: Some(session.clone()),
+                        message: Some("World index access denied".into()),
+                        ..Default::default()
+                    },
+                }))
+            }
+            Request::Status => {
+                let sessions =
+                    if listed { vec![serde_json::json!({"id":session})] } else { vec![] };
+                saved_status(serde_json::json!({"sessions":sessions, "enrolled":true}))
+            }
+            _ => panic!("unexpected management refresh request"),
+        };
+        if refresh.ready_to_deliver(&request.request, request.credit.is_none(), &mut response) {
+            responses.try_send(response).unwrap();
+        }
+        cx.run_until_parked();
+        assert!(cx.update(alert::take_presented).is_empty());
+    }
+    // The following identical catalog cannot resurrect the failed opener.
+    responses.try_send(empty()).unwrap();
+    cx.run_until_parked();
+    host.read_with(cx, |host, _| {
+        assert!(host.sessions_window.is_none());
+        assert!(host.opening.is_none() && host.opening_error.is_none());
+        assert!(!host.joining && !host.launches.contains_key(&session));
+    });
+}
+
+#[gpui::test]
 fn status_refresh_preserves_welcome_and_invitation_navigation(cx: &mut gpui::TestAppContext) {
     cx.text_system()
         .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
@@ -582,7 +701,11 @@ fn initial_status_does_not_replace_a_late_launch_url(cx: &mut gpui::TestAppConte
     let (urls, receive_urls) = async_channel::bounded(4);
     let host = cx.update(|cx| Shell::launch((send, receive, errors), receive_urls, true, cx));
     drop(requests.try_recv().unwrap());
-    urls.try_send(Ok(crate::examples::EXAMPLES[0].invitation.into())).unwrap();
+    urls.try_send(Ok(crate::store::session_link(
+        &[8; crate::store::SEED_BYTES],
+        crate::release_channel::ReleaseChannel::Public,
+    )))
+    .unwrap();
     cx.run_until_parked();
     assert!(matches!(
         requests.try_recv().unwrap(),
@@ -699,11 +822,10 @@ fn initial_link_shows_transfer_progress_when_local_app_is_missing(cx: &mut gpui:
     responses.try_send(saved_status(serde_json::json!({"sessions":[], "enrolled":true}))).unwrap();
     cx.run_until_parked();
 
-    responses
-        .try_send(WorkerResponse::from_reply(Ok(Reply::Transfer {
-            transfer: TransferStatus { kind: TransferKind::Running, ..Default::default() },
-        })))
-        .unwrap();
+    let mut status = saved_status(serde_json::json!({"sessions":[], "enrolled":true}));
+    status.account_transfer =
+        Some(TransferStatus { kind: TransferKind::Running, ..Default::default() });
+    responses.try_send(status).unwrap();
     cx.run_until_parked();
     host.read_with(cx, |host, _| {
         assert!(host.sessions_window.is_some());

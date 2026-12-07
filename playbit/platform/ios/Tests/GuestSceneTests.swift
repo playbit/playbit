@@ -18,11 +18,16 @@ import Foundation
                 CanvasItemFixture(SceneCanvasItem(kind: 2, x: 2, y: 3, width: 8, height: 4,
                     source_width: 2, source_height: 1), pixels: [255, 0, 0, 255, 0, 255, 0, 128])
             ]
-            root.children = [field, canvas]
+            let scroll = SceneFixture(kind: 8)
+            scroll.fields.complex_background = 1
+            scroll.children = [canvas]
+            root.children = [field, canvas, scroll]
             scene = try GuestScene.read(root.pointer)
         }
         // Native owners are gone; all Swift text and rectangle storage remains valid.
-        precondition(scene.kind == .column && scene.children.count == 2)
+        precondition(scene.kind == .column && scene.children.count == 3)
+        precondition(scene.children[2].kind == .scroll && scene.children[2].complexBackground)
+        precondition(scene.children[2].children == [scene.children[1]])
         precondition(scene.windowInput == 3 && scene.children[0].windowInput == 0)
         precondition(scene.children[0].text == "A\0é draft")
         precondition(scene.children[0].placeholder == "Type here")

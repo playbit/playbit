@@ -1,5 +1,4 @@
-//! Volume policy is stored in the volume index. Database content, schemas,
-//! object births and permissions belong to independently named entries.
+//! The volume index stores volume policy and the declarations and permissions of named entries.
 mod bounded;
 mod kv;
 mod received;
@@ -51,12 +50,16 @@ fn validate_pending_format(tx: &kvdb::WriteTxn<'_, impl Storage>) -> Result<()> 
 pub fn entry_policy_keys(version: Option<&str>) -> Result<Vec<Vec<u8>>> {
     let mut keys = vec![VOLUME_KEY.to_vec(), DEFAULT_PERMISSIONS_KEY.to_vec(), FORMAT_KEY.to_vec()];
     if let Some(version) = version {
-        validate_version(version)?;
-        let mut key = PROVISION_PREFIX.to_vec();
-        key.extend_from_slice(version.as_bytes());
-        keys.push(key);
+        keys.push(provision_key(version)?);
     }
     Ok(keys)
+}
+
+pub(super) fn provision_key(version: &str) -> Result<Vec<u8>> {
+    validate_version(version)?;
+    let mut key = PROVISION_PREFIX.to_vec();
+    key.extend_from_slice(version.as_bytes());
+    Ok(key)
 }
 
 pub(crate) fn preflight_index_record(bytes: &[u8]) -> Result<()> {
@@ -102,6 +105,8 @@ pub struct VolumeDetails {
     pub permissions: Acl,
     pub created_clock: u64,
     pub name_clock: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_since_ms: Option<u64>,
 }
 
 pub fn validate_volume_label(label: &str) -> Result<()> {
@@ -323,6 +328,10 @@ impl MetadataPolicy {
         &self.permissions
     }
     pub fn admit(&self, account: Id, session: &Session, volume: Id) -> Result<()> {
+        self.validate_replica_binding(session, volume)?;
+        self.admit_version(account, session)
+    }
+    pub(super) fn validate_replica_binding(&self, session: &Session, volume: Id) -> Result<()> {
         session.validate_shared_volume()?;
         if session.replica_volume() != self.volume.id || session.replica_volume() != volume {
             return Err(Error::AccessDenied("session root binding"));
@@ -334,7 +343,7 @@ impl MetadataPolicy {
         {
             return Err(Error::AccessDenied("Shared volume authority differs"));
         }
-        self.admit_version(account, session)
+        Ok(())
     }
     /// A session's World is owned by the signed app's publisher. The
     /// invitation authenticates the session; the World authorizes the account.
@@ -413,9 +422,7 @@ impl MetadataPolicy {
             }
         }
         for version in &self.provisioned_versions {
-            validate_version(version)?;
-            let mut key = PROVISION_PREFIX.to_vec();
-            key.extend_from_slice(version.as_bytes());
+            let key = provision_key(version)?;
             // Replication distinguishes an ACL-only delta from a new build grant.
             // Retain the source clock on an existing canonical marker.
             let mut marker = [0; 4];
@@ -487,7 +494,6 @@ pub(crate) fn validate_metadata_entry(
 pub enum EntryType {
     Directory,
     KvDb,
-    ObjectDb,
     Blob,
 }
 
@@ -496,6 +502,7 @@ pub struct EntryPolicy {
     pub id: EntryId,
     pub kind: EntryType,
     pub protocol: Option<crate::store::volume_index::DatabaseProtocol>,
+    pub(crate) legacy_object: bool,
 }
 
 #[derive(Clone)]
@@ -598,6 +605,26 @@ impl DatabasePolicy {
         Ok(())
     }
 
+    pub fn is_legacy_object(&self) -> bool {
+        self.entry.as_ref().is_some_and(|entry| entry.legacy_object)
+    }
+
+    /// Check object dependencies on the uncommitted replica. Live delivery
+    /// visits only the touched objects; full synchronization streams one at a time.
+    pub fn validate_legacy_objects(
+        &self,
+        tx: &kvdb::WriteTxn<'_, impl Storage>,
+        objects: Option<&BTreeSet<Id>>,
+    ) -> Result<()> {
+        if !self.is_legacy_object() {
+            return Ok(());
+        }
+        match objects {
+            Some(objects) => super::legacy_object::validate_pending(tx, objects),
+            None => super::legacy_object::validate_all(tx),
+        }
+    }
+
     /// Source permissions come from the pre-merge index. A trusted recipient
     /// validates provenance without claiming to be the originating writer.
     pub fn validate_source(
@@ -656,45 +683,20 @@ impl DatabasePolicy {
                 {
                     return Err(Error::AccessDenied("revocation store owner"));
                 }
-                Id::parse(
-                    std::str::from_utf8(delta.key)
-                        .map_err(|_| Error::corrupt("revocation record key is not UTF-8"))?,
-                )?;
-                match delta.remote {
-                    kvdb::sync::EntState::Present { value, clock } => {
-                        if clock == kvdb::Clock::ZERO || value.len() > 4096 {
-                            return Err(Error::LimitExceeded);
-                        }
-                        decode::<String>(value)?;
-                    }
-                    kvdb::sync::EntState::Deleted { clock } if clock != kvdb::Clock::ZERO => {}
-                    _ => return Err(Error::AccessDenied("invalid revocation origin")),
-                }
+                validate_revocation_delta(delta)?;
                 Ok(None)
             }
             DatabaseId::Entry(_) => {
-                self.validate_entry_source(delta, writer.map(DataActor::human).transpose()?, append)
-            }
-        }
-    }
-
-    fn validate_entry_source(
-        &self,
-        delta: &kvdb::sync::Delta<'_>,
-        writer: Option<Id>,
-        append: bool,
-    ) -> Result<Option<Id>> {
-        let entry =
-            self.entry.as_ref().ok_or(Error::corrupt("entry database declaration is missing"))?;
-        match entry.kind {
-            EntryType::ObjectDb => {
-                crate::store::object_database::validate_source(delta, writer, append).map(Some)
-            }
-            EntryType::KvDb => {
+                let writer = writer.map(DataActor::human).transpose()?;
+                if self.entry.as_ref().is_none_or(|entry| entry.kind != EntryType::KvDb) {
+                    return Err(Error::InvalidInput("entry is not a database"));
+                }
+                if self.is_legacy_object() {
+                    return super::legacy_object::validate_source(delta, writer, append).map(Some);
+                }
                 kv::validate_source(delta, append)?;
                 Ok(None)
             }
-            _ => Err(Error::InvalidInput("entry is not a database")),
         }
     }
 
@@ -730,6 +732,24 @@ pub(crate) fn admit_entry_metadata(
     }
     Err(Error::AccessDenied("entry metadata permission"))
 }
+fn validate_revocation_delta(delta: &kvdb::sync::Delta<'_>) -> Result<()> {
+    Id::parse(
+        std::str::from_utf8(delta.key)
+            .map_err(|_| Error::corrupt("revocation record key is not UTF-8"))?,
+    )?;
+    match delta.remote {
+        kvdb::sync::EntState::Present { value, clock } => {
+            if clock == kvdb::Clock::ZERO || value.len() > 4096 {
+                return Err(Error::LimitExceeded);
+            }
+            decode::<String>(value)?;
+        }
+        kvdb::sync::EntState::Deleted { clock } if clock != kvdb::Clock::ZERO => {}
+        _ => return Err(Error::AccessDenied("invalid revocation origin")),
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_version(version: &str) -> Result<()> {
     if !crate::identifier::valid(version, 32) {
         return Err(Error::InvalidInput(

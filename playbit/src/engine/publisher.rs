@@ -206,6 +206,14 @@ pub(crate) enum PublishState {
     Disconnected,
     Failed,
 }
+/// The account publisher's contribution to idle. A failed outbox job still
+/// owns its durable record. Bootstrap and transport-wide failures are separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AccountOutbox {
+    Inactive,
+    Publishing,
+    Fenced,
+}
 /// Publisher transport/projection health only, not all-data synchronization or
 /// proof that an incoming replica has no newer network events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -732,6 +740,14 @@ impl Publisher {
     /// Scope generations remain in the retained slots; acknowledgments from an
     /// older generation never promote the current bootstrap/recovery state.
     pub(crate) fn health(&self, current: FeedStatus, pending: usize) -> PublishHealth {
+        self.health_with_account(current, pending, |state, _| state)
+    }
+    pub(super) fn health_with_account(
+        &self,
+        current: FeedStatus,
+        pending: usize,
+        account_state: impl FnOnce(PublishState, AccountOutbox) -> PublishState,
+    ) -> PublishHealth {
         if self.shutdown.load(Ordering::Acquire) {
             return PublishHealth::Disconnected;
         }
@@ -747,7 +763,7 @@ impl Publisher {
         let mut updating = pending != 0;
         let mut private = false;
         if let Some(account) = &notices.account {
-            match account.state {
+            match account_state(account.state, account.outbox) {
                 PublishState::Failed => return PublishHealth::Failed,
                 PublishState::Disconnected => disconnected = true,
                 PublishState::NeedsBootstrap
@@ -3893,10 +3909,10 @@ mod tests {
                 reply,
             }));
             result.await.unwrap().unwrap();
-            assert_eq!(
-                actor.signals.notices.lock().unwrap().account.as_ref().unwrap().state,
-                PublishState::Failed
-            );
+            let notices = actor.signals.notices.lock().unwrap();
+            let account = notices.account.as_ref().unwrap();
+            assert_eq!(account.state, PublishState::Failed);
+            assert_eq!(account.outbox, AccountOutbox::Inactive);
         });
     }
 
@@ -4140,6 +4156,15 @@ mod tests {
             let (_directory, source, mut actor, _read) = actor();
             let (publisher, _receive) = health_publisher(&actor);
             health_ready_notice(&mut actor, id(2));
+            // Ordinary diagnostics still report an account failure, even when
+            // the volume projection for the idle owner is independently clean.
+            publisher.test_account_state(1, PublishState::Failed);
+            assert_eq!(publisher.health(source.status(), 0), PublishHealth::Failed);
+            assert_eq!(
+                publisher.health_with_account(source.status(), 0, |_, _| PublishState::Ready),
+                PublishHealth::Ready
+            );
+            publisher.test_account_state(1, PublishState::Pending);
             publish(&source, id(2), 1);
             let retained = actor.feed.get_mut().0.drain().records.pop().unwrap();
             assert_eq!(source.pending_count(), 1); // FIFO is empty; lease is still held.
@@ -4147,8 +4172,15 @@ mod tests {
                 publisher.health(source.status(), source.pending_count()),
                 PublishHealth::Pending
             );
+            assert_eq!(
+                publisher.health_with_account(source.status(), source.pending_count(), |_, _| {
+                    PublishState::Ready
+                }),
+                PublishHealth::Pending
+            );
             drop(retained);
             assert_eq!(source.pending_count(), 0);
+            publisher.test_account_state(1, PublishState::Ready);
             assert_eq!(
                 publisher.health(source.status(), source.pending_count()),
                 PublishHealth::Ready

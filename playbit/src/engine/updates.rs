@@ -3,6 +3,20 @@
 use super::*;
 use serde_json::Value;
 
+// Opening and build selection can fail independently for the same session.
+pub(crate) enum SessionUpdate {
+    Opening(UpdateStatus),
+    Build(UpdateStatus),
+}
+
+impl SessionUpdate {
+    pub(crate) fn status(&self) -> &UpdateStatus {
+        match self {
+            Self::Opening(status) | Self::Build(status) => status,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedUpdate {
     pub candidate: Session,
@@ -117,11 +131,11 @@ impl Engine {
         if let Err(error) = result {
             self.updates.insert(
                 id.into(),
-                UpdateStatus {
+                SessionUpdate::Build(UpdateStatus {
                     kind: UpdateKind::Failed,
                     build_id: target,
                     message: error.to_string(),
-                },
+                }),
             );
         }
     }

@@ -47,7 +47,7 @@ use playbit_api::abi::syscall::{MAIN_EXPORT, MEMORY_EXPORT};
 
 // Leave room for a maximum call buffer and its guest-owned source data.
 pub const DEFAULT_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "wasm-runtime", any(test, feature = "test-support")))]
 const TEST_FUEL: u64 = 100_000_000;
 const _: () = assert!(DEFAULT_MEMORY_LIMIT.is_multiple_of(65536));
 const _: () = assert!(playbit_api::abi::syscall::MAX_CALL_BYTES <= DEFAULT_MEMORY_LIMIT);

@@ -43,7 +43,7 @@ class Planner(unittest.TestCase):
             'playbit/sdk/rust/playbit.rs': {'linux', 'macos', 'clippy', 'service', 'export'},
             'playbit/sdk/toolchains/catalog.py': {'linux', 'macos', 'clippy', 'service', 'website', 'export'},
             'playbit/skills/new-app.md': {'macos', 'export'},
-            'guests/todo/playbit.toml': {'linux', 'macos', 'web', 'clippy', 'style', 'service', 'export'},
+            'guests/shared-note/playbit.toml': {'linux', 'macos', 'web', 'clippy', 'style', 'service', 'export'},
             'playbit-api/src/lib.rs': {'linux', 'macos', 'web', 'clippy', 'style', 'service', 'website', 'export'},
             'playbit/kvdb/src/lib.rs': {'linux', 'macos', 'web', 'clippy', 'style', 'service', 'kvdb-coverage', 'export'},
             'playbit/trace/src/lib.rs': {'linux', 'macos', 'web', 'clippy', 'style', 'service', 'export'},
@@ -85,7 +85,7 @@ class Planner(unittest.TestCase):
                      'playbit/src/lib.rs', 'playbit/src/identifier.rs', 'playbit/kvdb/src/lib.rs',
                      'playbit-api/src/lib.rs', 'playbit/trace/src/lib.rs', 'Cargo.lock',
                      'playbit/Cargo.toml', 'playbit/build.rs', 'scripts/ci/macos.sh',
-                     'guests/todo/src/lib.rs', 'unknown/input'):
+                     'guests/shared-note/src/lib.rs', 'unknown/input'):
             with self.subTest(path=path):
                 self.assertTrue(ci.storage_history([path])['run'])
         self.assertTrue(ci.storage_history(None)['run'])

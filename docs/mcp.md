@@ -57,8 +57,8 @@ Build your app externally with `pb build`, or compile and then use `pb bundle`.
 Use absolute bundle paths and replace the placeholder IDs with returned values:
 
 ```json
-{"op":"authenticate-package","bundle":"/absolute/path/My TODO.pbapp"}
-{"op":"publish-app","bundle":"/absolute/path/My TODO.pbapp","notes":"Initial publication"}
+{"op":"authenticate-package","bundle":"/absolute/path/My List.pbapp"}
+{"op":"publish-app","bundle":"/absolute/path/My List.pbapp","notes":"Initial publication"}
 {"op":"create-app-session","app":{"publisher":"PUBLISHER_ID","app_id":"my-todo"}}
 {"op":"prepare-session","session":"SESSION_ID"}
 {"op":"session-reference","session":"SESSION_ID"}

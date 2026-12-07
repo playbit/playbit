@@ -162,7 +162,6 @@ enum {
     PB_EVENT_DATA_CHANGED = 4,
     PB_EVENT_PRESENCE_CHANGED = 5,
     PB_EVENT_UPDATE_AVAILABLE = 6,
-    PB_EVENT_OBJECT_CREATION_READY = 7,
     PB_EVENT_FILE_COPY_READY = 8,
     PB_EVENT_FILE_SELECTION_READY = 9,
     PB_EVENT_WAKE = 10,
@@ -214,12 +213,8 @@ static inline PBSysResult pb_host_platform(PBContext* context) {
 
 // Fixed per-instance resource ceilings. Discover operation support separately.
 // Unknown limit kinds return PB_UNSUPPORTED.
-enum {
-    PB_LIMIT_QUERY_RECORDS = 1,
-    // Logical value bytes: text/bytes lengths, bool=1, integer/float=8,
-    // reference=32, file metadata=40. Excludes record framing and scratch.
-    PB_LIMIT_QUERY_VALUE_BYTES = 2,
     // Complete encoded ViewSubmit, including framing. Other UI limits also apply.
+enum {
     PB_LIMIT_VIEW_BYTES = 3
 };
 // Returns a positive ceiling or a negative PBStatus, with no output allocation.
@@ -660,7 +655,7 @@ typedef struct PBVolume {
     uint32_t name_count;
     uint32_t tags_offset;
     uint32_t tags_count;
-    uint32_t rights; // read=1, write=2, schema=4
+    uint32_t rights; // read=1, write=2
     uint32_t flags; // PB_VOLUME_*
     uint64_t file; // Fresh independent root; dispose when no longer needed.
     uint8_t grant_id[16]; // Opaque identity; conveys no authority.
@@ -682,86 +677,11 @@ typedef struct PBVolumes {
     uint32_t bytes_capacity;
     uint32_t bytes_count;
 } PBVolumes;
-enum {
-    PB_TEXT = 1,
-    PB_BOOLEAN = 2,
-    PB_INTEGER = 3,
-    PB_FLOAT = 4,
-    PB_BYTES = 5,
-    PB_REFERENCE = 6,
-    PB_FILE = 7
-};
-// Text/bytes borrow data[length]. Scalars: bool 0/1, signed integer bits, finite
-// IEEE-754 double bits. Reference IDs: id1=volume, entry_id=database, id2=object.
-// File references: id1=volume, entry_id=blob; id2 is zero. Unused members are zero.
-// References convey identity and never grant access to their target.
-typedef struct PBValueInput {
-    uint32_t size;
-    uint32_t written;
-    uint32_t kind;
-    uint32_t length;
-    uint64_t scalar;
-    uint8_t id1[16];
-    uint8_t id2[16];
-    uint8_t entry_id[15];
-    uint8_t reserved;
-    const uint8_t* data;
-} PBValueInput;
-typedef struct PBFieldInput {
-    uint32_t size;
-    uint32_t written;
-    uint8_t id[16];
-    const PBValueInput* values;
-    uint32_t count;
-    uint32_t stride;
-    uint32_t present;
-} PBFieldInput;
-typedef struct PBValue {
-    uint32_t size;
-    uint32_t written;
-    uint32_t kind;
-    uint32_t reserved;
-    uint64_t scalar;
-    uint8_t id1[16];
-    uint8_t id2[16];
-    uint8_t entry_id[15];
-    uint8_t entry_reserved;
-    uint32_t bytes_offset;
-    uint32_t bytes_count;
-} PBValue;
-typedef struct PBField {
-    uint32_t size;
-    uint32_t written;
-    uint8_t id[16];
-    uint32_t values_offset;
-    uint32_t values_count;
-    uint32_t present;
-    uint32_t reserved;
-} PBField;
-typedef struct PBObject {
-    uint32_t size;
-    uint32_t written;
-    uint8_t type_id[16];
-    PBField* fields_data;
-    uint32_t fields_capacity;
-    uint32_t fields_count;
-    uint32_t fields_stride;
-    PBValue* values_data;
-    uint32_t values_capacity;
-    uint32_t values_count;
-    uint32_t values_stride;
-    uint8_t* bytes_data;
-    uint32_t bytes_capacity;
-    uint32_t bytes_count;
-} PBObject;
-
 // Descriptor buffers must be initialized; input count members are ignored.
 // PB_BUFFER_TOO_SMALL updates descriptor counts and the coherent volume revision;
-// arrays/type_id remain unchanged. Retry reads a fresh authorized snapshot.
+// arrays remain unchanged. Retry reads a fresh authorized snapshot.
 // Any other error leaves all outputs unchanged. Output arrays, descriptor and
 // input ranges must be disjoint. NULL arrays require zero capacity.
-// Limits: 256 volumes, 16384 tag ranges, 256 object fields, 4096 values, 1 MiB
-// byte storage. Input values also share a 1 MiB logical payload limit.
 static inline PBSysResult pb_volumes(PBContext* context, PBVolumes* output) {
     return pb_syscall_invoke(context, 0x7, (uint64_t)(uintptr_t)output, 0, 0, 0, 0, 0);
 }
@@ -771,116 +691,6 @@ static inline PBSysResult pb_volumes(PBContext* context, PBVolumes* output) {
 static inline PBSysResult pb_volumes_observe(PBContext* context, uint64_t revision) {
     return pb_syscall_invoke(context, 18, revision, 0, 0, 0, 0, 0);
 }
-
-typedef struct PBSchemaFieldInput {
-    uint32_t size;
-    uint32_t written;
-    uint8_t id[16];
-    const uint8_t* name_data;
-    uint32_t name_length;
-    uint32_t kind;
-    uint32_t flags;
-    uint8_t reference_type[16];
-} PBSchemaFieldInput;
-typedef struct PBSchemaTypeInput {
-    uint32_t size;
-    uint32_t written;
-    uint8_t id[16];
-    const uint8_t* name_data;
-    uint32_t name_length;
-    const PBSchemaFieldInput* fields;
-    uint32_t count;
-    uint32_t stride;
-    uint32_t flags;
-} PBSchemaTypeInput;
-typedef struct PBSchemaField {
-    uint32_t size;
-    uint32_t written;
-    uint8_t id[16];
-    uint32_t name_offset;
-    uint32_t name_count;
-    uint32_t kind;
-    uint32_t flags;
-    uint8_t reference_type[16];
-} PBSchemaField;
-typedef struct PBSchemaType {
-    uint32_t size;
-    uint32_t written;
-    uint8_t id[16];
-    uint32_t name_offset;
-    uint32_t name_count;
-    uint32_t fields_offset;
-    uint32_t fields_count;
-    uint32_t flags;
-    uint32_t reserved;
-} PBSchemaType;
-typedef struct PBSchema {
-    uint32_t size;
-    uint32_t written;
-    PBSchemaType* types_data;
-    uint32_t types_capacity;
-    uint32_t types_count;
-    uint32_t types_stride;
-    PBSchemaField* fields_data;
-    uint32_t fields_capacity;
-    uint32_t fields_count;
-    uint32_t fields_stride;
-    uint8_t* bytes_data;
-    uint32_t bytes_capacity;
-    uint32_t bytes_count;
-} PBSchema;
-// Schema flags: deprecated=1 (types/fields), repeated=2 (fields only). Kinds
-// reuse PB_TEXT..PB_FILE; only PB_REFERENCE has a nonzero reference_type.
-// Limits: 256 types, 256 fields/type, 4096 total fields, 255 bytes/name and
-// 1 MiB aggregate name bytes. Reserved/unused members must be zero.
-// Fixed creation output must be non-NULL, writable and disjoint from every
-// input, including nested value spans. Rejection performs no creation.
-typedef struct PBQuery {
-    uint32_t size;
-    uint32_t written;
-    uint8_t type_id[16];
-    uint8_t after[16];
-    uint32_t flags;
-    uint32_t limit;
-    const uint8_t (*fields)[16];
-    uint32_t count;
-    uint32_t reserved;
-} PBQuery;
-typedef struct PBObjectInfo {
-    uint32_t size;
-    uint32_t written;
-    uint8_t id[16];
-    uint8_t type_id[16];
-    uint32_t fields_offset;
-    uint32_t fields_count;
-} PBObjectInfo;
-typedef struct PBPage {
-    uint32_t size;
-    uint32_t written;
-    uint8_t next[16];
-    uint32_t has_next;
-    uint32_t projected;
-    PBObjectInfo* objects_data;
-    uint32_t objects_capacity;
-    uint32_t objects_count;
-    uint32_t objects_stride;
-    PBField* fields_data;
-    uint32_t fields_capacity;
-    uint32_t fields_count;
-    uint32_t fields_stride;
-    PBValue* values_data;
-    uint32_t values_capacity;
-    uint32_t values_count;
-    uint32_t values_stride;
-    uint8_t* bytes_data;
-    uint32_t bytes_capacity;
-    uint32_t bytes_count;
-} PBPage;
-// Limit 1..64 objects; projection uses 1..256 field IDs when present. Absent
-// after ID and projection count are zero. Page ranges index flat output arrays.
-// Maximum storage capacities: 64 objects, 16384 fields, 211136 values, 1 MiB
-// bytes (together below 16 MiB). Allocate only what the workload needs.
-// Short output changes buffer counts only, preserving next/flags and arrays.
 
 // Metadata results borrow no host storage. Ranges index bytes in the descriptor.
 // Capacities: 256 capability names/32 KiB bytes, 32 arguments/32 KiB bytes,
@@ -1187,8 +997,6 @@ typedef struct PBSelection {
 // PB_WOULD_BLOCK consumes the operation (including delivery-time denial).
 // Admission errors leave it pending. Outputs change only on success.
 // Ready events carry slot u32 then generation u32 in 8 little-endian bytes.
-// Creation copies all initial fields before begin returns and commits them
-// atomically with the object. Begin success means admission, not durability.
 // Successful selection: present=1 and a currently readable scoped file.
 // Canceled selection: present=0 and a zero file. Selection grants no access.
 // Resolve owns the name; Take returns one retained entry capability.
@@ -1203,31 +1011,6 @@ static inline PBSysResult pb_entry_resolve_take(
     PBContext* context, PBOperationHandle handle, PBEntryHandle* output) {
     return pb_syscall_invoke(context, 0x107, handle,
         (uint64_t)(uintptr_t)output, 0, 0, 0, 0);
-}
-static inline PBSysResult pb_object_create_begin(
-    PBContext* context, const PBEntryHandle* entry, const PBId* type_id,
-    const PBFieldInput* changes, uint32_t count, uint32_t stride) {
-    return pb_syscall_invoke(
-        context,
-        0x114,
-        (uint64_t)(uintptr_t)entry,
-        (uint64_t)(uintptr_t)type_id,
-        (uint64_t)(uintptr_t)changes,
-        count,
-        stride,
-        0);
-}
-static inline PBSysResult pb_object_create_poll(
-    PBContext* context, PBOperationHandle handle, PBId* output) {
-    return pb_syscall_invoke(
-        context,
-        0x115,
-        handle,
-        (uint64_t)(uintptr_t)output,
-        0,
-        0,
-        0,
-        0);
 }
 static inline PBSysResult pb_file_copy_begin(
     PBContext*             context,
@@ -1269,57 +1052,6 @@ static inline PBSysResult pb_file_select_poll(
         0,
         0,
         0);
-}
-
-typedef struct PBFieldMetadata {
-    uint32_t size;
-    uint32_t written;
-    uint8_t volume_id[16];
-    uint8_t object_id[16];
-    uint8_t type_id[16];
-    uint8_t field_id[16];
-    uint8_t revision[32];
-    uint8_t principal_id[16];
-    uint8_t device_id[16];
-    uint32_t state;
-    uint32_t provenance;
-    uint32_t principal_kind;
-    uint32_t reserved;
-    uint8_t entry_id[15];
-    uint8_t entry_reserved;
-} PBFieldMetadata;
-typedef struct PBAuthenticatedField {
-    uint32_t size;
-    uint32_t written;
-    PBFieldMetadata* metadata;
-    PBValue* values_data;
-    uint32_t values_capacity;
-    uint32_t values_count;
-    uint32_t values_stride;
-    uint8_t* bytes_data;
-    uint32_t bytes_capacity;
-    uint32_t bytes_count;
-} PBAuthenticatedField;
-// State: 0=absent (metadata payload zero), 1=tombstone, 2=values present (may be empty).
-// Provenance: 0=unproven, 1=application edit, 2=rekey writer, not original author.
-// Principal kind: 0=none, 1=human, 2=service. Unproven has zero principal/device.
-// Revision is opaque and must not be interpreted as a timestamp or sequence.
-// Begin owns the IDs and starts one authorized atomic snapshot off the guest turn.
-// Take reads retained memory. PB_WOULD_BLOCK and PB_BUFFER_TOO_SMALL retain the
-// operation; short output changes counts only. A fresh read needs a new Begin.
-// Capacities: at most 4096 values/1 MiB bytes. Descriptor and arrays are disjoint.
-// Other errors change nothing. Absent/tombstone success returns zero counts.
-static inline PBSysResult pb_object_field_read_authenticated_begin(
-    PBContext* context, const PBEntryHandle* entry, const PBId* object_id,
-    const PBId* field_id) {
-    return pb_syscall_invoke(context, 0x136, (uint64_t)(uintptr_t)entry,
-        (uint64_t)(uintptr_t)object_id, (uint64_t)(uintptr_t)field_id,
-        0, 0, 0);
-}
-static inline PBSysResult pb_object_field_read_authenticated_take(
-    PBContext* context, PBOperationHandle handle, PBAuthenticatedField* output) {
-    return pb_syscall_invoke(context, 0x137, handle,
-        (uint64_t)(uintptr_t)output, 0, 0, 0, 0);
 }
 
 // Inputs remain readable, stable and properly aligned for the call. Outputs
@@ -1378,68 +1110,6 @@ static inline PBSysResult pb_wake_after(PBContext* context, uint32_t delay_ms) {
 static inline PBSysResult pb_update_defer(PBContext* context, uint64_t generation) {
     return pb_syscall_invoke(context, 0x9, (uint64_t)generation, 0, 0, 0, 0, 0);
 }
-// Begin copies every input before returning and yields a generation-scoped
-// operation. PB_EVENT_DATA_READY carries that handle, target zero. Take does
-// bounded memory work only. PB_WOULD_BLOCK and PB_BUFFER_TOO_SMALL retain the
-// operation; a valid terminal take consumes it, including access denial.
-static inline PBSysResult pb_object_read_begin(
-    PBContext* context, const PBEntryHandle* entry, const PBId* object,
-    const PBId* fields, uint32_t count) {
-    return pb_syscall_invoke(context, 0x130,
-        (uint64_t)(uintptr_t)entry, (uint64_t)(uintptr_t)object,
-        (uint64_t)(uintptr_t)fields, count, 0, 0);
-}
-// Begins own the nested input before returning. Take never re-executes I/O;
-// short schema output buffers retain the same completion and update counts.
-static inline PBSysResult pb_schema_read_begin(
-    PBContext* context, const PBEntryHandle* entry) {
-    return pb_syscall_invoke(context, 0x102,
-        (uint64_t)(uintptr_t)entry, 0, 0, 0, 0, 0);
-}
-static inline PBSysResult pb_schema_read_take(
-    PBContext* context, PBOperationHandle handle, PBSchema* output) {
-    return pb_syscall_invoke(context, 0x103,
-        handle, (uint64_t)(uintptr_t)output, 0, 0, 0, 0);
-}
-static inline PBSysResult pb_schema_establish_begin(
-    PBContext* context, const PBEntryHandle* entry, const PBSchemaTypeInput* types,
-    uint32_t count, uint32_t stride) {
-    return pb_syscall_invoke(context, 0x104,
-        (uint64_t)(uintptr_t)entry, (uint64_t)(uintptr_t)types,
-        count, stride, 0, 0);
-}
-static inline PBSysResult pb_schema_establish_take(PBContext* context, PBOperationHandle handle) {
-    return pb_syscall_invoke(context, 0x105,
-        handle, 0, 0, 0, 0, 0);
-}
-static inline PBSysResult pb_object_read_take(
-    PBContext* context, PBOperationHandle handle, PBObject* output) {
-    return pb_syscall_invoke(context, 0x131,
-        handle, (uint64_t)(uintptr_t)output, 0, 0, 0, 0);
-}
-static inline PBSysResult pb_object_edit_begin(
-    PBContext* context, const PBEntryHandle* entry, const PBId* object,
-    const PBFieldInput* fields, uint32_t count, uint32_t stride) {
-    return pb_syscall_invoke(context, 0x132,
-        (uint64_t)(uintptr_t)entry, (uint64_t)(uintptr_t)object,
-        (uint64_t)(uintptr_t)fields, count, stride, 0);
-}
-static inline PBSysResult pb_object_edit_take(PBContext* context, PBOperationHandle handle) {
-    return pb_syscall_invoke(context, 0x133,
-        handle, 0, 0, 0, 0, 0);
-}
-static inline PBSysResult pb_object_query_begin(
-    PBContext* context, const PBEntryHandle* entry, const PBQuery* query) {
-    return pb_syscall_invoke(context, 0x134,
-        (uint64_t)(uintptr_t)entry, (uint64_t)(uintptr_t)query,
-        0, 0, 0, 0);
-}
-static inline PBSysResult pb_object_query_take(
-    PBContext* context, PBOperationHandle handle, PBPage* output) {
-    return pb_syscall_invoke(context, 0x135,
-        handle, (uint64_t)(uintptr_t)output, 0, 0, 0, 0);
-}
-
 // Return the current session's positive app-generation token, or a negative PBStatus.
 // Starts or reuses live membership without waiting for the first roster.
 // Use pb_identity for the 32-byte session ID.

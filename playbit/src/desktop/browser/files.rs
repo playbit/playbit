@@ -63,7 +63,7 @@ impl Browser {
     pub(super) fn import_file_in(&mut self, parent: Option<EntryId>, cx: &mut Context<Self>) {
         if !self.can_create_entry_in(parent)
             || self.files.busy()
-            || self.creating_entry.is_some()
+            || self.creating_name.is_some()
             || !self.prepare_navigation(cx)
         {
             return;

@@ -270,7 +270,7 @@ mod tests {
                         kind: call.operation.kind() as u32,
                         revision: Some((id, 1)),
                         status: 0,
-                        result: Some(DataResult::Created([5; 16])),
+                        result: Some(DataResult::KvWritten),
                     }))
                 }
                 Request::ToolContextClose { .. } => {
@@ -282,17 +282,17 @@ mod tests {
             let mut client = DataContext::open(None, &exchange).unwrap();
             let result = client.execute(DataCall {
                 volume: [3; 16],
-                operation: DataOperation::Create {
+                operation: DataOperation::KvPut {
                     entry_id: [5; 15],
-                    type_id: [2; 16],
-                    fields: vec![],
+                    key: b"key".to_vec(),
+                    value: vec![1],
                 },
             });
             let result = client.finish(result);
             if lose_reply {
                 assert_eq!(result.unwrap_err().to_string(), "write acknowledgment lost");
             } else {
-                assert_eq!(result.unwrap(), DataResult::Created([5; 16]));
+                assert_eq!(result.unwrap(), DataResult::KvWritten);
             }
             assert_eq!((opens.get(), writes.get(), closes.get()), (1, 1, 1));
         }
@@ -353,10 +353,10 @@ mod tests {
         let mut client = DataContext::open(None, &call).unwrap();
         let input = DataCall {
             volume: [2; 16],
-            operation: crate::runtime::host::DataOperation::Create {
+            operation: crate::runtime::host::DataOperation::KvPut {
                 entry_id: [5; 15],
-                type_id: [3; 16],
-                fields: vec![],
+                key: b"key".to_vec(),
+                value: vec![1],
             },
         };
         assert!(client.execute(input.clone()).is_err());

@@ -23,6 +23,11 @@ pub(super) fn status_key(publisher: Id, signer: &[u8; 32]) -> String {
 }
 
 impl LocalStore {
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    fn publisher_evidence_profile(&self) -> &Path {
+        self.incognito_directory.as_ref().map_or(&self.path, |run| &run.source.path)
+    }
+
     fn publisher_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
         self.require_account_authority()?;
         let device = zeroize::Zeroizing::new(profile::seed(&self.metadata)?);
@@ -137,7 +142,9 @@ impl LocalStore {
         let cached =
             snapshot.get(key.as_bytes())?.map(|bytes| KeyStatus::from_bytes(&bytes)).transpose()?;
         #[cfg(all(target_os = "macos", feature = "desktop"))]
-        if let Some(evidence) = Evidence::for_profile(&self.path, &package.id()?)? {
+        if let Some(evidence) =
+            Evidence::for_profile(self.publisher_evidence_profile(), &package.id()?)?
+        {
             return evidence.status(cached, now);
         }
         let status = cached.ok_or("missing publisher-key status")?;
@@ -217,7 +224,7 @@ impl LocalStore {
     ) -> crate::package::Result<crate::package::Package> {
         let build = package.id()?;
         #[cfg(all(target_os = "macos", feature = "desktop"))]
-        if let Some(evidence) = Evidence::for_profile(&self.path, &build)? {
+        if let Some(evidence) = Evidence::for_profile(self.publisher_evidence_profile(), &build)? {
             self.require_account_authority()?;
             let status = self.package_publisher_status(&package, now)?;
             return evidence.authenticate(package, Self::trusted_signer(&status), now);
@@ -251,7 +258,7 @@ impl LocalStore {
         self.save_package_admission(&admission)
     }
 
-    fn save_package_admission(&self, admission: &PackageAdmission) -> Result<()> {
+    pub(super) fn save_package_admission(&self, admission: &PackageAdmission) -> Result<()> {
         let key = format!("{ADMISSION_PREFIX}{}", crate::identifier::encode(&admission.build));
         let _profile = self.lock_profile()?;
         let mut tx = self.metadata.begin_write(now_unix_secs())?;

@@ -5,24 +5,18 @@
 use super::*;
 use crate::store::change_feed::{CommittedChangeKind, CommittedChangeReceiver, FeedClosure};
 
-pub(super) fn new_named_object(
+pub(super) fn new_named_row(
     store: &LocalStore,
     access: &Access,
     volume: Id,
     name: &str,
-) -> (crate::store::volume_index::EntryAddress, ObjectFields) {
+) -> (crate::store::volume_index::EntryAddress, KvRow) {
     let entry = store
-        .create_database(
-            access,
-            volume,
-            name,
-            crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
-        )
+        .create_database(access, volume, name, crate::store::volume_index::EntryKind::KvDb {})
         .unwrap();
     let address = crate::store::volume_index::EntryAddress { volume, entry: entry.id };
-    let object =
-        store.create_object_with_fields(access, address, id(1), &title("Complete")).unwrap();
-    (address, object)
+    let row = store.insert_row(access, address, b"Complete").unwrap();
+    (address, row)
 }
 
 #[test]
@@ -375,7 +369,7 @@ fn committed_birth_is_one_complete_database_delta_and_replay_is_idempotent() {
     let database = crate::store::DatabaseId::Entry(address.entry);
     let mut feed = alice.take_change_receiver().unwrap();
     clear(&mut feed);
-    let object = alice.create_object_with_fields(&owner, address, id(1), &title("First")).unwrap();
+    let row = alice.insert_row(&owner, address, b"First").unwrap();
     let batch = feed.drain();
     assert_eq!(batch.status.gap_generation, 0);
     assert_eq!(batch.records.len(), 1);
@@ -397,76 +391,50 @@ fn committed_birth_is_one_complete_database_delta_and_replay_is_idempotent() {
         bob.merge_received_delta(&participant, volume.id, database, &projected).unwrap().applied,
         0
     );
-    assert_eq!(bob.read_object(&participant, address, object.object_id).unwrap(), object);
-    alice.edit_fields(&owner, address, object.object_id, &title("Edited")).unwrap();
+    assert_eq!(bob.read_row(&participant, address, row.key).unwrap(), row);
+    alice.kv_put(&owner, address, row.key.as_bytes(), b"Edited").unwrap();
     let batch = feed.drain();
     assert_eq!(batch.records.len(), 1);
     assert_eq!(batch.records[0].kind(), CommittedChangeKind::Database(database));
     bob.merge_received_delta(&participant, volume.id, database, batch.records[0].bytes()).unwrap();
     assert_eq!(
-        bob.read_object(&participant, address, object.object_id).unwrap(),
-        alice.read_object(&owner, address, object.object_id).unwrap()
+        bob.read_row(&participant, address, row.key).unwrap(),
+        alice.read_row(&owner, address, row.key).unwrap()
     );
 }
 
 #[test]
 fn rejected_edit_emits_nothing_and_closed_receiver_never_fails_local_commit() {
     let (_dir, store, volume, owner) = setup();
-    let object = store
-        .create_object_with_fields(&owner, data(&store, volume.id), id(1), &title("Before"))
-        .unwrap();
+    let row = store.insert_row(&owner, data(&store, volume.id), b"Before").unwrap();
     let mut feed = store.take_change_receiver().unwrap();
     clear(&mut feed);
     assert!(
         store
-            .edit_fields(
-                &Access::owner(id(90)),
-                data(&store, volume.id),
-                object.object_id,
-                &title("Denied")
-            )
+            .kv_put(&Access::owner(id(90)), data(&store, volume.id), row.key.as_bytes(), b"Denied")
             .is_err()
     );
-    assert!(
-        store
-            .edit_fields(
-                &owner,
-                data(&store, volume.id),
-                object.object_id,
-                &BTreeMap::from([(id(99), Some(vec![Value::Text("Invalid".into())]))])
-            )
-            .is_err()
-    );
+    assert!(store.kv_put(&owner, data(&store, volume.id), b"", b"invalid key").is_err());
     assert!(feed.drain().records.is_empty());
-    assert_eq!(
-        store.read_object(&owner, data(&store, volume.id), object.object_id).unwrap(),
-        object
-    );
+    assert_eq!(store.read_row(&owner, data(&store, volume.id), row.key).unwrap(), row);
     drop(feed);
     store
-        .edit_fields(
-            &owner,
-            data(&store, volume.id),
-            object.object_id,
-            &title("Durable after closure"),
-        )
+        .kv_put(&owner, data(&store, volume.id), row.key.as_bytes(), b"Durable after closure")
         .unwrap();
     assert_eq!(store.change_status().closed, Some(FeedClosure::ReceiverDropped));
     assert!(store.change_status().gap_generation > 0);
-    let retained = store.read_object(&owner, data(&store, volume.id), object.object_id).unwrap();
-    assert_ne!(retained, object);
+    let retained = store.read_row(&owner, data(&store, volume.id), row.key).unwrap();
+    assert_ne!(retained, row);
 }
 
 #[test]
 fn received_delta_rechecks_current_policy_and_rejects_truncated_payload_atomically() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let object = alice
-        .create_object_with_fields(&owner, data(&alice, volume.id), id(1), &title("Before"))
-        .unwrap();
+    let row = alice.insert_row(&owner, data(&alice, volume.id), b"Before").unwrap();
     sync_volume(&alice, &bob, volume.id);
     let mut feed = alice.take_change_receiver().unwrap();
     clear(&mut feed);
-    alice.edit_fields(&owner, data(&alice, volume.id), object.object_id, &title("After")).unwrap();
+    alice.kv_put(&owner, data(&alice, volume.id), row.key.as_bytes(), b"After").unwrap();
     let batch = feed.drain();
     let bytes = batch.records[0].bytes();
     let before = bob
@@ -513,15 +481,11 @@ fn received_delta_rechecks_current_policy_and_rejects_truncated_payload_atomical
 fn incoming_application_commit_progresses_while_an_independent_local_edit_is_held() {
     use std::{sync::mpsc, time::Duration};
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let object = alice
-        .create_object_with_fields(&owner, data(&alice, volume.id), id(1), &title("Before"))
-        .unwrap();
+    let row = alice.insert_row(&owner, data(&alice, volume.id), b"Before").unwrap();
     sync_volume(&alice, &bob, volume.id);
     let mut feed = alice.take_change_receiver().unwrap();
     clear(&mut feed);
-    alice
-        .edit_fields(&owner, data(&alice, volume.id), object.object_id, &title("Incoming"))
-        .unwrap();
+    alice.kv_put(&owner, data(&alice, volume.id), row.key.as_bytes(), b"Incoming").unwrap();
     let batch = feed.drain();
     let independent = bob.create_volume("Independent", true).unwrap();
     let local_owner = Access::owner(bob.account().id);
@@ -529,16 +493,14 @@ fn incoming_application_commit_progresses_while_an_independent_local_edit_is_hel
         &local_owner,
         independent.id,
         "data",
-        crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
+        crate::store::volume_index::EntryKind::KvDb {},
     )
     .unwrap();
-    let local = bob
-        .create_object_with_fields(&local_owner, data(&bob, independent.id), id(1), &title("Local"))
-        .unwrap();
+    let local = bob.insert_row(&local_owner, data(&bob, independent.id), b"Local").unwrap();
     let (entered_send, entered) = mpsc::sync_channel(1);
     let (release, released) = mpsc::sync_channel(1);
     let released = Mutex::new(released);
-    *bob.after_edit_read.lock().unwrap() = Some(Arc::new(move |id| {
+    *bob.before_kv_commit.lock().unwrap() = Some(Arc::new(move |id| {
         if id == independent.id {
             entered_send.send(()).unwrap();
             released.lock().unwrap().recv().unwrap();
@@ -546,12 +508,7 @@ fn incoming_application_commit_progresses_while_an_independent_local_edit_is_hel
     }));
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
-            bob.edit_fields(
-                &local_owner,
-                data(&bob, independent.id),
-                local.object_id,
-                &title("Edited"),
-            )
+            bob.kv_put(&local_owner, data(&bob, independent.id), local.key.as_bytes(), b"Edited")
         });
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         let (finished_send, finished) = mpsc::sync_channel(1);
@@ -607,14 +564,14 @@ fn malformed_winning_metadata_never_commits_or_breaks_an_initialized_index() {
             .is_err()
         );
         assert_eq!(bob.replica_root(volume.id, crate::store::DatabaseId::Index).unwrap(), before);
-        assert_eq!(bob.schema(&participant, data(&bob, volume.id)).unwrap(), schema());
+        assert!(bob.kv_keys(&participant, data(&bob, volume.id), None, None, 1).is_ok());
     }
 }
 
 #[test]
 fn failed_new_database_preparation_rolls_back_metadata_and_retry_finishes() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let (address, object) = new_named_object(&alice, &owner, volume.id, "new");
+    let (address, row) = new_named_row(&alice, &owner, volume.id, "new");
     let stage = super::received::receive(&alice, &bob, volume.id);
     let path = bob
         .path
@@ -636,15 +593,13 @@ fn failed_new_database_preparation_rolls_back_metadata_and_retry_finishes() {
     );
     fs::remove_file(&path).unwrap();
     bob.adopt_received_volume(&participant, &stage).unwrap();
-    assert_eq!(bob.read_object(&participant, address, object.object_id).unwrap(), object);
+    assert_eq!(bob.read_row(&participant, address, row.key).unwrap(), row);
 }
 
 #[test]
 fn received_permission_removal_blocks_reads_without_erasing_retained_data() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let object = alice
-        .create_object_with_fields(&owner, data(&alice, volume.id), id(1), &title("Retained"))
-        .unwrap();
+    let row = alice.insert_row(&owner, data(&alice, volume.id), b"Retained").unwrap();
     sync_volume(&alice, &bob, volume.id);
     let before = bob
         .replica_root(volume.id, crate::store::DatabaseId::Entry(data(&bob, volume.id).entry))
@@ -665,7 +620,7 @@ fn received_permission_removal_blocks_reads_without_erasing_retained_data() {
         .applied
             > 0
     );
-    assert!(bob.read_object(&participant, data(&bob, volume.id), object.object_id).is_err());
+    assert!(bob.read_row(&participant, data(&bob, volume.id), row.key).is_err());
     assert_eq!(
         bob.replica_root(volume.id, crate::store::DatabaseId::Entry(data(&bob, volume.id).entry))
             .unwrap(),
@@ -677,7 +632,7 @@ fn received_permission_removal_blocks_reads_without_erasing_retained_data() {
 fn interrupted_named_publication_keeps_index_hidden_and_retries_backing_and_index() {
     for stop_index in [false, true] {
         let (_a, alice, _b, bob, volume, owner, participant) = pair();
-        let (address, object) = new_named_object(&alice, &owner, volume.id, "new");
+        let (address, row) = new_named_row(&alice, &owner, volume.id, "new");
         let stage = super::received::receive(&alice, &bob, volume.id);
         let stop = if stop_index {
             crate::store::DatabaseId::Index
@@ -705,88 +660,16 @@ fn interrupted_named_publication_keeps_index_hidden_and_retries_backing_and_inde
         );
         *bob.before_creation_commit.lock().unwrap() = None;
         bob.adopt_received_volume(&participant, &stage).unwrap();
-        assert_eq!(bob.read_object(&participant, address, object.object_id).unwrap(), object);
+        assert_eq!(bob.read_row(&participant, address, row.key).unwrap(), row);
         assert!(!bob.adopt_received_volume(&participant, &stage).unwrap().changed());
     }
 }
 
 #[test]
-fn truncated_and_incomplete_birth_deltas_never_expose_an_object() {
-    let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let address = data(&alice, volume.id);
-    let database = crate::store::DatabaseId::Entry(address.entry);
-    let mut feed = alice.take_change_receiver().unwrap();
-    clear(&mut feed);
-    let object =
-        alice.create_object_with_fields(&owner, address, id(1), &title("Complete")).unwrap();
-    let batch = feed.drain();
-    let bytes = batch.records[0].bytes();
-    let before = bob.replica_root(volume.id, database).unwrap();
-    assert!(
-        bob.merge_received_delta(&participant, volume.id, database, &bytes[..bytes.len() - 1])
-            .is_err()
-    );
-    assert_eq!(bob.replica_root(volume.id, database).unwrap(), before);
-    assert!(bob.read_object(&participant, address, object.object_id).is_err());
-    let backing = alice.db(volume.id, database).unwrap();
-    let key = crate::store::object_database::creation_key(object.object_id);
-    let raw = backing.begin_read().unwrap().get(key.as_slice()).unwrap().unwrap().to_vec();
-    let header =
-        record::View::record(&raw).unwrap().fields(record::Mode::Write, &[1, 2, 3]).unwrap();
-    let object = header.get(3).unwrap().fields(record::Mode::Write, &[1, 2, 3]).unwrap();
-    let mut body = vec![record::STRUCT];
-    record::put_raw(&mut body, 1, object.get(1).unwrap().0).unwrap();
-    record::put_raw(&mut body, 2, object.get(2).unwrap().0).unwrap();
-    let mut value = Vec::from(record::MAGIC);
-    value.push(record::STRUCT);
-    record::put_raw(&mut value, 1, header.get(1).unwrap().0).unwrap();
-    record::put_raw(&mut value, 2, header.get(2).unwrap().0).unwrap();
-    record::put_raw(&mut value, 3, &body).unwrap();
-    let mut tx = backing
-        .begin_write_with_delta(now_unix_secs(), crate::store::MAX_REPLICA_DELTA_BYTES)
-        .unwrap();
-    tx.put(key.as_slice(), &value).unwrap();
-    let kvdb::CommittedDelta::Bytes(incomplete) = tx.commit_with_delta().unwrap() else { panic!() };
-    assert!(bob.merge_received_delta(&participant, volume.id, database, &incomplete).is_err());
-    assert_eq!(bob.replica_root(volume.id, database).unwrap(), before);
-    assert!(bob.query_objects(&participant, address, id(1), None, 64).unwrap().objects.is_empty());
-}
-
-#[test]
-fn newer_corrupt_birth_cannot_shadow_validation_of_a_losing_source() {
-    let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let address = data(&alice, volume.id);
-    let database = crate::store::DatabaseId::Entry(address.entry);
-    let mut feed = alice.take_change_receiver().unwrap();
-    clear(&mut feed);
-    let object =
-        alice.create_object_with_fields(&owner, address, id(1), &title("Complete")).unwrap();
-    let batch = feed.drain();
-    let backing = bob.db(volume.id, database).unwrap();
-    let mut tx = backing.begin_write(now_unix_secs() + 60).unwrap();
-    tx.put(
-        crate::store::object_database::creation_key(object.object_id).as_slice(),
-        &record::encode(&id(99)).unwrap(),
-    )
-    .unwrap();
-    tx.commit().unwrap();
-    let before = replica_root(&backing).unwrap();
-    assert!(
-        bob.merge_received_delta(&participant, volume.id, database, batch.records[0].bytes())
-            .is_err()
-    );
-    assert_eq!(replica_root(&backing).unwrap(), before);
-    assert!(matches!(
-        bob.read_object(&participant, address, object.object_id),
-        Err(Error::Corrupt(_))
-    ));
-}
-
-#[test]
-fn query_cannot_enter_during_named_backing_and_index_publication() {
+fn kv_reader_cannot_enter_during_named_backing_and_index_publication() {
     use std::{sync::mpsc, time::Duration};
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let (address, object) = new_named_object(&alice, &owner, volume.id, "new");
+    let (address, row) = new_named_row(&alice, &owner, volume.id, "new");
     let stage = super::received::receive(&alice, &bob, volume.id);
     let (entered_send, entered) = mpsc::sync_channel(1);
     let (release, released) = mpsc::sync_channel(1);
@@ -802,11 +685,11 @@ fn query_cannot_enter_during_named_backing_and_index_publication() {
         let writer = scope.spawn(|| bob.adopt_received_volume(&participant, &stage));
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         let excluded = bob.volume_operation(volume.id).unwrap().try_lock().is_err();
-        let reader = scope.spawn(|| bob.read_object(&participant, address, object.object_id));
+        let reader = scope.spawn(|| bob.read_row(&participant, address, row.key));
         release.send(()).unwrap();
         writer.join().unwrap().unwrap();
-        assert!(excluded, "query could enter before the publication boundary");
-        assert_eq!(reader.join().unwrap().unwrap(), object);
+        assert!(excluded, "reader could enter before the publication boundary");
+        assert_eq!(reader.join().unwrap().unwrap(), row);
     });
 }
 
@@ -836,21 +719,12 @@ fn embedded_store_wakes_its_host_and_reopens_acknowledged_edits() {
     let volume = first.create_volume("Embedded", false).unwrap();
     let owner = Access::owner(first.account().id);
     first
-        .create_database(
-            &owner,
-            volume.id,
-            "data",
-            crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
-        )
+        .create_database(&owner, volume.id, "data", crate::store::volume_index::EntryKind::KvDb {})
         .unwrap();
-    let object = first
-        .create_object_with_fields(&owner, data(&first, volume.id), id(1), &title("First"))
-        .unwrap();
+    let row = first.insert_row(&owner, data(&first, volume.id), b"First").unwrap();
     clear(&mut receiver);
     first_pending.store(false, Ordering::Release);
-    first
-        .edit_fields(&owner, data(&first, volume.id), object.object_id, &title("Committed"))
-        .unwrap();
+    first.kv_put(&owner, data(&first, volume.id), row.key.as_bytes(), b"Committed").unwrap();
     assert!(first_pending.swap(false, Ordering::AcqRel));
     assert!(!second_pending.load(Ordering::Acquire));
     let batch = receiver.drain();
@@ -862,16 +736,11 @@ fn embedded_store_wakes_its_host_and_reopens_acknowledged_edits() {
         ))
     );
     assert_eq!(batch.status.gap_generation, 0);
-    let saved = first.read_object(&owner, data(&first, volume.id), object.object_id).unwrap();
-    assert_ne!(saved, object);
+    let saved = first.read_row(&owner, data(&first, volume.id), row.key).unwrap();
+    assert_ne!(saved, row);
     assert!(
         first
-            .edit_fields(
-                &Access::owner(id(90)),
-                data(&first, volume.id),
-                object.object_id,
-                &title("Denied")
-            )
+            .kv_put(&Access::owner(id(90)), data(&first, volume.id), row.key.as_bytes(), b"Denied")
             .is_err()
     );
     assert!(!first_pending.load(Ordering::Acquire), "denied edit must not notify");
@@ -883,10 +752,7 @@ fn embedded_store_wakes_its_host_and_reopens_acknowledged_edits() {
         wake.store(true, Ordering::Release);
     })
     .unwrap();
-    assert_eq!(
-        reopened.read_object(&owner, data(&reopened, volume.id), object.object_id).unwrap(),
-        saved
-    );
+    assert_eq!(reopened.read_row(&owner, data(&reopened, volume.id), row.key).unwrap(), saved);
     assert_ne!(reopened.change_status().epoch, batch.status.epoch);
     assert_eq!(reopened.change_status().gap_generation, 0);
 }
@@ -1118,8 +984,7 @@ fn named_entry_concurrent_renames_have_one_current_name_and_retained_revisions()
 
 #[test]
 fn independent_blob_rename_retirement_and_shared_content_survive_eviction_and_restart() {
-    // Both entries share immutable content; entry lifetime never depends on an
-    // object field. Retirement and cache eviction retain prepared versions.
+    // Both entries share immutable content. Retirement and cache eviction retain prepared versions.
     use crate::store::volume_index::{EntryKind, IndexSnapshot};
     let (directory, store, volume, owner) = setup();
     let first = store.create_blob(&owner, volume.id, "photos/cat", b"shared").unwrap();
@@ -1154,36 +1019,6 @@ fn independent_blob_rename_retirement_and_shared_content_survive_eviction_and_re
     assert!(index.backing_ready(second.id).unwrap());
     assert!(index.entry(first.id).unwrap().deleted);
     assert_eq!(index.revisions(second.id, None, 64).unwrap().revisions.len(), 2);
-}
-
-#[test]
-fn removing_an_object_file_reference_keeps_the_independent_named_blob() {
-    // Exercise the shared plaintext pool while the object API is being replaced.
-    // Releasing its last reference must respect a named entry's retention pin.
-    let (_directory, store, volume, owner) = setup();
-    let named = store.create_blob(&owner, volume.id, "keep", b"shared").unwrap();
-    let object = store.create_object(&owner, data(&store, volume.id), id(1)).unwrap();
-    store
-        .edit_fields(
-            &owner,
-            data(&store, volume.id),
-            object.object_id,
-            &BTreeMap::from([(
-                id(4),
-                Some(vec![Value::File { volume_id: volume.id, entry_id: named.id }]),
-            )]),
-        )
-        .unwrap();
-    store
-        .edit_fields(
-            &owner,
-            data(&store, volume.id),
-            object.object_id,
-            &BTreeMap::from([(id(4), None)]),
-        )
-        .unwrap();
-    store.evict_blobs(0).unwrap();
-    assert_eq!(store.read_blob_entry(&owner, volume.id, named.id).unwrap(), b"shared");
 }
 
 #[test]
@@ -2055,144 +1890,6 @@ fn pending_blob_pages_bound_denied_scans_and_reach_later_eligible_entries() {
     assert_eq!(pages, 2);
     assert_eq!(versions.len(), 1);
     assert_eq!(versions[0].address.entry, eligible.id);
-}
-
-fn named_schema(field: u8) -> Schema {
-    Schema {
-        types: [(
-            id(20),
-            TypeDeclaration {
-                name: "Note".into(),
-                deprecated: false,
-                fields: [(
-                    id(field),
-                    FieldDeclaration {
-                        name: "body".into(),
-                        value_type: ValueType::Text,
-                        repeated: false,
-                        deprecated: false,
-                    },
-                )]
-                .into(),
-            },
-        )]
-        .into(),
-    }
-}
-
-#[test]
-fn database_schemas_are_independent_and_noop_establishment_emits_nothing() {
-    use crate::store::volume_index::EntryKind;
-    let (_directory, store, volume, owner) = setup();
-    let first = store
-        .create_database(
-            &owner,
-            volume.id,
-            "notes",
-            EntryKind::ObjectDb { schema: Schema::default() },
-        )
-        .unwrap();
-    let second = store
-        .create_database(
-            &owner,
-            volume.id,
-            "archive",
-            EntryKind::ObjectDb { schema: Schema::default() },
-        )
-        .unwrap();
-    let mut feed = store.take_change_receiver().unwrap();
-    clear(&mut feed);
-    let schema = named_schema(21);
-    store
-        .establish_schema(
-            &owner,
-            crate::store::volume_index::EntryAddress { volume: volume.id, entry: first.id },
-            &schema,
-        )
-        .unwrap();
-    assert_eq!(
-        store.entry(&owner, volume.id, first.id).unwrap().info.kind,
-        EntryKind::ObjectDb { schema: schema.clone() }
-    );
-    assert_eq!(
-        store.entry(&owner, volume.id, second.id).unwrap().info.kind,
-        EntryKind::ObjectDb { schema: Schema::default() }
-    );
-    clear(&mut feed);
-    let before = store.replica_root(volume.id, crate::store::DatabaseId::Index).unwrap();
-    store
-        .establish_schema(
-            &owner,
-            crate::store::volume_index::EntryAddress { volume: volume.id, entry: first.id },
-            &schema,
-        )
-        .unwrap();
-    assert_eq!(store.replica_root(volume.id, crate::store::DatabaseId::Index).unwrap(), before);
-    assert!(feed.drain().records.is_empty());
-    store
-        .set_entry_permissions(&owner, volume.id, first.id, EntryAcl::Replace(Acl::default()))
-        .unwrap();
-    assert!(
-        store
-            .establish_schema(
-                &owner,
-                crate::store::volume_index::EntryAddress { volume: volume.id, entry: first.id },
-                &named_schema(22)
-            )
-            .is_err()
-    );
-    assert_eq!(
-        store.entry_details(&owner, volume.id, first.id).unwrap().entry.info.kind,
-        EntryKind::ObjectDb { schema }
-    );
-}
-
-#[test]
-fn named_database_offline_schema_changes_converge_after_rename_and_restart() {
-    use crate::store::volume_index::EntryKind;
-    let (alice_dir, alice, bob_dir, bob, volume, owner, participant) = pair();
-    let mut a_feed = alice.take_change_receiver().unwrap();
-    let mut b_feed = bob.take_change_receiver().unwrap();
-    clear(&mut a_feed);
-    clear(&mut b_feed);
-    let entry = alice
-        .create_database(
-            &owner,
-            volume.id,
-            "notes",
-            EntryKind::ObjectDb { schema: Schema::default() },
-        )
-        .unwrap();
-    receive_entry_records(&alice, &bob, &participant, volume.id, a_feed.drain().records);
-    alice
-        .establish_schema(
-            &owner,
-            crate::store::volume_index::EntryAddress { volume: volume.id, entry: entry.id },
-            &named_schema(21),
-        )
-        .unwrap();
-    bob.establish_schema(
-        &participant,
-        crate::store::volume_index::EntryAddress { volume: volume.id, entry: entry.id },
-        &named_schema(22),
-    )
-    .unwrap();
-    alice.rename_entry(&owner, volume.id, entry.id, "work/notes").unwrap();
-    let a = a_feed.drain().records;
-    let b = b_feed.drain().records;
-    receive_entry_records(&alice, &bob, &participant, volume.id, a);
-    receive_entry_records(&bob, &alice, &owner, volume.id, b);
-    let expected = alice.entry(&owner, volume.id, entry.id).unwrap();
-    assert_eq!(bob.entry(&participant, volume.id, entry.id).unwrap(), expected);
-    let EntryKind::ObjectDb { schema } = &expected.info.kind else { panic!() };
-    assert_eq!(schema.types[&id(20)].fields.len(), 2);
-    assert!(matches!(schema.field_by_name(id(20), "body"), Err(Error::AlreadyExists(_))));
-    drop(alice);
-    drop(bob);
-    let alice = LocalStore::open(alice_dir.path()).unwrap();
-    let bob = LocalStore::open(bob_dir.path()).unwrap();
-    assert_eq!(alice.entry(&owner, volume.id, entry.id).unwrap(), expected);
-    assert_eq!(bob.entry(&participant, volume.id, entry.id).unwrap(), expected);
 }
 
 #[test]

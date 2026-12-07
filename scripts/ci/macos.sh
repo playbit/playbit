@@ -7,7 +7,6 @@ bash scripts/ci/check.sh tooling
 
 # Test the shared macOS build target.
 python3 scripts/test_macos_target.py
-python3 scripts/test_offline_fixture.py
 
 # Check Universal Link signing grants and the actual AppKit activity callback.
 python3 playbit/platform/macos/test_provider_signing.py

@@ -10,6 +10,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         self.leave_invitation();
+        self.retained_before_snapshot = None;
         self.sidebar_session = Some(id.clone());
         self.opening = Some(id.clone());
         self.joining = self.account_ready() && self.sign_in.is_none();
@@ -39,6 +40,7 @@ impl Shell {
         if self.pending_windows.get(&session).is_some_and(Option::is_some) {
             return Ok(());
         }
+        self.retained_before_snapshot = None;
         let admission = match self.send.prepare_session(session.clone()) {
             Ok(admission) => admission,
             Err(error) => {
@@ -49,6 +51,7 @@ impl Shell {
         if let Some(progress) = self.launches.get_mut(&session) {
             progress.admission = Some(admission);
         }
+        self.opening_error = None;
         self.pending_windows.insert(session, Some(admission));
         Ok(())
     }

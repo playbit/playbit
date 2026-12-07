@@ -4,7 +4,7 @@ use super::memory::span_at;
 use crate::runtime::syscall::{HostError, HostResult};
 use playbit_api::abi::{
     record::{self, Element, Record},
-    syscall::MAX_QUERY_SCRATCH_BYTES,
+    syscall::MAX_RECORD_ARRAY_BYTES,
 };
 use std::{mem::align_of, ops::Range};
 
@@ -46,7 +46,7 @@ pub(super) unsafe fn clear_array<T: Element>(buffer: &playbit_api::abi::data::Bu
 
 pub(super) fn outputs(regions: &[Range<usize>]) -> HostResult<()> {
     let bytes = regions.iter().skip(1).map(Range::len).sum::<usize>();
-    if bytes > MAX_QUERY_SCRATCH_BYTES {
+    if bytes > MAX_RECORD_ARRAY_BYTES {
         return Err(HostError::LimitExceeded);
     }
     super::data::disjoint(regions)
@@ -66,7 +66,7 @@ pub(super) unsafe fn array<T: Element>(
     }
     let length = (capacity as usize)
         .checked_mul(stride as usize)
-        .filter(|n| *n <= MAX_QUERY_SCRATCH_BYTES)
+        .filter(|n| *n <= MAX_RECORD_ARRAY_BYTES)
         .ok_or(HostError::LimitExceeded)?;
     let region = span_at::<u8>(pointer as usize, length)?;
     if capacity != 0 && !(pointer as usize).is_multiple_of(align_of::<T>()) {
@@ -143,7 +143,7 @@ pub(super) fn input_span<T: Record>(
     }
     let length = (count as usize)
         .checked_mul(stride as usize)
-        .filter(|n| *n <= MAX_QUERY_SCRATCH_BYTES)
+        .filter(|n| *n <= MAX_RECORD_ARRAY_BYTES)
         .ok_or(HostError::LimitExceeded)?;
     if count != 0 && !(pointer as usize).is_multiple_of(align_of::<T>()) {
         return Err(HostError::InvalidArgument);

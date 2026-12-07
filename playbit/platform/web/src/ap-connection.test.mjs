@@ -677,12 +677,15 @@ test("512 idle account/volume subscriptions share capacity and support checkpoin
 test("replica publication keeps exact clocks and releases admission on malformed receipts", async () => {
     let bad = false, denied = false, payloads = 0;
     const connection = connectedTo({ transport: { async createBidirectionalStream() {
-        let incoming, operation;
+        let incoming, operation, prefix;
         return { readable: new ReadableStream({ start(controller) { incoming = controller; } }),
             writable: new WritableStream({ write(bytes) {
-                const frame = decodeFrame(bytes);
-                if (!operation) operation = JSON.parse(new TextDecoder().decode(frame.body));
-                else { assert.deepEqual(frame.body, new Uint8Array([9])); payloads++; }
+                if (!operation) operation = JSON.parse(new TextDecoder().decode(decodeFrame(bytes).body));
+                else if (operation.op === "publish_bloblog" && !prefix) prefix = bytes.slice();
+                else {
+                    const frame = decodeFrame(prefix ? Uint8Array.from([...prefix, ...bytes]) : bytes);
+                    assert.deepEqual(frame.body, new Uint8Array([9])); payloads++;
+                }
             }, close() {
                 if (denied) {
                     incoming.enqueue(encodeReply({ type: AP.DIRECT, flags: SERVICE_PROTOCOL, source: utf8.encode("service"), destination: new Uint8Array(16),
@@ -696,23 +699,67 @@ test("replica publication keeps exact clocks and releases admission on malformed
     } } });
     connection.description = Promise.resolve({ features: ['bloblog-append-v1'] });
     const operation = { op: "publish_replica", operation_id: encodeId(new Uint8Array(16).fill(0xaa)) };
+    const append = { ...operation, op: "publish_bloblog", volume_id: connection.account, log_id: encodeId(new Uint8Array(15).fill(1)), append_id: encodeId(new Uint8Array(16).fill(3)) };
     assert.deepEqual(await connection.publishReplica(operation, new Uint8Array([9])), { database_clock: (1n << 64n) - 1n, policy_revision: 9007199254740993n });
     assert.deepEqual(await connection.publishReplica({ ...operation, op: "publish_account" }, new Uint8Array([9])),
         { database_clock: (1n << 64n) - 1n, policy_revision: 9007199254740993n });
-    assert.deepEqual(await connection.publishReplica({ ...operation, op: "publish_bloblog" }, new Uint8Array([9])),
+    assert.deepEqual(await connection.publishBloblog(append, new Uint8Array([9]), connection.connectionCount, async () => {}),
         { database_clock: (1n << 64n) - 1n, policy_revision: 9007199254740993n });
     bad = true; await assert.rejects(connection.publishReplica(operation, new Uint8Array([9])), /replica integer/);
     assert.equal(payloads, 4); assert.equal(connection.active, 0); assert.equal(connection.streams.size, 0);
-    const append = { ...operation, op: "publish_bloblog" };
     const generation = connection.connectionCount;
     connection.connectionCount++;
-    await assert.rejects(connection.publishReplica(append, new Uint8Array([9]), generation), { code: 'bloblog-offline' });
+    await assert.rejects(connection.publishBloblog(append, new Uint8Array([9]), generation, async () => {}), { code: 'bloblog-offline' });
     assert.equal(payloads, 4);
     denied = true;
-    await assert.rejects(connection.publishReplica(append, new Uint8Array([9]), connection.connectionCount), { code: 'bloblog-denied', serviceCode: 'operation_failed' });
+    await assert.rejects(connection.publishBloblog(append, new Uint8Array([9]), connection.connectionCount, async () => {}), { code: 'bloblog-denied', serviceCode: 'operation_failed' });
     assert.equal(payloads, 5); assert.equal(connection.active, 0); assert.equal(connection.streams.size, 0);
     await assert.rejects(connection.publishReplica({ ...operation, op: "publish_creation" }, new Uint8Array([9])), /Invalid replica publication/);
 });
+
+test("same-log payloads overlap and each receipt waits for its own durable commit", async () => {
+    const staged = [Promise.withResolvers(), Promise.withResolvers()];
+    const complete = [Promise.withResolvers(), Promise.withResolvers()];
+    const commits = [];
+    let streams = 0;
+    const connection = connectedTo({ transport: { async createBidirectionalStream() {
+        const index = streams++;
+        let input, request, prefix;
+        return {
+            readable: new ReadableStream({ start(controller) { input = controller; } }),
+            writable: new WritableStream({ write(bytes) {
+                if (!request) request = JSON.parse(new TextDecoder().decode(decodeFrame(bytes).body));
+                else if (!prefix) { prefix = bytes.slice(); staged[index].resolve(); }
+                else {
+                    assert.deepEqual(decodeFrame(Uint8Array.from([...prefix, ...bytes])).body, Uint8Array.of(index, 7));
+                    commits.push(index);
+                }
+            }, async close() {
+                await complete[index].promise;
+                input.enqueue(encodeReply({ type: AP.DIRECT, flags: SERVICE_PROTOCOL, source: utf8.encode("service"),
+                    destination: new Uint8Array(16), body: utf8.encode(JSON.stringify({ operation_id: request.operation_id,
+                        ok: true, timing: [], data: { database_clock: 1, policy_revision: 1 } })) }));
+            } }),
+        };
+    } } });
+    connection.description = Promise.resolve({ features: ['bloblog-append-v1'] });
+    const receipts = [];
+    const publish = (index, previous = Promise.resolve()) => connection.publishBloblog({
+        op: "publish_bloblog", volume_id: connection.account, log_id: encodeId(new Uint8Array(15).fill(1)),
+        operation_id: encodeId(new Uint8Array(16).fill(index + 2)), append_id: encodeId(new Uint8Array(16).fill(index + 4)),
+    }, Uint8Array.of(index, 7), connection.connectionCount, () => previous).then(() => { receipts.push(index); });
+    const first = publish(0), second = publish(1, first);
+    try {
+        await Promise.all(staged.map(item => item.promise)); await new Promise(setImmediate);
+        assert.deepEqual(commits, [0]); assert.deepEqual(receipts, []);
+        complete[0].resolve(); await first; await new Promise(setImmediate);
+        assert.deepEqual(commits, [0, 1]); assert.deepEqual(receipts, [0]);
+        complete[1].resolve(); await second; assert.deepEqual(receipts, [0, 1]);
+    } finally {
+        for (const item of complete) item.resolve();
+    }
+});
+
 
 test("a durable publication receipt completes while the transport half-close remains pending", async () => {
     let incoming, operation, closed = false, finish;
@@ -791,48 +838,52 @@ test('disconnect between readiness and operation admission stays retryable', asy
     assert.equal(connection.active,0);
 });
 
-test("account key login signs one challenge and reports saved credentials without requesting email", async () => {
-    const { formatAccountKey, accountSigningKey, loginMessage } = await import("./account-key.ts");
-    const seed = new Uint8Array(16).fill(7), nonce = new Uint8Array(32).fill(9);
-    const signing = await accountSigningKey(seed);
-    const publicKey = await crypto.subtle.importKey("raw", signing.publicKey, "Ed25519", false, ["verify"]);
-    let saved, request, writes = 0, streams = 0, incoming;
-    const token = new Uint8Array(72).fill(11);
-    const instance = utf8.encode(encodeId(new Uint8Array(16).fill(42)));
-    const transport = {
-        ready: Promise.resolve(), closed: new Promise(() => {}), close() {},
-        async createBidirectionalStream() {
-            streams++;
-            return {
-                readable: new ReadableStream({ start(controller) { incoming = controller; } }),
-                writable: new WritableStream({ async write(bytes) {
-                    const frame = decodeFrame(bytes); writes++;
-                    assert(saved.keyPair.privateKey, "device identity is durable before authentication");
-                    if (writes === 1) {
-                        assert.equal(frame.type, AP.KEY_CHALLENGE); assert.equal(frame.flags, 0); request = frame.body;
-                        incoming.enqueue(encodeReply({ type: AP.KEY_CHALLENGE, body: nonce }));
-                    } else if (frame.type === AP.ONBOARDING) {
-                        assert.equal(frame.body[0], 4);
-                        incoming.enqueue(encodeFrame(frame)); incoming.close();
-                    } else {
-                        assert.equal(frame.type, AP.KEY_PROOF);
-                        assert(await crypto.subtle.verify("Ed25519", publicKey, frame.body, loginMessage(nonce, request)));
-                        incoming.enqueue(encodeReply({ type: AP.REGISTER, flags: 1,
-                            body: Uint8Array.from([72, instance.length, 0, 0, ...token, ...instance]) }));
-                    }
-                } }),
-            };
-        },
-    };
-    const connection = new ApConnection('public', { credentialStore: async (_key, value) => value ? (saved = value) : saved, transportFactory: () => transport });
-    const status = await connection.signInWithKey({ email: " Alice@Example.invalid ", accountKey: formatAccountKey(seed) });
-    assert.equal(status.account, encodeId(new Uint8Array(16).fill(0x0b))); assert.equal(status.connected, true);
-    assert.equal(saved.email, "alice@example.invalid"); assert.equal(saved.authToken.length, 72);
-    await connection.onboardingTask;
-    assert.equal(streams, 2); assert.equal(writes, 3);
-    assert.equal(saved.onboardingAcknowledged, 1);
-    assert.equal("accountKey" in saved, false);
-});
+for (const transient of [false, true]) {
+    const persistence = transient ? "transient" : "durable";
+    test(`account key login reports saved credentials only for durable storage (${persistence})`, async () => {
+        const { formatAccountKey, accountSigningKey, loginMessage } = await import("./account-key.ts");
+        const seed = new Uint8Array(16).fill(7), nonce = new Uint8Array(32).fill(9);
+        const signing = await accountSigningKey(seed);
+        const publicKey = await crypto.subtle.importKey("raw", signing.publicKey, "Ed25519", false, ["verify"]);
+        let saved, request, writes = 0, streams = 0, incoming;
+        const token = new Uint8Array(72).fill(11);
+        const instance = utf8.encode(encodeId(new Uint8Array(16).fill(42)));
+        const transport = {
+            ready: Promise.resolve(), closed: new Promise(() => {}), close() {},
+            async createBidirectionalStream() {
+                streams++;
+                return {
+                    readable: new ReadableStream({ start(controller) { incoming = controller; } }),
+                    writable: new WritableStream({ async write(bytes) {
+                        const frame = decodeFrame(bytes); writes++;
+                        assert((await connection.credentialStore("active")).keyPair.privateKey);
+                        if (writes === 1) {
+                            assert.equal(frame.type, AP.KEY_CHALLENGE); assert.equal(frame.flags, 0); request = frame.body;
+                            incoming.enqueue(encodeReply({ type: AP.KEY_CHALLENGE, body: nonce }));
+                        } else if (frame.type === AP.ONBOARDING) {
+                            assert.equal(frame.body[0], 4);
+                            incoming.enqueue(encodeFrame(frame)); incoming.close();
+                        } else {
+                            assert.equal(frame.type, AP.KEY_PROOF);
+                            assert(await crypto.subtle.verify("Ed25519", publicKey, frame.body, loginMessage(nonce, request)));
+                            incoming.enqueue(encodeReply({ type: AP.REGISTER, flags: 1,
+                                body: Uint8Array.from([72, instance.length, 0, 0, ...token, ...instance]) }));
+                        }
+                    } }),
+                };
+            },
+        };
+        const connection = new ApConnection('public', { credentialStore: transient ? "memory" : async (_key, value) => value ? (saved = value) : saved, transportFactory: () => transport });
+        const status = await connection.signInWithKey({ email: " Alice@Example.invalid ", accountKey: formatAccountKey(seed) });
+        assert.equal(status.account, encodeId(new Uint8Array(16).fill(0x0b))); assert.equal(status.connected, true);
+        saved = await connection.credentialStore("active");
+        assert.equal(saved.email, "alice@example.invalid"); assert.equal(saved.authToken.length, 72);
+        await connection.onboardingTask;
+        assert.equal(streams, transient ? 1 : 2); assert.equal(writes, transient ? 2 : 3);
+        assert.equal(saved.onboardingAcknowledged, transient ? undefined : 1);
+        assert.equal("accountKey" in saved, false);
+    });
+}
 
 test("email code admission rejects malformed and eight-digit input before any I/O", async () => {
     let calls = 0;

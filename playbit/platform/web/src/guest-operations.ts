@@ -13,7 +13,7 @@ import type { FileCompletion, OwnedFileHost } from "./file-operations.ts";
 import type { FileBackend } from "./file-backend.ts";
 import { GuestData } from "./guest-data.ts";
 import type { GuestWork, QueuedEvent } from "./guest-work.ts";
-export interface ObjectHost extends OwnedFileHost, ChannelExports {
+export interface GuestHost extends OwnedFileHost, ChannelExports {
     memory: WebAssembly.Memory;
     pb_input(length: number): number;
     pb_output(): number;
@@ -33,14 +33,7 @@ export interface ObjectHost extends OwnedFileHost, ChannelExports {
     pb_web_kv_delete(entry: number, key: number, length: number): number;
     pb_web_bloblog_append(entry: number, blobs: number, count: number, stride: number, appendId: number): number;
     pb_web_bloblog_read(entry: number, cursor: number, length: number): number;
-    pb_web_schema_read(entry: number): number;
-    pb_web_schema_establish(entry: number, types: number, count: number, stride: number): number;
-    pb_web_object_read(entry: number, object: number, fields: number, count: number): number;
-    pb_web_object_query(entry: number, query: number): number;
-    pb_web_object_create(entry: number, type: number, fields: number, count: number, stride: number): number;
-    pb_web_object_edit(entry: number, object: number, fields: number, count: number, stride: number): number;
 }
-export interface LogConnection { generation: number; expires: number }
 export interface GuestIdentity {
     account: Uint8Array;
     device: Uint8Array;
@@ -49,14 +42,13 @@ export interface GuestIdentity {
     displayName: string;
 }
 interface Services {
-    logConnection?(): Promise<LogConnection>;
-    appendLog?(prepared: Uint8Array<ArrayBuffer>, appendId: Uint8Array<ArrayBuffer>, connection: LogConnection): Promise<void>;
+    appendLog?(prepared: Uint8Array<ArrayBuffer>, appendId: Uint8Array<ArrayBuffer>, submitted: () => void, signal?: AbortSignal): Promise<void>;
     readLog?(entry: Uint8Array<ArrayBuffer>, read: () => Promise<Uint8Array<ArrayBuffer>>): Promise<Uint8Array<ArrayBuffer>>;
     channels?(): import("./session-channels.ts").SessionChannels;
     identity?(): GuestIdentity | undefined;
     sessionKeySecret?(): ArrayLike<number> | undefined;
     memory(): WebAssembly.Memory;
-    host(): ObjectHost;
+    host(): GuestHost;
     events: QueuedEvent[];
     work: GuestWork;
     log(text: string): void;
@@ -71,16 +63,12 @@ interface Services {
     admitOperation?(opcode: number): number;
 }
 const encoder = new TextEncoder(), decoder = new TextDecoder("utf-8", { fatal: true });
-interface Retained { bytes?: Uint8Array<ArrayBuffer>; snapshot?: ResultSnapshot; id?: Uint8Array<ArrayBuffer>; entry?: Uint8Array<ArrayBuffer>; owned?: FileCompletion }
+interface Retained { bytes?: Uint8Array<ArrayBuffer>; entry?: Uint8Array<ArrayBuffer>; owned?: FileCompletion }
 export const IDENTITY_CHANGED = 0x80000015;
 type EnvironmentChange = 5 | typeof IDENTITY_CHANGED;
 export type RuntimeOperations = GuestOperations & { data: GuestData<Retained>; reset(): void; refreshVolumes(): void; environmentChanged(kind: EnvironmentChange): void; readonly quitOnLastWindow: boolean; readonly wakeDue: boolean; queueWake(): void; cancelWake(): void; channelEvent(name:string,source:Uint8Array,message:Uint8Array,data:Uint8Array):boolean };
-const objectLayout: readonly BufferLayout[] = [[24, L.field, 256], [40, L.value, 4096], [56, null, 1048576]];
 // Private capability ceiling. The host evaluates Write against the specific KV entry.
 const KV_WRITE = 8;
-const maximumPageValues = Math.floor((16 * 1024 * 1024 - 64 * 256 * 40 - 1048576 - 64 * 48) / 80);
-const pageLayout: readonly BufferLayout[] = [[32, L.objectInfo, 64], [48, L.field, 16384], [64, L.value, maximumPageValues], [80, null, 1048576]];
-const schemaLayout: readonly BufferLayout[] = [[8, L.schemaType, 256], [24, L.schemaField, 4096], [40, null, 1048576]];
 const volumesLayout: readonly BufferLayout[] = [[16, L.volume, 256], [32, L.range, 16384], [48, null, 1048576]];
 // Mirrors the SDK's minimum and maximum guest wake delays, in milliseconds.
 const MIN_WAKE_DELAY = 1000, MAX_WAKE_DELAY = 86_400_000;
@@ -136,8 +124,8 @@ export function guestOperations(services: Services): RuntimeOperations {
             environmentChanges.delete(kind);
         }
     }
-    function begin(kind: number, credit: number, run: () => Promise<{ status: number; value?: Retained }>, authorize: () => number, log?: string): bigint {
-        return pending.begin(kind, credit + 256, run, () => authority() || authorize(), undefined, kind === 16 || kind === 14, log);
+    function begin(kind: number, credit: number, run: (submitted: () => void, signal?: AbortSignal) => Promise<{ status: number; value?: Retained }>, authorize: () => number): bigint {
+        return pending.begin(kind, credit + 256, run, () => authority() || authorize(), undefined, kind === 16 || kind === 14);
     }
     function mount(generation: bigint, slot: number, rights: number): () => number {
         const check = () => authority() || services.host().pb_web_volume_check(generation, slot, rights);
@@ -162,7 +150,7 @@ export function guestOperations(services: Services): RuntimeOperations {
         const current = mount(generation, slot, 1);
         return () => current() || services.host().pb_web_volume_authorize(generation, slot, 1);
     }
-    function hostCall(source: Uint8Array<ArrayBuffer>, operation: (host: ObjectHost) => number, result: (host: ObjectHost) => Retained): Promise<{ status: number; value?: Retained }> {
+    function hostCall(source: Uint8Array<ArrayBuffer>, operation: (host: GuestHost) => number, result: (host: GuestHost) => Retained): Promise<{ status: number; value?: Retained }> {
         return execute(() => {
             const host = services.host(), pointer = host.pb_input(source.length);
             if (!pointer) return { status: -9 };
@@ -172,7 +160,7 @@ export function guestOperations(services: Services): RuntimeOperations {
         });
     }
 
-    function bytesResult(host: ObjectHost, length: number, maximum: number): Retained {
+    function bytesResult(host: GuestHost, length: number, maximum: number): Retained {
         if (length < 0 || length > maximum) throw new AbiError(-9);
         const region = admit(host.memory, host.pb_output(), length, 1, 1, maximum);
         return { bytes: bytes(host.memory, region).slice() };
@@ -427,22 +415,19 @@ export function guestOperations(services: Services): RuntimeOperations {
             if (!appendId) throw new AbiError(-3);
             const memory = services.memory();
             const input = new Input(memory), entryOffset = input.entryFromId(generation, slot, log);
-            const idOffset = input.ids(appendId, 1, 1), blobsOffset = input.blobs(blobs, count, stride), source = input.finish();
+            const idOffset = input.id(appendId), blobsOffset = input.blobs(blobs, count, stride), source = input.finish();
             const entry = source.slice(entryOffset, entryOffset + 32);
-            const connection = services.logConnection?.().catch(error => error instanceof AbiError ? error : new AbiError(-5));
             let length = 0;
-            return begin(13, 2 * source.length + 104, async () => {
-                if (!services.appendLog || !connection) return { status: -5 };
-                const captured = await connection;
-                if (captured instanceof AbiError) throw captured;
+            return begin(13, 2 * source.length + 104, async (submitted, signal) => {
+                if (!services.appendLog) return { status: -5 };
                 const prepared = await hostCall(source,
                     host => { length = host.pb_web_bloblog_append(entryOffset, blobsOffset, count, L.bloblogBlob.size, idOffset); return length < 0 ? length : 0; },
                     host => bytesResult(host, length, 65672));
                 if (prepared.status) return prepared;
                 const bytes = prepared.value!.bytes!;
-                await services.appendLog(bytes, source.slice(idOffset, idOffset + 16), captured);
+                await services.appendLog(bytes, source.slice(idOffset, idOffset + 16), submitted, signal);
                 return { status: 0, value: { bytes: bytes.slice(32, 32 + bytes[31]!) } };
-            }, fileMount(entry, 2), Array.from(entry).join(','));
+            }, fileMount(entry, 2));
         }),
         pb_bloblog_append_take: (generation, slot, pointer, capacity, count) => call(() => bytesTake(generation, slot, 13, pointer, capacity, count, 104)),
         pb_bloblog_read_begin: (generation, slot, log, cursor, length) => call(() => {
@@ -464,78 +449,6 @@ export function guestOperations(services: Services): RuntimeOperations {
             }, fileMount(entry, 1));
         }),
         pb_bloblog_read_take: (generation, slot, pointer, capacity, count) => call(() => bytesTake(generation, slot, 14, pointer, capacity, count, 65645)),
-        pb_schema_read_begin: (entry) => call(() => {
-            const memory = services.memory();
-            const input = new Input(memory), entryOffset = input.entry(entry), source = input.finish();
-            return begin(1, 2 * source.length + 256 * 48 + 4096 * 56 + 1048576 + 52,
-                () => hostCall(source, host => host.pb_web_schema_read(entryOffset),
-                    host => ({ snapshot: captureResult(host.memory, host.pb_web_result(), L.schemaSchema, schemaLayout, 8, 256 * 48 + 4096 * 56 + 1048576 + 8) })),
-                fileMount(source.slice(entryOffset, entryOffset + 32), 1));
-        }),
-        pb_schema_read_take: (generation, slot, pointer) => call(() => {
-            pending.admit(generation, slot, 1);
-            const output = new Output(services.memory(), pointer, L.schemaSchema, schemaLayout);
-            return pending.take(generation, slot, 1, value => output.copySnapshot(value.snapshot!));
-        }),
-        pb_schema_establish_begin: (entry, types, count, stride) => call(() => {
-            const memory = services.memory();
-            const input = new Input(memory), entryOffset = input.entry(entry), typesOffset = input.schema(types, count, stride), source = input.finish();
-            return begin(2, 2 * source.length,
-                () => hostCall(source, host => host.pb_web_schema_establish(entryOffset, typesOffset, count, L.schemaTypeInput.size), () => ({})),
-                fileMount(source.slice(entryOffset, entryOffset + 32), 4));
-        }),
-        pb_schema_establish_take: (generation, slot) => call(() => pending.take(generation, slot, 2, () => 0)),
-        pb_object_query_begin: (entry, query) => call(() => {
-            const memory = services.memory();
-            const input = new Input(memory), entryOffset = input.entry(entry), queryOffset = input.query(query), source = input.finish();
-            const record = new DataView(source.buffer, queryOffset), limit = record.getUint32(44, true), count = record.getUint32(52, true);
-            if (!limit) return -3;
-            if (limit > 64) return -9;
-            const projected = record.getUint32(40, true) & 2;
-            // Reserve before execution; reject oversized output before copying it.
-            // Input and operation control also count against Rust's 16 MiB owner.
-            const worst = limit * 48 + 32 + (projected ? limit * count * 40 + Math.min(limit * 4096, maximumPageValues) * 80 + 1048576 : 0);
-            const reserve = Math.min(worst, 16 * 1024 * 1024 - 2 * source.length - 256);
-            return begin(6, 2 * source.length + reserve, () => hostCall(source,
-                host => host.pb_web_object_query(entryOffset, queryOffset),
-                host => ({ snapshot: captureResult(host.memory, host.pb_web_result(), L.page, pageLayout, 32, reserve) })), fileMount(source.slice(entryOffset, entryOffset + 32), 1));
-        }),
-        pb_object_query_take: (generation, slot, pointer) => call(() => {
-            pending.admit(generation, slot, 6);
-            const output = new Output(services.memory(), pointer, L.page, pageLayout);
-            return pending.take(generation, slot, 6, value => output.copySnapshot(value.snapshot!));
-        }),
-        pb_object_read_begin: (entry, object, fields, count) => call(() => {
-            const memory = services.memory();
-            const input = new Input(memory), entryOffset = input.entry(entry), objectOffset = input.ids(object, 1, 1), fieldsOffset = input.ids(fields, count), source = input.finish();
-            return begin(4, 2 * source.length + 256 * 40 + 4096 * 80 + 1048576 + 68, () => hostCall(source,
-                host => host.pb_web_object_read(entryOffset, objectOffset, fieldsOffset, count),
-                host => ({ snapshot: captureResult(host.memory, host.pb_web_result(), L.object, objectLayout, 24, 256 * 40 + 4096 * 80 + 1048576 + 24) })), fileMount(source.slice(entryOffset, entryOffset + 32), 1));
-        }),
-        pb_object_read_take: (generation, slot, pointer) => call(() => {
-            pending.admit(generation, slot, 4);
-            const output = new Output(services.memory(), pointer, L.object, objectLayout);
-            return pending.take(generation, slot, 4, value => output.copySnapshot(value.snapshot!));
-        }),
-        pb_object_create_begin: (entry, type, fields, count, stride) => call(() => {
-            const memory = services.memory();
-            const input = new Input(memory), entryOffset = input.entry(entry), typeOffset = input.ids(type, 1, 1), fieldsOffset = input.changes(fields, count, stride), source = input.finish();
-            return begin(3, 2 * source.length + 16, () => hostCall(source,
-                host => host.pb_web_object_create(entryOffset, typeOffset, fieldsOffset, count, L.fieldInput.size),
-                host => ({ id: new Uint8Array(host.memory.buffer, host.pb_output(), 16).slice() })), fileMount(source.slice(entryOffset, entryOffset + 32), 2));
-        }),
-        pb_object_create_poll: (generation, slot, pointer) => call(() => {
-            pending.admit(generation, slot, 3);
-            const memory = services.memory(), output = admit(memory, pointer, 1, 16, 1, 1);
-            return pending.take(generation, slot, 3, value => { bytes(memory, output).set(value.id!); return 0; });
-        }),
-        pb_object_edit_begin: (entry, object, fields, count, stride) => call(() => {
-            const memory = services.memory();
-            const input = new Input(memory), entryOffset = input.entry(entry), objectOffset = input.ids(object, 1, 1), fieldsOffset = input.changes(fields, count, stride), source = input.finish();
-            return begin(5, 2 * source.length, () => hostCall(source,
-                host => host.pb_web_object_edit(entryOffset, objectOffset, fieldsOffset, count, L.fieldInput.size), () => ({})), fileMount(source.slice(entryOffset, entryOffset + 32), 2));
-        }),
-        pb_object_edit_take: (generation, slot) => call(() => pending.take(generation, slot, 5, () => 0)),
         pb_capabilities: pointer => call(() => {
             const output = new Output(services.memory(), pointer, L.capabilities, [[8, L.range, 256], [24, null, 32768]]);
             const host = services.host(); host.pb_input(0);

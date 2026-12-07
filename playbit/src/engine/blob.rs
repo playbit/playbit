@@ -95,6 +95,7 @@ impl BlobTransport {
     ))]
     pub(crate) fn bloblog_boundary(
         &self,
+        call: &crate::runtime::host::DataCall,
     ) -> crate::runtime::host::HostResult<super::bloblog::CallBoundary> {
         Ok(super::bloblog::CallBoundary {
             connection: self
@@ -103,7 +104,7 @@ impl BlobTransport {
                 .map_err(|_| playbit_api::abi::syscall::Error::Internal)?
                 .clone()
                 .filter(|connection| !connection.is_closed()),
-            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            lease: self.transfers.logs.admit(call)?,
         })
     }
     #[cfg(all(
@@ -124,26 +125,41 @@ impl BlobTransport {
     > {
         use playbit_api::abi::syscall::Error;
         self.handle.as_ref().ok_or(Error::Unavailable)?;
-        let super::bloblog::CallBoundary { connection, deadline } = boundary;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(Error::Unavailable);
-        }
-        let credit = self.transfers.logs.admit(&call)?;
+        let super::bloblog::CallBoundary { connection, lease } = boundary;
         let completion = self.completion.clone();
-        let timeout_error =
-            if call.operation.is_mutation() { Error::Uncertain } else { Error::Unavailable };
+        let append = call.operation.is_mutation();
         Ok(async move {
-            let lease = tokio::time::timeout_at(deadline, credit.acquire())
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            tokio::time::timeout_at(
-                deadline,
-                crate::engine::bloblog::execute(connection, store, access, call, lease, completion),
-            )
-            .await
-            .unwrap_or(Err(timeout_error))
+            let work = super::bloblog::execute(connection, store, access, call, lease, completion);
+            if append {
+                work.await
+            } else {
+                tokio::time::timeout(Duration::from_secs(60), work)
+                    .await
+                    .unwrap_or(Err(Error::Unavailable))
+            }
         })
     }
+    #[cfg(all(
+        feature = "connected-engine",
+        any(feature = "native-runtime", feature = "wasm-runtime")
+    ))]
+    pub(super) async fn append_connection(&self) -> Arc<ApConnection> {
+        loop {
+            let ready = self.transfers.channel_connection.notified();
+            if let Some(connection) = self
+                .connection
+                .lock()
+                .expect("AP connection poisoned")
+                .as_ref()
+                .filter(|connection| !connection.is_closed())
+                .cloned()
+            {
+                return connection;
+            }
+            ready.await;
+        }
+    }
+
     #[cfg(all(
         feature = "connected-engine",
         any(feature = "native-runtime", feature = "wasm-runtime")
@@ -281,6 +297,101 @@ impl BlobTransport {
 }
 #[cfg(feature = "connected-engine")]
 impl BlobTransport {
+    /// Wait through authentication and agreement confirmation on the preparation worker.
+    #[cfg(all(feature = "process", not(target_os = "ios")))]
+    pub(super) async fn incognito_connection(
+        &self,
+        status: &super::ap_status::Status,
+        canceled: &super::cancellation::Canceled,
+    ) -> Result<Arc<ApConnection>> {
+        let wait = async {
+            loop {
+                let changed = status.data_changed.notified();
+                status.check_data_availability()?;
+                if let Ok(connection) = self.current_connection()
+                    && !connection.is_closed()
+                {
+                    return Ok(connection);
+                }
+                changed.await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = canceled.raising() => Err("Incognito preparation canceled".into()),
+            ready = tokio::time::timeout(TRANSFER_TIMEOUT, wait) => ready?,
+        }
+    }
+
+    /// Download the exact authorized starting bytes into run-owned staging. No cache
+    /// publication, receipt, readiness change or private session identity leaves this operation.
+    #[cfg(all(feature = "process", not(target_os = "ios")))]
+    pub(super) fn fetch_incognito(
+        &self,
+        store: &LocalStore,
+        access: &Access,
+        version: &BlobVersion,
+        destination: &mut fs::File,
+        connection: Arc<ApConnection>,
+        canceled: &super::cancellation::Canceled,
+    ) -> Result<()> {
+        store.validate_blob_version(access, version)?;
+        let handle = self.handle.as_ref().ok_or("No connected transport for the required blob")?;
+        let credit = Arc::new(
+            self.transfers.bulk.clone().try_acquire_owned().map_err(|_| Error::LimitExceeded)?,
+        );
+        let volume = version.address.volume;
+        let peer = !store.volume(volume)?.share_key_with_service
+            && store.has_direct_volume_grant(volume)?;
+        let transfer = async {
+            if peer {
+                return super::peer::pull_file(&connection, store, version).await;
+            }
+            let scope = shared_scope(store, access.session_id(), volume)?;
+            let request = ServiceRequest::DownloadBlob {
+                operation_id: Id::generate()?.to_string(),
+                version: version.clone(),
+                session_id: scope.map(str::to_owned),
+                build_id: build_scope(store, access, scope)?,
+            };
+            let mut stream = wire::begin(&connection, &request).await?;
+            stream.finish()?;
+            let result = accepted(
+                &store.profile_path().join(crate::paths::STAGING),
+                &mut stream,
+                &request,
+                version,
+                credit.clone(),
+                &mut None,
+            )
+            .await;
+            checked_session_result(store, &request, result)
+        };
+        let encrypted = handle.block_on(async {
+            tokio::select! {
+                biased;
+                () = canceled.raising() => Err("Incognito blob download canceled".into()),
+                result = tokio::time::timeout(TRANSFER_TIMEOUT, transfer) => result?,
+            }
+        })?;
+        struct Download<'a>(fs::File, &'a super::cancellation::Canceled);
+        impl Read for Download<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.1.raised() {
+                    return Err(std::io::Error::other("Incognito blob download canceled"));
+                }
+                self.0.read(buffer)
+            }
+        }
+        store.decrypt_incognito_blob(
+            access,
+            version,
+            &mut Download(encrypted, canceled),
+            destination,
+        )?;
+        Ok(())
+    }
+
     #[cfg(feature = "file-provider")]
     pub(crate) fn register_provider_push(
         &self,

@@ -1,4 +1,4 @@
-//! Enrollment and recovery RPCs share one bounded worker, separate from interactive IPC.
+//! Account RPCs share one bounded worker, separate from interactive IPC.
 use crate::desktop::{QueuedRequest, Request, WorkerResponse, ipc};
 use crate::engine::reply::Reply;
 use std::{
@@ -61,6 +61,7 @@ pub fn handles(request: &Request) -> bool {
     matches!(
         request,
         Request::GetAccountDisplayNames { .. }
+            | Request::RestoreVolume { .. }
             | Request::SetDisplayName { .. }
             | Request::AcceptAgreement { .. }
             | Request::SavedAccount
@@ -263,6 +264,7 @@ impl Worker {
             }
             Request::RecoverCredentials { secret } => secret.capacity(),
             Request::SavedAccount
+            | Request::RestoreVolume { .. }
             | Request::AcceptAgreement { .. }
             | Request::RetryAccountKeyBackup
             | Request::PrepareSignIn

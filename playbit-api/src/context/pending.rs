@@ -1,9 +1,6 @@
 //! Typed pending work: wait for host-ready events; never spin or poll on a timer.
 use super::{Context, Error, Event, EventKind, FileReference, OperationHandle, status};
-use crate::abi::{
-    pending as ffi,
-    syscall::{Id, Reader},
-};
+use crate::abi::{pending as ffi, syscall::Reader};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Completion<T> {
@@ -29,10 +26,7 @@ impl Event<'_> {
     pub fn operation(&self) -> Result<OperationHandle, Error> {
         if !matches!(
             self.kind,
-            EventKind::ObjectCreationReady
-                | EventKind::FileCopyReady
-                | EventKind::FileSelectionReady
-                | EventKind::DataReady
+            EventKind::FileCopyReady | EventKind::FileSelectionReady | EventKind::DataReady
         ) || self.target != 0
         {
             return Err(Error::InvalidArgument);
@@ -47,26 +41,6 @@ impl Event<'_> {
     }
 }
 impl Context<'_> {
-    pub fn begin_create_object(
-        &mut self,
-        volume: super::EntryHandle,
-        type_id: Id,
-        changes: &[super::FieldChange<'_>],
-    ) -> Result<OperationHandle, Error> {
-        let count = u32::try_from(changes.len()).map_err(|_| Error::LimitExceeded)?;
-        // SAFETY: the context and borrowed input spans remain live and stable for this call.
-        let result = unsafe {
-            ffi::pb_object_create_begin(
-                self.raw.as_ptr(),
-                &volume,
-                &type_id,
-                changes.as_ptr().cast(),
-                count,
-                core::mem::size_of::<crate::abi::data::FieldInput>() as u32,
-            )
-        };
-        admitted(result)
-    }
     pub fn begin_file_copy(
         &mut self,
         source: FileReference,
@@ -80,17 +54,6 @@ impl Context<'_> {
         // SAFETY: the current callback context remains live for this call.
         let result = unsafe { ffi::pb_file_select_begin(self.raw.as_ptr()) };
         admitted(result)
-    }
-    /// Terminal success or error consumes the operation. Pending retains it.
-    pub fn poll_create_object(&mut self, handle: OperationHandle) -> Result<Completion<Id>, Error> {
-        let mut output = [0; 16];
-        // SAFETY: initialized ID is an exclusive live output.
-        let result = unsafe { ffi::pb_object_create_poll(self.raw.as_ptr(), handle, &mut output) };
-        if result == Error::WouldBlock as i64 {
-            return Ok(Completion::Pending);
-        }
-        status(result)?;
-        Ok(Completion::Ready(output))
     }
     /// Success names the destination entry originally submitted to copy.
     pub fn poll_file_copy(

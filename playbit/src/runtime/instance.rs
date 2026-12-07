@@ -89,10 +89,7 @@ impl PendingOperation {
             Self::AudioOpen(_) => EventKind::DataReady,
             Self::FileCopy { .. } => EventKind::FileCopyReady,
             Self::FileSelection { .. } => EventKind::FileSelectionReady,
-            Self::Data { call, .. } => match call.operation {
-                super::host::DataOperation::Create { .. } => EventKind::ObjectCreationReady,
-                _ => EventKind::DataReady,
-            },
+            Self::Data { .. } => EventKind::DataReady,
         }
     }
 }
@@ -116,7 +113,6 @@ pub(super) struct State {
     pub(super) host: Box<dyn Host>,
     pub(super) files: super::file_handles::Table,
     pub(super) generation: u32,
-    pub(super) query_limits: super::host::QueryLimits,
     pub(super) view_bytes_limit: u32,
     pub(super) supported: BTreeSet<Opcode>,
     pub(super) capability_names: Vec<String>,
@@ -225,7 +221,7 @@ impl State {
         let supported = validate_context(&context, host.as_ref()).map_err(|error| {
             RuntimeError::Instantiation(format!("invalid guest context: {error:?}"))
         })?;
-        let (query_limits, view_bytes_limit, capability_names) =
+        let (view_bytes_limit, capability_names) =
             admit_host_parameters(host.as_ref(), &supported)?;
         apply_local_name(&context.identity, &mut context.participants);
         let tracing = app_tracing(&context)?;
@@ -259,7 +255,6 @@ impl State {
             presence_change_pending: false,
             host,
             generation,
-            query_limits,
             view_bytes_limit,
             supported,
             capability_names,
@@ -309,19 +304,15 @@ fn admit_volumes(
 fn admit_host_parameters(
     host: &dyn Host,
     supported: &BTreeSet<Opcode>,
-) -> Result<(super::host::QueryLimits, u32, Vec<String>), RuntimeError> {
-    let query_limits = host.query_limits();
+) -> Result<(u32, Vec<String>), RuntimeError> {
     let mut capability_names: Vec<String> =
         supported.iter().map(|opcode| opcode.capability().to_owned()).collect();
     capability_names.extend(host.supported_features().iter().map(|name| (*name).to_owned()));
-    query_limits.validate().map_err(|error| {
-        RuntimeError::Instantiation(format!("invalid host query limits: {error:?}"))
-    })?;
     let view_bytes_limit = host.view_bytes_limit();
     if !valid_view_bytes_limit(view_bytes_limit) {
         return Err(RuntimeError::Instantiation("invalid host view byte limit".into()));
     }
-    Ok((query_limits, view_bytes_limit, capability_names))
+    Ok((view_bytes_limit, capability_names))
 }
 
 fn allocate_generation(host: &mut dyn Host) -> Result<u32, RuntimeError> {

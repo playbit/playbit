@@ -124,14 +124,108 @@ fn pin_prefix(digest: &[u8; 32]) -> String {
     format!("entry-content/{}/", hex(digest))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlobReclamation {
+    LocalAppErasure,
+    AccountCollection,
+}
+
+impl BlobReclamation {
+    fn locations(self) -> &'static [bool] {
+        match self {
+            Self::LocalAppErasure => &[false, true],
+            // Hosted cache files belong to the normal cache budget.
+            Self::AccountCollection => &[false],
+        }
+    }
+}
+
 fn has_other_pin(
     tx: &kvdb::WriteTxn<'_, RedbStorage>,
     prefix: &str,
     pin_key: &str,
 ) -> Result<bool> {
-    for row in tx.iter_from(prefix.as_bytes()).take(2) {
-        let (key, _) = row?;
-        if key.starts_with(prefix.as_bytes()) && key.as_ref() != pin_key.as_bytes() {
+    // Installation metadata is local; seek keys without loading their values.
+    let mut next = tx.next_source_key(prefix.as_bytes(), false)?;
+    if next.as_deref() == Some(pin_key.as_bytes()) {
+        next = tx.next_source_key(pin_key.as_bytes(), true)?;
+    }
+    Ok(next.is_some_and(|key| key.starts_with(prefix.as_bytes())))
+}
+
+const PROVENANCE_ROWS: usize = 32;
+
+/// A replica index can read plaintext by digest without a body receipt. Only
+/// unlink when the remaining catalog has provably standalone provenance.
+fn may_have_unindexed_blob_readers(
+    tx: &kvdb::WriteTxn<'_, RedbStorage>,
+    collected: Id,
+    account: Id,
+) -> Result<bool> {
+    let mut volumes = Vec::new();
+    tx.visit::<Error>(b"volume/", false, |key, _| {
+        let Some(suffix) = key.strip_prefix(b"volume/") else { return Ok(false) };
+        let id = std::str::from_utf8(suffix).map_err(|_| Error::corrupt("invalid volume ID"))?;
+        volumes.push(Id::parse(id)?);
+        Ok(volumes.len() <= PROVENANCE_ROWS)
+    })?;
+    if volumes.len() > PROVENANCE_ROWS {
+        return Ok(true);
+    }
+    let mut others = BTreeSet::new();
+    for id in volumes {
+        if id != collected && !tx.has(format!("deleted-volume/{id}").as_bytes())? {
+            others.insert(id);
+        }
+    }
+    if others.is_empty() {
+        return Ok(false);
+    }
+    if has_replica_evidence(tx)? {
+        return Ok(true);
+    }
+    // A local registration still in the outbox proves the sibling was created
+    // here. Missing registrations (including imported volumes) fail closed.
+    let mut inspected = 0;
+    tx.visit::<Error>(b"pending/", false, |key, value| {
+        if !key.starts_with(b"pending/") || inspected == PROVENANCE_ROWS || value.len() > 2048 {
+            return Ok(false);
+        }
+        inspected += 1;
+        let mut bytes = vec![0; value.len()];
+        value.read_exact_at(0, &mut bytes)?;
+        if let PendingKind::RegisterVolume { volume } =
+            decode::<PendingOperation>(&bytes)?.operation
+            && volume.owner == account
+        {
+            others.remove(&volume.id);
+        }
+        Ok(!others.is_empty())
+    })?;
+    Ok(!others.is_empty())
+}
+
+fn has_replica_evidence(tx: &kvdb::WriteTxn<'_, RedbStorage>) -> Result<bool> {
+    for key in [
+        b"account-authenticated".as_slice(),
+        b"prepared-account-key",
+        b"recovery",
+        b"ephemeral-recovery",
+        b"recovery-key-published",
+    ] {
+        if tx.has(key)? {
+            return Ok(true);
+        }
+    }
+    for prefix in [
+        b"terms/".as_slice(),
+        b"durable/",
+        b"entry-durable/",
+        b"session/",
+        b"volume-inbox/",
+        b"world-credential-handoff/",
+    ] {
+        if tx.next_source_key(prefix, false)?.is_some_and(|key| key.starts_with(prefix)) {
             return Ok(true);
         }
     }
@@ -157,6 +251,14 @@ fn add_content_pin(tx: &mut kvdb::WriteTxn<'_, RedbStorage>, digest: &[u8; 32]) 
 #[cfg(feature = "connected-engine")]
 fn pin_private_content(tx: &mut kvdb::WriteTxn<'_, RedbStorage>, digest: &[u8; 32]) -> Result<()> {
     let marker = format!("entry-private-content/{}", hex(digest));
+    pin_content_once(tx, digest, &marker)
+}
+
+fn pin_content_once(
+    tx: &mut kvdb::WriteTxn<'_, RedbStorage>,
+    digest: &[u8; 32],
+    marker: &str,
+) -> Result<()> {
     if !tx.has(marker.as_bytes())? {
         add_content_pin(tx, digest)?;
         tx.put(marker.as_bytes(), &[])?;
@@ -210,6 +312,44 @@ pub(super) fn stamp_publication(kind: &mut EntryKind) -> Result<()> {
 }
 
 impl LocalStore {
+    /// Account collection retires only this volume's outstanding uploads.
+    /// Seeking the prefix again after each commit also resumes interrupted work.
+    #[cfg(any(
+        test,
+        feature = "process",
+        feature = "ios",
+        all(target_os = "ios", feature = "file-provider")
+    ))]
+    pub(super) fn reclaim_volume_blob_uploads(&self, volume: Id, limit: usize) -> Result<bool> {
+        let prefix = format!("entry-upload/{volume}/");
+        for processed in 0..limit {
+            let version: BlobVersion = {
+                let read = self.metadata.begin_read()?;
+                let Some(key) = read.next_key(prefix.as_bytes(), false)? else {
+                    return Ok(processed == 0);
+                };
+                if !key.starts_with(prefix.as_bytes()) {
+                    return Ok(processed == 0);
+                }
+                let bytes = read.get(&key)?.ok_or(Error::corrupt("blob upload is missing"))?;
+                let version: BlobVersion = decode(&bytes)?;
+                if version.address.volume != volume || key != upload_key(&version).as_bytes() {
+                    return Err(Error::corrupt("blob upload identity differs"));
+                }
+                version
+            };
+            let prefix = pin_prefix(&version.digest);
+            let key = format!("{prefix}{volume}/{}/{}", version.address.entry, version.revision);
+            self.remove_local_blob_pin(
+                &version,
+                &prefix,
+                &key,
+                BlobReclamation::AccountCollection,
+            )?;
+        }
+        Ok(false)
+    }
+
     /// An app's owned Local scopes never publish their files. Reclaim historical
     /// and orphaned pins too. File bodies are shared by digest across volumes.
     /// Caller holds the volume gate and has fenced new opens.
@@ -247,9 +387,33 @@ impl LocalStore {
             if key.as_ref() != source_key.as_bytes() {
                 return Err(Error::corrupt("blob pin identity differs"));
             }
-            self.remove_local_blob_pin(&version, &digest_prefix, &pin_key)?;
+            self.remove_local_blob_pin(
+                &version,
+                &digest_prefix,
+                &pin_key,
+                BlobReclamation::LocalAppErasure,
+            )?;
         }
         Ok(())
+    }
+
+    /// Account collection preserves hosted/private receipts and the plaintext
+    /// for unindexed readers whose sharing cannot be decided in bounded work.
+    fn retain_collection_content(
+        &self,
+        tx: &mut kvdb::WriteTxn<'_, RedbStorage>,
+        version: &BlobVersion,
+        retained_key: &str,
+    ) -> Result<bool> {
+        if tx.has(format!("entry-private-content/{}", hex(&version.digest)).as_bytes())? {
+            return Ok(true);
+        }
+        if !tx.has(retained_key.as_bytes())?
+            && may_have_unindexed_blob_readers(tx, version.address.volume, self.account.id)?
+        {
+            pin_content_once(tx, &version.digest, retained_key)?;
+        }
+        tx.has(durable_key(version).as_bytes()).map_err(Into::into)
     }
 
     fn remove_local_blob_pin(
@@ -257,7 +421,10 @@ impl LocalStore {
         version: &BlobVersion,
         prefix: &str,
         pin_key: &str,
+        reclamation: BlobReclamation,
     ) -> Result<()> {
+        let retained = format!("entry-retained-content/{}", hex(&version.digest));
+        let count = pending_count_key(&version.digest);
         {
             let _profile = self.lock_profile()?;
             let mut tx = self.metadata.begin_write(now_unix_secs())?;
@@ -267,14 +434,18 @@ impl LocalStore {
                 return Err(Error::corrupt("local blob pin differs from retained version"));
             }
             drop(pin);
-            if has_other_pin(&tx, prefix, pin_key)? {
+            let receipt = reclamation == BlobReclamation::AccountCollection
+                && self.retain_collection_content(&mut tx, version, &retained)?;
+            if receipt || tx.has(retained.as_bytes())? || has_other_pin(&tx, prefix, pin_key)? {
                 retire_upload(&mut tx, version)?;
-                tx.del(pin_key.as_bytes())?;
+                if !receipt {
+                    tx.del(pin_key.as_bytes())?;
+                }
                 tx.commit()?;
                 return Ok(());
             }
             let pending = tx
-                .get(pending_count_key(&version.digest).as_bytes())?
+                .get(count.as_bytes())?
                 .map(|bytes| decode::<u64>(&bytes))
                 .transpose()?
                 .unwrap_or(0);
@@ -282,11 +453,11 @@ impl LocalStore {
                 return Err(Error::corrupt("last local blob pin disagrees with pending uploads"));
             }
             drop(tx);
-            self.unlink_local_blob(&version.digest)?;
+            self.unlink_local_blob(&version.digest, reclamation)?;
         }
-        // Keep the last pin until both directory changes survive a crash. Let
+        // Keep the last pin until the directory changes survive a crash. Let
         // other profile writers publish new pins while these barriers complete.
-        for recoverable in [false, true] {
+        for &recoverable in reclamation.locations() {
             let path = self.blob_path(&version.digest, recoverable);
             let parent = path.parent().expect("blob paths always have a parent");
             if parent.try_exists().map_err(io)? {
@@ -298,19 +469,23 @@ impl LocalStore {
         retire_upload(&mut tx, version)?;
         tx.del(pin_key.as_bytes())?;
         if !has_other_pin(&tx, prefix, pin_key)? {
-            tx.del(pending_count_key(&version.digest).as_bytes())?;
+            let pending =
+                tx.get(count.as_bytes())?.map(|bytes| decode::<u64>(&bytes)).transpose()?;
+            if pending == Some(0) {
+                tx.del(count.as_bytes())?;
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
-    fn unlink_local_blob(&self, digest: &[u8; 32]) -> Result<()> {
+    fn unlink_local_blob(&self, digest: &[u8; 32], reclamation: BlobReclamation) -> Result<()> {
         let mut cache =
             self.blob_cache.lock().map_err(|_| Error::Internal("blob cache lock is poisoned"))?;
         if cache.defer_pinned(&hex(digest), false) {
             return Err(Error::LocalContention("local app file is still open"));
         }
-        for recoverable in [false, true] {
+        for &recoverable in reclamation.locations() {
             match fs::remove_file(self.blob_path(digest, recoverable)) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -527,7 +702,7 @@ impl LocalStore {
                 snapshot.authorize(
                     policy.volume(),
                     policy.default_permissions(),
-                    self.data_actor(access, policy.volume())?,
+                    self.entry_actor(access, policy.volume(), entry, Permission::Write)?,
                     entry,
                     Permission::Write,
                 )?;
@@ -570,6 +745,7 @@ impl LocalStore {
             durable,
             || {
                 let profile = self.lock_profile()?;
+                self.require_volume_available(volume)?;
                 if self.credentials(volume)?.blob_key != key {
                     return Err(Error::AccessDenied(
                         "volume credentials changed during file preparation",
@@ -615,7 +791,9 @@ impl LocalStore {
         let encoded = encode(pin)?;
         let mut tx = self.metadata.begin_write(now_unix_secs())?;
         tx.put(key.as_bytes(), &encoded)?;
-        queue_upload(&mut tx, pin)?;
+        if !self.is_incognito() {
+            queue_upload(&mut tx, pin)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -740,14 +918,14 @@ impl LocalStore {
             snapshot.authorize_retained_read(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), address.entry, Permission::Read)?,
                 address.entry,
             )?;
         } else {
             snapshot.authorize(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), address.entry, permission)?,
                 address.entry,
                 permission,
             )?;
@@ -844,7 +1022,7 @@ impl LocalStore {
         self.check_blob_version(access, version, Permission::Read)?;
         let BlobVersion { len_bytes, digest, .. } = *version;
         let _preparation = Preparation::enter(&self.entry_blobs)?;
-        let file = self.open_entry_blob(&digest).map_err(|error| {
+        let file = self.open_entry_blob(version.address.volume, &digest).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 Error::NotFound("blob content")
             } else {
@@ -1388,9 +1566,22 @@ impl LocalStore {
         Ok(())
     }
 
-    pub(super) fn open_entry_blob(&self, digest: &[u8; 32]) -> std::io::Result<fs::File> {
+    pub(super) fn open_entry_blob(
+        &self,
+        volume: Id,
+        digest: &[u8; 32],
+    ) -> std::io::Result<fs::File> {
         match fs::File::open(self.blob_path(digest, false)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.is_incognito() {
+                    return fs::File::open(
+                        self.path
+                            .join(crate::paths::VOLUMES)
+                            .join(volume.to_string())
+                            .join(crate::paths::BLOBS)
+                            .join(hex(digest)),
+                    );
+                }
                 fs::File::open(self.blob_path(digest, true))
             }
             result => result,

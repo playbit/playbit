@@ -37,14 +37,14 @@ class Publication(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for name in ['playbit-ap', 'profile.json', 'source.tar.gz', 'log.txt',
-                         'web/private.pbapp', 'web/nested/todo.pbapp']:
+                         'web/private.pbapp', 'web/nested/shared-note.pbapp']:
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('private')
                 with self.assertRaises(ValueError):
                     publisher.products(root)
                 path.unlink()
-            for name in ['macos-arm64.zip', 'web/todo.pbapp']:
+            for name in ['macos-arm64.zip', 'web/shared-note.pbapp']:
                 path = root / name
                 path.symlink_to('/etc/passwd')
                 with self.assertRaises(ValueError):
@@ -55,7 +55,7 @@ class Publication(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'web').mkdir()
-            names = ['web/micro-kart.pbapp', 'web/shared-note.pbapp', 'web/todo.pbapp']
+            names = ['web/micro-kart.pbapp', 'web/shared-note.pbapp']
             for name in names:
                 (root / name).write_bytes(b'public example package')
             self.assertEqual(publisher.products(root), [(name, root / name) for name in names])

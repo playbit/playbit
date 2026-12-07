@@ -10,11 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use playbit_api::abi::syscall::{Error as HostError, Id, Opcode};
 pub type HostResult<T> = Result<T, HostError>;
 
-mod generation;
-mod limits;
-pub use limits::QueryLimits;
 mod data;
 pub mod files;
+mod generation;
 #[cfg(any(target_arch = "wasm32", feature = "wasm-runtime", feature = "native-runtime"))]
 pub(crate) use data::kv_stored_root;
 #[cfg(feature = "app-host")]
@@ -41,8 +39,8 @@ pub use crate::capability::Rights as VolumeRights;
 pub struct AvailableVolume {
     /// One validated backing kind, using the public Volume flag encoding.
     pub backing: u32,
-    /// Persisted consent incarnation used by trusted root admission. Zero is
-    /// reserved for session-bound or embedding-only metadata.
+    /// Consent incarnation used by trusted File root admission, including a
+    /// captured publisher World's source authority. Zero denotes a stable binding.
     #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
     pub source_epoch: [u8; 16],
     #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
@@ -106,170 +104,6 @@ pub struct GuestContext {
     pub trace_catalog: Option<std::sync::Arc<[u8]>>,
     pub required_capabilities: BTreeSet<String>,
     pub participants: Vec<Participant>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub struct Schema {
-    pub types: Vec<TypeDeclaration>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub struct TypeDeclaration {
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub id: Id,
-    pub name: String,
-    pub deprecated: bool,
-    pub fields: Vec<FieldDeclaration>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub struct FieldDeclaration {
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub id: Id,
-    pub name: String,
-    pub value_type: ValueType,
-    pub repeated: bool,
-    pub deprecated: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub enum ValueType {
-    Text,
-    Boolean,
-    Integer,
-    Float,
-    Bytes,
-    Reference(#[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))] Id),
-    File,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub enum Value {
-    Text(String),
-    Boolean(bool),
-    Integer(i64),
-    Float(f64),
-    Bytes(Vec<u8>),
-    Reference {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        volume_id: Id,
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        database_id: [u8; 15],
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        object_id: Id,
-    },
-    /// Stable reference to an independent blob; conveys no read authority.
-    File {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        volume_id: Id,
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        entry_id: [u8; 15],
-    },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub struct FieldChange {
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub field_id: Id,
-    pub values: Option<Vec<Value>>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub struct ObjectRecord {
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub id: Id,
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub type_id: Id,
-    pub fields: Vec<FieldChange>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub struct ObjectPage {
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::list"))]
-    pub objects: Vec<Id>,
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::optional"))]
-    pub next: Option<Id>,
-    pub records: Option<Vec<ObjectRecord>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -377,6 +211,9 @@ pub trait Host {
         Err(HostError::Unsupported)
     }
 
+    /// Finish an online append during teardown and retire an offline wait.
+    fn drain_bloblog_append(&mut self, _token: u64) {}
+
     /// Release local request/result credit. This does not cancel engine-owned
     /// work or perform I/O. Hosts implementing begin_data own this lifecycle.
     fn release_data(&mut self, _token: u64) {}
@@ -406,13 +243,6 @@ pub trait Host {
         _retention: files::capacity::Retention,
     ) -> HostResult<()> {
         Err(HostError::Unsupported)
-    }
-
-    /// Captured and validated once, before the app runs. A host with smaller
-    /// storage/workspace budgets must report those here and bound allocations
-    /// before producing query results; runtime output checks are a second guard.
-    fn query_limits(&self) -> QueryLimits {
-        QueryLimits::default()
     }
 
     /// Maximum encoded scene bytes, captured before app callbacks. The runtime
@@ -465,24 +295,6 @@ pub trait Host {
     fn resolve_entry(&mut self, _volume: Id, _name: &str) -> HostResult<[u8; 15]> {
         Err(HostError::Unsupported)
     }
-    fn schema(&mut self, _volume: crate::runtime::host::EntryAddress) -> HostResult<Schema> {
-        Err(HostError::Unsupported)
-    }
-    fn establish_schema(
-        &mut self,
-        _volume: crate::runtime::host::EntryAddress,
-        _schema: &Schema,
-    ) -> HostResult<()> {
-        Err(HostError::Unsupported)
-    }
-    fn create_object(
-        &mut self,
-        _volume: crate::runtime::host::EntryAddress,
-        _type_id: Id,
-        _changes: &[FieldChange],
-    ) -> HostResult<Id> {
-        Err(HostError::Unsupported)
-    }
     /// Enqueue a bounded copy worker; never wait for network or file transfer
     /// here. Tokens are unique within this operation kind and guest generation,
     /// including completed work. A destination object must already exist.
@@ -506,45 +318,6 @@ pub trait Host {
     fn poll_file_selection(&mut self, _token: u64) -> HostResult<Option<FileSelection>> {
         Err(HostError::Unsupported)
     }
-    fn read_object(
-        &mut self,
-        _volume: crate::runtime::host::EntryAddress,
-        _object_id: Id,
-        _fields: &[Id],
-    ) -> HostResult<ObjectRecord> {
-        Err(HostError::Unsupported)
-    }
-    /// Read one field's current values, revision and verified provenance from
-    /// one atomic snapshot. None means no stored field; a present record with
-    /// values None is a tombstone. Recheck current object Read and enrollment on
-    /// every call, including output-size probes. Never infer an author from
-    /// guest values, the current reader, or a key-rotation writer.
-    fn read_authenticated_field(
-        &mut self,
-        _volume: crate::runtime::host::EntryAddress,
-        _object_id: Id,
-        _field_id: Id,
-    ) -> HostResult<Option<AuthenticatedFieldRead>> {
-        Err(HostError::Unsupported)
-    }
-    fn edit_fields(
-        &mut self,
-        _volume: crate::runtime::host::EntryAddress,
-        _object_id: Id,
-        _changes: &[FieldChange],
-    ) -> HostResult<()> {
-        Err(HostError::Unsupported)
-    }
-    fn query_objects(
-        &mut self,
-        _volume: crate::runtime::host::EntryAddress,
-        _type_id: Id,
-        _after: Option<Id>,
-        _limit: u32,
-        _projection: Option<&[Id]>,
-    ) -> HostResult<ObjectPage> {
-        Err(HostError::Unsupported)
-    }
     fn file_metadata(&mut self, _address: EntryAddress) -> HostResult<(u64, [u8; 32])> {
         Err(HostError::Unsupported)
     }
@@ -559,96 +332,4 @@ pub trait Host {
     fn write_file(&mut self, _address: EntryAddress, _bytes: &[u8]) -> HostResult<()> {
         Err(HostError::Unsupported)
     }
-}
-
-/// An account kind established by the verified host, never a guest assertion.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub enum Principal {
-    Human(#[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))] Id),
-    Service(#[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))] Id),
-}
-
-/// Opaque identity of this exact authenticated field revision. It is not a
-/// timestamp or a sort key and changes when the encrypted revision changes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub struct FieldRevision(
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))] pub [u8; 32],
-);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub enum FieldProvenance {
-    /// The independently verified signer of this application field edit.
-    ApplicationEdit {
-        principal: Principal,
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        device_id: Id,
-    },
-    /// The independently verified rekey writer. This identity makes no claim
-    /// about who originally submitted the preserved field value.
-    Rekey {
-        principal: Principal,
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        device_id: Id,
-    },
-    /// No application author identity is proven for this field revision.
-    Unproven,
-}
-
-/// One atomic, currently authorized field read. An absent value is a stored
-/// tombstone; a field with no stored revision is the Host method's outer None.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    feature = "app-host",
-    derive(
-        serde::Serialize,
-        serde::Deserialize,
-        rkyv::Archive,
-        rkyv::Serialize,
-        rkyv::Deserialize
-    )
-)]
-pub struct AuthenticatedFieldRead {
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub volume_id: Id,
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub entry_id: [u8; 15],
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub object_id: Id,
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub type_id: Id,
-    #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-    pub field_id: Id,
-    pub values: Option<Vec<Value>>,
-    pub revision: FieldRevision,
-    pub provenance: FieldProvenance,
 }

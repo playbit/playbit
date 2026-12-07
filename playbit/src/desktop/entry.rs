@@ -46,9 +46,7 @@ pub fn app_main() {
             if let Err(error) = crate::desktop::update::run_installer(&mut admitted) {
                 crate::platform::failure::log(&profile, "macOS update", &error.to_string());
                 if admitted {
-                    crate::desktop::update::update_error(&format!(
-                        "The update couldn't be installed automatically.\n\n{error}\n\nDownload and install the update manually, or try Check for Updates again."
-                    ));
+                    crate::desktop::update::update_error(&error.to_string());
                 }
                 std::process::exit(1);
             }

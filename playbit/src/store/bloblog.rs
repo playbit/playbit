@@ -9,13 +9,22 @@
 use crate::store::{EntryId, Error, Id, Result};
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
+mod receipts;
 #[cfg(any(target_arch = "wasm32", feature = "local-store"))]
 mod storage;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "local-store",
+    any(test, feature = "connected-engine")
+))]
+pub(crate) use receipts::ApReceipt;
 #[cfg(any(target_arch = "wasm32", feature = "local-store"))]
 pub use storage::Log;
 
 pub use playbit_api::abi::bloblog::{MAX_BLOB_BYTES, MAX_BLOBS, MAX_BYTES};
 pub const INLINE_BYTES: usize = 2048;
+pub const MAX_CONCURRENT_UPLOADS: usize = 16;
 
 /// Canonical metadata is independent of the connection and request correlation ID.
 pub fn append_entries(
@@ -26,27 +35,34 @@ pub fn append_entries(
     blobs: &[Vec<u8>],
 ) -> Result<Vec<Entry>> {
     validate_blobs(blobs)?;
+    let entries = blobs
+        .iter()
+        .zip(append_nonces(account, volume, log, append_id))
+        .map(|(data, nonce)| {
+            // Arrival clocks provide ordering; the canonical origin clock is fixed.
+            let clock = 1;
+            Entry { log, id: identity(log, clock, nonce, data), clock, nonce, data: data.clone() }
+        })
+        .collect();
+    Ok(entries)
+}
+
+pub(crate) fn append_nonces(
+    account: Id,
+    volume: Id,
+    log: EntryId,
+    append_id: Id,
+) -> impl Iterator<Item = Id> {
     let mut scope = blake3::Hasher::new_derive_key("app.playbit.bloblog.append.v1");
     scope.update(account.as_bytes());
     scope.update(volume.as_bytes());
     scope.update(log.as_bytes());
     scope.update(append_id.as_bytes());
-    let mut entries = Vec::with_capacity(blobs.len());
-    for (index, data) in blobs.iter().enumerate() {
+    (0..MAX_BLOBS as u32).map(move |index| {
         let mut hash = scope.clone();
-        hash.update(&(index as u32).to_le_bytes());
-        let nonce = Id::from_bytes(hash.finalize().as_bytes()[..16].try_into().expect("ID width"));
-        // Arrival clocks provide ordering; the canonical origin clock is fixed.
-        let clock = 1;
-        entries.push(Entry {
-            log,
-            id: identity(log, clock, nonce, data),
-            clock,
-            nonce,
-            data: data.clone(),
-        });
-    }
-    Ok(entries)
+        hash.update(&index.to_le_bytes());
+        Id::from_bytes(hash.finalize().as_bytes()[..16].try_into().expect("ID width"))
+    })
 }
 
 pub fn append_identity(entries: &[Entry]) -> Result<[u8; 32]> {

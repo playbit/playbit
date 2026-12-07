@@ -127,26 +127,10 @@ unsafe fn dispatch_non_file(context: *mut abi::Context, opcode: Opcode, slots: [
             | Opcode::KvDeleteTake => kv_call(context, opcode, [a, b, c, d, e, f]),
             Opcode::EntryResolveBegin
             | Opcode::EntryResolveTake
-            | Opcode::SchemaReadBegin
-            | Opcode::SchemaReadTake
-            | Opcode::SchemaEstablishBegin
-            | Opcode::SchemaEstablishTake
-            | Opcode::ObjectReadBegin
-            | Opcode::ObjectReadTake
-            | Opcode::ObjectEditBegin
-            | Opcode::ObjectEditTake
-            | Opcode::ObjectQueryBegin
-            | Opcode::ObjectQueryTake
-            | Opcode::ObjectCreateBegin
-            | Opcode::ObjectCreatePoll
             | Opcode::FileCopyBegin
             | Opcode::FileCopyPoll
             | Opcode::FileSelectBegin
-            | Opcode::FileSelectPoll => pending_call(context, opcode, a, b, c, d, e, f),
-            Opcode::ObjectFieldReadAuthenticatedBegin
-            | Opcode::ObjectFieldReadAuthenticatedTake => {
-                authenticated_call(context, opcode, a, b, c, d)
-            }
+            | Opcode::FileSelectPoll => pending_call(context, opcode, a, b, c),
             Opcode::AvailableVolumes => data::pb_volumes(context, a as usize as _),
             Opcode::HostPlatform
             | Opcode::HostLimit
@@ -171,43 +155,11 @@ unsafe fn dispatch_non_file(context: *mut abi::Context, opcode: Opcode, slots: [
     }
 }
 
-#[inline(always)]
-unsafe fn authenticated_call(
-    context: *mut abi::Context,
-    opcode: Opcode,
-    a: u64,
-    b: u64,
-    c: u64,
-    _d: u64,
-) -> i64 {
-    // SAFETY: pb_syscall admitted every scalar before selecting this typed group.
-    unsafe {
-        match opcode {
-            Opcode::ObjectFieldReadAuthenticatedBegin => {
-                authenticated::begin(context, a as usize as _, b as usize as _, c as usize as _)
-            }
-            Opcode::ObjectFieldReadAuthenticatedTake => {
-                authenticated::take(context, pending_abi::OperationHandle(a), b as usize as _)
-            }
-            _ => unreachable!("authenticated opcode group"),
-        }
-    }
-}
-
 // Inline the groups even without LTO so the shared entry can tail-branch to the
 // typed C-convention handlers. These helpers are private, never ABI symbols.
 #[inline(always)]
 #[allow(clippy::too_many_arguments, reason = "Direct lowering of the six scalar syscall slots.")]
-unsafe fn pending_call(
-    context: *mut abi::Context,
-    opcode: Opcode,
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-    e: u64,
-    _f: u64,
-) -> i64 {
+unsafe fn pending_call(context: *mut abi::Context, opcode: Opcode, a: u64, b: u64, c: u64) -> i64 {
     let handle = pending_abi::OperationHandle(a);
     // SAFETY: only pb_syscall calls this group, after scalar admission.
     unsafe {
@@ -221,66 +173,16 @@ unsafe fn pending_call(
             Opcode::EntryResolveTake => {
                 data::pb_entry_resolve_take(context, handle, b as usize as _)
             }
-            Opcode::ObjectReadBegin => async_data::read_begin(
-                context,
-                a as usize as _,
-                b as usize as _,
-                c as usize as _,
-                d as u32,
-            ),
-            Opcode::ObjectEditBegin => async_data::edit_begin(
-                context,
-                a as usize as _,
-                b as usize as _,
-                c as usize as _,
-                d as u32,
-                e as u32,
-            ),
-            Opcode::ObjectQueryBegin => {
-                async_data::query_begin(context, a as usize as _, b as usize as _)
-            }
-            Opcode::ObjectReadTake => async_data::read_take(context, handle, b as usize as _),
-            Opcode::ObjectEditTake => async_data::edit_take(context, handle),
-            Opcode::ObjectQueryTake => async_data::query_take(context, handle, b as usize as _),
-            Opcode::ObjectCreateBegin => pending::pb_object_create_begin(
-                context,
-                a as usize as _,
-                b as usize as _,
-                c as usize as _,
-                d as u32,
-                e as u32,
-            ),
-            Opcode::ObjectCreatePoll => {
-                pending::pb_object_create_poll(context, handle, b as usize as _)
-            }
-            _ => file_pending_call(context, opcode, a, b, c, d, e),
+            _ => file_pending_call(context, opcode, a, b),
         }
     }
 }
 #[inline(always)]
-unsafe fn file_pending_call(
-    context: *mut abi::Context,
-    opcode: Opcode,
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-    _e: u64,
-) -> i64 {
+unsafe fn file_pending_call(context: *mut abi::Context, opcode: Opcode, a: u64, b: u64) -> i64 {
     let handle = pending_abi::OperationHandle(a);
-    // SAFETY: pb_syscall admitted scalars before selecting this typed file/schema group.
+    // SAFETY: pb_syscall admitted scalars before selecting this typed file group.
     unsafe {
         match opcode {
-            Opcode::SchemaReadBegin => schema::read_begin(context, a as usize as _),
-            Opcode::SchemaReadTake => schema::read_take(context, handle, b as usize as _),
-            Opcode::SchemaEstablishBegin => schema::establish_begin(
-                context,
-                a as usize as _,
-                b as usize as _,
-                c as u32,
-                d as u32,
-            ),
-            Opcode::SchemaEstablishTake => schema::establish_take(context, handle),
             Opcode::FileCopyBegin => {
                 pending::pb_file_copy_begin(context, a as usize as _, b as usize as _)
             }
@@ -289,7 +191,7 @@ unsafe fn file_pending_call(
             Opcode::FileSelectPoll => {
                 pending::pb_file_select_poll(context, handle, b as usize as _)
             }
-            _ => unreachable!("file/schema pending opcode group"),
+            _ => unreachable!("file pending opcode group"),
         }
     }
 }

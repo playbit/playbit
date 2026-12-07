@@ -12,15 +12,13 @@ pub(super) struct Shell {
     pub(super) account_name_focus: bool,
     pub(super) visual_bell: Option<feedback::Bell>,
     pub(super) update_notice: Option<(String, crate::engine::UpdateStatus)>,
-    pub(super) delete_volume_prompt: bool,
+    pub(super) trash_volume_prompt: bool,
     pub(super) volume_rename: Option<sidebar_view::VolumeRename>,
     pub(super) pending_volume: Option<volume_creation::Pending>,
     pub(super) signing_out: bool,
     pub(super) sign_out_error: Option<String>,
     pub(super) sign_in: Option<Entity<crate::ui::desktop::sign_in::SignIn>>,
     pub(super) sign_in_opening: bool,
-    pub(super) channel_switching: bool,
-    pub(super) show_environment_selector: bool,
     pub(super) channel: crate::release_channel::ReleaseChannel,
     pub(super) focus: gpui::FocusHandle,
     pub(super) focus_window: bool,
@@ -51,6 +49,8 @@ pub(super) struct Shell {
     pub(super) invitation_resume: Option<u64>,
     pub(super) saved_invitations: Vec<crate::store::InvitationPreview>,
     pub(super) volumes: Vec<crate::store::Volume>,
+    pub(super) trashed_volumes: Vec<crate::store::Volume>,
+    pub(super) trash_open: bool,
     pub(super) volume_page: usize,
     pub(super) invited_volumes: Vec<crate::store::Volume>,
     pub(super) volume_invitation_owners: BTreeMap<crate::store::Id, String>,
@@ -67,6 +67,7 @@ pub(super) struct Shell {
     pub(super) restore_pending_invitation: bool,
     pub(super) joining: bool,
     pub(super) opening: Option<String>,
+    pub(super) retained_before_snapshot: Option<String>,
     pub(super) name_editor: Option<Entity<text_editor::TextEditor>>,
     pub(super) recovery: Option<RecoveryStatus>,
     pub(super) recovery_busy: Option<worker_recovery::Action>,
@@ -77,6 +78,7 @@ pub(super) struct Shell {
     pub(super) personal_controls: BTreeMap<(crate::store::Id, bool), Entity<controls::Control>>,
     pub(super) personal_save: Option<personal::Save>,
     pub(super) last_transfer: TransferStatus,
+    pub(super) opening_error: Option<(String, String)>,
     pub(super) ap_status: Entity<ap_status::Indicator>,
     pub(super) navigation_controls: BTreeMap<String, Entity<controls::Control>>,
     pub(super) browser: Option<Entity<browser::Browser>>,
@@ -186,11 +188,14 @@ impl Shell {
         }
         let needs_window = !self.initial_link
             || !self.error.is_empty()
+            || self.visible_opening_error().is_some()
             || self.invitation.is_some()
-            || matches!(
-                self.last_transfer.kind,
-                TransferKind::Running | TransferKind::Failed | TransferKind::Paused
-            );
+            || self.visible_transfer().is_some_and(|transfer| {
+                matches!(
+                    transfer.kind,
+                    TransferKind::Running | TransferKind::Failed | TransferKind::Paused
+                )
+            });
         if needs_window {
             // First render must run after the current entity update releases
             // its borrow, including startup/worker failures without a window.
@@ -336,7 +341,7 @@ impl Shell {
         main = if let Some(browser) = &self.browser
             && self.inline_session_form(cx).is_none()
         {
-            div().id("volume-browser").flex_1().min_h_0().min_w_0().child(browser.clone())
+            div().id("volume-browser").flex_1().min_h_0().min_w_0().flex().child(browser.clone())
         } else if let Some(form) = self.inline_session_form(cx).cloned() {
             let scrollbars = form.update(cx, |form, cx| form.scrollbars(cx));
             let handle = scrollbars.read(cx).handle();
@@ -549,15 +554,6 @@ impl Render for Shell {
         self.rendered_host_controls.clear();
         self.rendered_host_text = 0;
         let _timing = crate::trace::Span::new("ui.build_elements");
-        if self.channel_switching {
-            self.sync_application_details(None, cx);
-            return div()
-                .size_full()
-                .p_6()
-                .font_family(UI_FONT_FAMILY)
-                .child(self.host_text(HostText::ChannelSwitch, "Switching environment…", cx))
-                .into_any_element();
-        }
         crate::trace::mark(if !self.sessions.is_empty() {
             "ui.build_retained_sessions"
         } else {
@@ -606,7 +602,10 @@ impl Render for Shell {
         let theme = theme();
         let status = self.status_bar(window, &theme, cx);
 
-        let content = if let Some(content) = self.application_browser_content(window, cx) {
+        let content = if self.sidebar_volumes && self.trash_open {
+            self.sync_application_details(None, cx);
+            self.trash_panel(window, cx)
+        } else if let Some(content) = self.application_browser_content(window, cx) {
             content
         } else {
             let main = self.shell_main(window, &theme, cx);

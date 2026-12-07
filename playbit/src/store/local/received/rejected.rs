@@ -642,7 +642,7 @@ impl LocalStore {
             }
         }
         // AP has no records for this birth. Use its ordinary per-record admission
-        // against an empty backing, including KV tombstones and object edit keys.
+        // against an empty backing, including KV tombstones.
         let local = self.entry_backing(stage.volume, entry, false)?;
         stage.admits_initial_backing(&local, &policy, actor)
     }
@@ -676,14 +676,7 @@ pub(super) fn merge_backing(
         },
         |tx| {
             failure.borrow_mut().take().map_or(Ok(()), Err)?;
-            if policy
-                .entry
-                .as_ref()
-                .is_some_and(|entry| entry.kind == crate::store::EntryType::ObjectDb)
-            {
-                object_database::validate_all(tx)?;
-            }
-            Ok(())
+            policy.validate_legacy_objects(tx, None)
         },
     )
 }

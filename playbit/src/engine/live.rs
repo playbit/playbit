@@ -285,6 +285,14 @@ impl LiveReplicas {
             .count()
     }
 
+    pub(crate) fn account_bootstrap_started(&self) -> bool {
+        self.account.is_some()
+    }
+
+    pub(crate) fn account_recovery_claimed(&self) -> bool {
+        self.account.as_ref().is_some_and(|entry| entry.recovery_attempted)
+    }
+
     pub(crate) fn account_installed(&self) -> bool {
         self.account.as_ref().is_some_and(|entry| {
             entry.ready
@@ -342,8 +350,7 @@ impl LiveReplicas {
         }
         self.retire_account().await?;
         let generation = self.publisher.begin_account().await?;
-        let recovery_attempted =
-            self.account.as_ref().is_some_and(|entry| entry.recovery_attempted);
+        let recovery_attempted = self.account_recovery_claimed();
         self.account = Some(AccountEntry {
             generation,
             subscription_limit: None,
@@ -354,7 +361,7 @@ impl LiveReplicas {
         let subscription = match replication::subscribe(&connection, ReplicaScope::Account).await {
             Ok(subscription) => subscription,
             Err(error) => {
-                self.fail_account(&error.to_string()).await?;
+                self.fail_account(error.as_ref()).await?;
                 return Err(error);
             }
         };
@@ -397,16 +404,26 @@ impl LiveReplicas {
         Ok(())
     }
 
-    pub(crate) async fn fail_account(&mut self, error: &str) -> Result<()> {
+    pub(crate) async fn fail_account(
+        &mut self,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> Result<()> {
         let Some(generation) = self.account.as_ref().map(|entry| entry.generation) else {
             return Ok(());
         };
+        let message = error.to_string();
         self.account
             .as_mut()
             .expect("account initialization precedes account state transitions")
-            .subscription_limit = SubscriptionLimit::from_error(error);
+            .subscription_limit = SubscriptionLimit::from_error(&message);
         self.retire_account().await?;
-        self.publisher.fail_account(generation, error).await
+        self.publisher.fail_account(generation, &message).await?;
+        // A lost bootstrap has no installed receiver for take_account_recovery.
+        // A new transport may bootstrap it again. Terminal failures stay latched.
+        if replication::stream_failure(error) == ReplicaState::Disconnected {
+            self.account = None;
+        }
+        Ok(())
     }
 
     /// Retain the capacity refusal independently of publication-lease cleanup
@@ -470,8 +487,7 @@ impl LiveReplicas {
     }
 
     pub(crate) fn account_recovery_is_current(&self, kind: RecoveryKind) -> bool {
-        self.account.as_ref().is_some_and(|entry| entry.recovery_attempted)
-            && self.account_recoverable(kind)
+        self.account_recovery_claimed() && self.account_recoverable(kind)
     }
 
     pub(crate) fn complete_account_recovery(&mut self) -> Result<()> {
@@ -641,6 +657,7 @@ impl LiveReplicas {
     /// Both the task and its epoch remain in the entry if this future is canceled.
     async fn retire(&mut self, index: usize) -> Result<()> {
         assert!(self.entries.len() + usize::from(self.account.is_some()) <= SCOPE_LIMIT);
+        self.entries[index].retire_readiness();
         self.entries[index].ready = false;
         self.entries[index].publication = None;
         let Some(receive) = self.entries[index].receive.as_mut() else {
@@ -1039,17 +1056,6 @@ impl LiveReplicas {
         Ok(())
     }
 
-    /// Only an explicit manual synchronization may retry a failed episode.
-    pub(crate) fn reset_recovery_attempts(&mut self) {
-        if let Some(entry) = &mut self.account {
-            entry.recovery_attempted = false;
-        }
-        for entry in &mut self.entries {
-            entry.recovery_attempted = false;
-            entry.readiness = None;
-        }
-    }
-
     /// Fence only the generations just acknowledged by the publisher. Each
     /// ordered checkpoint includes preceding durable incoming applies, not the
     /// presentation time on another device or data excluded from service access.
@@ -1221,12 +1227,29 @@ impl LiveReplicas {
                 index += 1;
                 continue;
             }
-            self.entries[index].preparation = None;
-            self.retire(index).await?;
-            self.publisher.forget_scope(PublishKey { volume, entry: key.entry }).await?;
-            self.notices.forget_withdrawn(key.source())?;
-            self.entries.swap_remove(index);
+            self.retire_withdrawn(index).await?;
         }
+        Ok(())
+    }
+
+    /// App membership withdraws just its captured catalog. A separately
+    /// selected entry still has its own read grant and recovery obligation.
+    pub(crate) async fn retire_catalog(&mut self, key: &ScopeKey) -> Result<bool> {
+        assert!(key.entry.is_none() && key.session.is_some());
+        let Some(index) = self.entries.iter().position(|entry| entry.key == *key) else {
+            return Ok(false);
+        };
+        self.retire_withdrawn(index).await?;
+        Ok(true)
+    }
+
+    async fn retire_withdrawn(&mut self, index: usize) -> Result<()> {
+        let key = self.entries[index].key;
+        self.entries[index].preparation = None;
+        self.retire(index).await?;
+        self.publisher.forget_scope(PublishKey { volume: key.volume, entry: key.entry }).await?;
+        self.notices.forget_withdrawn(key.source())?;
+        self.entries.swap_remove(index);
         Ok(())
     }
 
@@ -1966,16 +1989,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reconnect_restarts_an_unfinished_account_bootstrap_only_after_transport_loss() {
+        use crate::network::ap::ClientError;
+        let runtime = runtime();
+        let (_directory, mut live, _reader) = controller(runtime.handle());
+        for (error, retry) in [
+            (ClientError::Connection(quinn::ConnectionError::Reset), true),
+            (ClientError::AuthenticationRequired, false),
+        ] {
+            live.account = Some(AccountEntry {
+                generation: runtime.block_on(live.publisher.begin_account()).unwrap(),
+                subscription_limit: None,
+                recovery_attempted: false,
+                ready: false,
+                receive: None,
+            });
+            runtime.block_on(live.fail_account(&error)).unwrap();
+            assert_eq!(!live.account_bootstrap_started(), retry);
+        }
+    }
+
+    #[test]
     fn account_recovery_is_once_per_episode_and_rejects_terminal_or_stale_state() {
         use crate::engine::publisher::PublishState;
         let runtime = runtime();
         let (_directory, mut live, _reader) = controller(runtime.handle());
+        assert!(!live.account_bootstrap_started());
         for (publication, incoming) in [
             (PublishState::Failed, ReplicaState::Gap),
             (PublishState::Ready, ReplicaState::Failed),
             (PublishState::Disconnected, ReplicaState::Revoked),
         ] {
             observed_account(&mut live, publication, incoming);
+            assert!(live.account_bootstrap_started());
             assert!(!live.needs_gap_recovery());
             assert!(!live.take_account_recovery(RecoveryKind::Transport));
         }
@@ -2150,11 +2196,20 @@ pub(crate) mod tests {
         use std::time::{Duration, Instant};
         let runtime = runtime();
         let (_directory, mut live, _reader) = controller(runtime.handle());
-        let scope = key(1);
-        let index =
-            observed_entry(&mut live, scope, 1, [1; 16], PublishState::Ready, ReplicaState::Gap);
+        let scope =
+            ScopeKey { entry: Some(crate::store::EntryId::from_bytes([1; 15]).unwrap()), ..key(1) };
+        // The connection watcher can claim transport loss before the publisher
+        // has observed the disconnect.
+        let index = observed_entry(
+            &mut live,
+            scope,
+            1,
+            [1; 16],
+            PublishState::Ready,
+            ReplicaState::Disconnected,
+        );
+        assert_eq!(live.take_recoveries(RecoveryKind::Transport), [scope]);
         observed_entry(&mut live, key(2), 2, [2; 16], PublishState::Ready, ReplicaState::Live);
-        assert_eq!(live.take_recoveries(RecoveryKind::Gap), [scope]);
         // A real capture retires the old stream before pulling named backings.
         // The AP integration test exercises that retirement and guarded pull.
         live.entries[index].ready = false;
@@ -2164,6 +2219,11 @@ pub(crate) mod tests {
         let mut now = Instant::now();
         for attempt in 0u32..=6 {
             assert_eq!(live.defer_readiness(&scope, 2, now).unwrap(), attempt < 6);
+            if attempt == 0 {
+                // Explicit Sync restored the selected subscription before its
+                // manual reset. The pending preparation must keep its deadline.
+                live.reset_recovery_attempts();
+            }
             assert!(!live.needs_gap_recovery());
             assert!(live.is_installed(key(2).volume, None));
             let mut plan = live.take_recoveries(RecoveryKind::Gap);
@@ -2182,6 +2242,9 @@ pub(crate) mod tests {
                 live.entries[index].preparation = preparation;
                 live.reset_recovery_attempts();
                 assert_eq!(live.availability(live.store.change_status(), 0), "Catching up");
+                live.append_readiness_recoveries(&mut plan, now);
+                assert_eq!(plan, [scope]);
+                assert_eq!(live.start_readiness(&scope, now).unwrap(), Some(0));
                 break;
             }
             assert_eq!(live.availability(live.store.change_status(), 0), "Catching up");
@@ -2202,7 +2265,7 @@ pub(crate) mod tests {
     #[test]
     fn readiness_recovery_rejects_replacement_revocation_and_retirement() {
         use std::time::{Duration, Instant};
-        for change in ["preparation", "scope", "revoked", "epoch", "manual", "disconnect", "live"] {
+        for change in ["preparation", "scope", "revoked", "epoch", "retire", "disconnect", "live"] {
             let runtime = runtime();
             let (_directory, mut live, _reader) = controller(runtime.handle());
             let scope = key(1);
@@ -2215,7 +2278,7 @@ pub(crate) mod tests {
                 ReplicaState::Gap,
             );
             assert_eq!(live.take_recoveries(RecoveryKind::Gap), [scope]);
-            if matches!(change, "preparation" | "scope") {
+            if matches!(change, "preparation" | "scope" | "retire") {
                 live.entries[index].ready = false;
                 live.entries[index].receive = None;
                 live.entries[index].publication_generation = None;
@@ -2230,7 +2293,18 @@ pub(crate) mod tests {
                     live.notices.test_state(scope.source(), [1; 16], ReplicaState::Revoked)
                 }
                 "epoch" => live.notices.test_state(scope.source(), [2; 16], ReplicaState::Gap),
-                "manual" => live.reset_recovery_attempts(),
+                "retire" => {
+                    runtime.block_on(live.retire(index)).unwrap();
+                    observed_entry(
+                        &mut live,
+                        scope,
+                        3,
+                        [3; 16],
+                        PublishState::Ready,
+                        ReplicaState::Gap,
+                    );
+                    assert_eq!(live.take_recoveries(RecoveryKind::Gap), [scope]);
+                }
                 "disconnect" => live.disconnect().unwrap(),
                 "live" => {
                     live.notices.test_state(scope.source(), [1; 16], ReplicaState::Live);

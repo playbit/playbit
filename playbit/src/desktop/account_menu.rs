@@ -1,7 +1,7 @@
 //! Account menu commands and account-name editing.
 use super::*;
-use crate::runtime::MenuEntry;
 use crate::ui::desktop::zoom::length as ui;
+use crate::{release_channel::ReleaseChannel, runtime::MenuEntry};
 use gpui::Focusable;
 use playbit_api::ui::MenuIcon;
 
@@ -51,17 +51,6 @@ impl Shell {
                         cx.dispatch_action(&super::update::Upgrade);
                     }
                 }),
-                7 | 8 => host.update(cx, |host, cx| {
-                    let channel = if action == 8 {
-                        crate::release_channel::ReleaseChannel::Testing
-                    } else {
-                        crate::release_channel::ReleaseChannel::Public
-                    };
-                    if let Err(error) = host.switch_channel(channel, cx) {
-                        host.error = error;
-                        cx.notify();
-                    }
-                }),
                 9 => host.update(cx, |host, cx| {
                     let enabled = !host.ap_status.read(cx).work_offline();
                     host.send_action(Request::WorkOffline { enabled }, cx);
@@ -96,31 +85,19 @@ impl Shell {
                 icon: None,
                 label: "Work Offline".into(),
                 checked: Some(self.ap_status.read(cx).work_offline()),
-                disabled: self.channel_switching || !self.ap_status.read(cx).known(),
+                disabled: !self.ap_status.read(cx).known(),
                 destructive: false,
             },
             MenuEntry::Separator,
         ];
-        if self.show_environment_selector {
-            items.push(MenuEntry::Submenu {
-                label: "Environment".into(),
+        if self.channel != ReleaseChannel::Public {
+            items.push(MenuEntry::Action {
+                id: 7,
                 icon: None,
-                disabled: self.channel_switching || self.channel.is_personal(),
-                items: [
-                    crate::release_channel::ReleaseChannel::Public,
-                    crate::release_channel::ReleaseChannel::Testing,
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, channel)| MenuEntry::Action {
-                    id: 7 + index as u32,
-                    icon: None,
-                    label: channel.label().into(),
-                    checked: Some(self.channel == channel),
-                    disabled: false,
-                    destructive: false,
-                })
-                .collect(),
+                label: "Env: testing".into(),
+                checked: None,
+                disabled: true,
+                destructive: false,
             });
             items.push(MenuEntry::Separator);
         }
@@ -423,25 +400,24 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn account_menu_includes_environment_only_when_enabled(cx: &mut gpui::TestAppContext) {
-        // Hiding the submenu leaves a single separator above the help links.
+    fn account_menu_labels_only_non_public_environments(cx: &mut gpui::TestAppContext) {
         let (host, _, _) = test_support::host(cx);
-        for visible in [false, true] {
+        for channel in ReleaseChannel::ALL {
             host.update(cx, |host, cx| {
-                host.show_environment_selector = visible;
+                host.channel = channel;
                 let control = host.account_button(cx);
                 let (items, _, _) = control.read(cx).popup_for_test();
                 let menu = &items[5..];
-                let help = if visible {
-                    assert!(matches!(&menu[..3], [
-                        MenuEntry::Separator,
-                        MenuEntry::Submenu { label, items, .. },
-                        MenuEntry::Separator,
-                    ] if label == "Environment" && items.len() == 2));
-                    &menu[3]
-                } else {
+                let help = if channel == ReleaseChannel::Public {
                     assert!(matches!(&menu[0], MenuEntry::Separator));
                     &menu[1]
+                } else {
+                    assert!(matches!(&menu[..3], [
+                        MenuEntry::Separator,
+                        MenuEntry::Action { label, disabled: true, checked: None, .. },
+                        MenuEntry::Separator,
+                    ] if label == "Env: testing"));
+                    &menu[3]
                 };
                 assert!(
                     matches!(help, MenuEntry::Action { label, .. } if label == "Documentation")

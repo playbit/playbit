@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 export function guestEventCases(module, label, eventBytes = 24) {
+    const fileCopyReady = 8;
     const optional = 0x80000000 | 999;
     const event = (kind, data = new Uint8Array(), target = 0) => ({ kind, data, target });
     const checksum = events => events.reduce((hash, event) => {
@@ -38,7 +39,7 @@ export function guestEventCases(module, label, eventBytes = 24) {
     }
 
     test(`${label}: bounded optional events preserve known input and completion`, async () => {
-        const known = [event(7, new Uint8Array(8).fill(7)), event(2, new Uint8Array(), 1)];
+        const known = [event(fileCopyReady, new Uint8Array(8).fill(7)), event(2, new Uint8Array(), 1)];
         const result = await run([known[0], event(optional), event(optional, new Uint8Array(65536).fill(3)), known[1]]);
         assert.equal(result.hash, checksum(known));
         assert.equal(result.status, 0);
@@ -60,9 +61,9 @@ export function guestEventCases(module, label, eventBytes = 24) {
     });
 
     test(`${label}: mandatory unknown preserves prior completion and stops delivery`, async () => {
-        const known = event(7, new Uint8Array(8).fill(7));
+        const known = event(fileCopyReady, new Uint8Array(8).fill(7));
         const following = event(2, new Uint8Array(), 1);
-        for (const kind of [999, 0x80000000 | 7]) {
+        for (const kind of [999, 0x80000000 | fileCopyReady]) {
             const result = await run([known, event(kind), following]);
             assert.equal(result.hash, checksum([known]));
             assert.equal(result.status, -7);

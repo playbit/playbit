@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used, reason = "Tests assert successful header fixtures.")]
 use super::*;
-use crate::store::object_contract::{FieldDeclaration, TypeDeclaration, ValueType};
+use crate::store::volume_index::tests::write_large_birth;
 use kvdb::{CreateOptions, Db, storage::mem::MemStorage};
-use std::collections::BTreeMap;
 
 const WALL: u64 = kvdb::clock::EPOCH_UNIX_SECS + 1000;
 
@@ -82,95 +81,12 @@ fn identity_pages_keep_every_birth_and_pinned_retirement_with_exclusive_cursors(
     database.verify().unwrap();
 }
 
-fn field(number: u64, name: String) -> (Id, FieldDeclaration) {
-    let mut bytes = [1; 16];
-    bytes[8..].copy_from_slice(&(number + 1).to_be_bytes());
-    (
-        Id::from_bytes(bytes),
-        FieldDeclaration { name, value_type: ValueType::Text, repeated: false, deprecated: false },
-    )
-}
-
-fn schema(fields: BTreeMap<Id, FieldDeclaration>) -> Schema {
-    Schema {
-        types: BTreeMap::from([(
-            Id::from_bytes([4; 16]),
-            TypeDeclaration { name: "Row".into(), deprecated: false, fields },
-        )]),
-    }
-}
-
-#[test]
-fn headers_and_backing_readiness_never_materialize_additive_schema() {
-    let database = database();
-    let mut tx = database.begin_write(WALL).unwrap();
-    create(&mut tx, id(1), &birth(1, EntryKind::ObjectDb { schema: schema(BTreeMap::new()) }))
-        .unwrap();
-    mark_backing_ready(&mut tx, id(1)).unwrap();
-    tx.commit().unwrap();
-    for batch in 0..32u64 {
-        let fields = (batch * 32..(batch + 1) * 32)
-            .map(|number| field(number, format!("f{number}")))
-            .collect();
-        let mut tx = database.begin_write(WALL + batch + 1).unwrap();
-        establish_schema(
-            &mut tx,
-            id(1),
-            &schema(fields),
-            id(2000 + batch),
-            &namespace::Origin { installation: Id::from_bytes([42; 16]), label: None },
-        )
-        .unwrap();
-        tx.commit().unwrap();
-    }
-    schema::MATERIALIZATION_VISITS.with(|visits| visits.set(0));
-    let index = IndexSnapshot::new(database.begin_read().unwrap());
-    assert_eq!(index.headers(None, 64).unwrap().entries[0].kind, EntryType::ObjectDb);
-    assert_eq!(index.entry_policy(id(1)).unwrap().kind, EntryType::ObjectDb);
-    assert!(index.backing_ready(id(1)).unwrap());
-    assert_eq!(schema::MATERIALIZATION_VISITS.with(|visits| visits.get()), 0);
-    let EntryKind::ObjectDb { schema: detailed } = index.entry(id(1)).unwrap().info.kind else {
-        panic!()
-    };
-    assert_eq!(detailed.types[&Id::from_bytes([4; 16])].fields.len(), 1024);
-    assert_eq!(schema::MATERIALIZATION_VISITS.with(|visits| visits.get()), 1024);
-}
-
-fn large_initial_schema() -> Schema {
-    let mut fields = BTreeMap::new();
-    let mut prior = schema(fields.clone());
-    for number in 0..1024 {
-        let (field_id, declaration) = field(number, "x".repeat(255));
-        fields.insert(field_id, declaration);
-        let next = schema(fields.clone());
-        let mut value = birth(1, EntryKind::ObjectDb { schema: next.clone() });
-        // The last of 65 local births also retains the preceding birth IDs.
-        // Leave room for that required context when sizing this page fixture.
-        value.namespace.observed = (1..=64).map(id).collect();
-        match value.canonical() {
-            Ok(bytes) => {
-                assert!(bytes.len() <= MAX_ENTRY_RECORD_BYTES);
-                prior = next;
-            }
-            Err(Error::LimitExceeded) => return prior,
-            Err(error) => panic!("large-schema fixture failed: {error}"),
-        }
-    }
-    panic!("fixture must reach the existing birth byte ceiling");
-}
-
 #[test]
 fn byte_bounded_header_pages_do_not_skip_large_births() {
-    let schema = large_initial_schema();
-    let mut largest = birth(1, EntryKind::ObjectDb { schema: schema.clone() });
-    let bytes = largest.canonical().unwrap();
-    largest.namespace.observed = (1..=64).map(id).collect();
-    assert!(largest.canonical().unwrap().len() > MAX_ENTRY_RECORD_BYTES - 1024);
     let database = database();
     let mut tx = database.begin_write(WALL).unwrap();
     for number in 1..=65 {
-        create(&mut tx, id(number), &birth(number, EntryKind::ObjectDb { schema: schema.clone() }))
-            .unwrap();
+        write_large_birth(&mut tx, id(number), &birth(number, EntryKind::KvDb {}));
     }
     tx.commit().unwrap();
     let index = IndexSnapshot::new(database.begin_read().unwrap());
@@ -180,7 +96,7 @@ fn byte_bounded_header_pages_do_not_skip_large_births() {
         let page = index.headers(after, 64).unwrap();
         assert!(!page.entries.is_empty());
         assert!(page.entries.len() < 64);
-        assert!(page.entries.len() * bytes.len() <= MAX_ENTRY_PAGE_BYTES);
+
         observed.extend(page.entries.into_iter().map(|header| header.id));
         let Some(next) = page.next else { break };
         after = Some(next);

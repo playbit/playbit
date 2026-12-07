@@ -88,25 +88,13 @@ def write_template_guest(template, guest_name):
         # The installed SDK supplies native linking without the implementation crate.
         app = (guest / "src/lib.rs").read_text().removeprefix(
             '#[cfg(not(target_arch = "wasm32"))]\nextern crate playbit;\n\n')
-    elif guest_name == "todo":
-        # Existing tests retain TODO as their fixture.
+    elif guest_name == "shared-note":
         shutil.copyfile(repo / "playbit/assets/check-on.svg", template / "icon.svg")
-        app = (guest / "src/app.rs").read_text()
-        # The standalone starter keeps the strict Session selector, without the
-        # repository-only ordinary-Root regression branch or Cargo feature.
-        fixture_selector = '        #[cfg(feature = "fixture-root")]\n'
-        session_selector = '        #[cfg(not(feature = "fixture-root"))]\n'
-        if app.count(fixture_selector) != 1 or app.count(session_selector) != 1:
-            raise ValueError("expected one explicit TODO fixture/default scope selector")
-        before, _, selectors = app.partition(fixture_selector)
-        _, _, after = selectors.partition(session_selector)
-        if not after:
-            raise ValueError("TODO default scope selector must follow its fixture selector")
-        app = before + after
-        app = app.replace("pub struct App {", "struct App {")
-        app += ('\n#[allow(unsafe_code)]\n#[unsafe(no_mangle)]\n'
-                'pub fn playbit_app() -> playbit_api::App {\n'
-                '    playbit_api::app(App::new(), App::turn, true)\n}\n')
+        shutil.copyfile(guest / "src/app.rs", template / "src/note.rs")
+        app = ('mod note;\nuse playbit_api::context::VolumeRole;\n'
+               'const VOLUME_ROLE: VolumeRole = VolumeRole::Session;\n'
+               '#[allow(unsafe_code)]\n#[unsafe(no_mangle)]\n'
+               'pub fn playbit_app() -> playbit_api::App { note::registration() }\n')
     else:
         raise ValueError(f"unsupported template guest: {guest_name}")
     (template / "src/app.rs").write_text(app)
@@ -114,8 +102,8 @@ def write_template_guest(template, guest_name):
         shutil.copyfile(guest / name, template / name)
 
 
-def stage_todo_fixture(app, destination):
-    # Give init its own TODO template while retaining the packaged SDK and engine.
+def stage_note_fixture(app, destination):
+    # Give init its own Shared Note template while retaining the packaged SDK and engine.
     contents = destination / "Contents"
     (contents / "MacOS").mkdir(parents=True)
     shutil.copy2(app / "Contents/MacOS/pb", contents / "MacOS/pb")
@@ -128,11 +116,11 @@ def stage_todo_fixture(app, destination):
     shutil.copytree(app / "Contents/Resources/project-template", template,
                     ignore=shutil.ignore_patterns("src", "icon.png"))
     (template / "src").mkdir()
-    write_template_guest(template, "todo")
+    write_template_guest(template, "shared-note")
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--todo-fixture":
-        stage_todo_fixture(Path(sys.argv[2]), Path(sys.argv[3]))
+    if sys.argv[1] == "--note-fixture":
+        stage_note_fixture(Path(sys.argv[2]), Path(sys.argv[3]))
     else:
         stage(Path(sys.argv[1]), sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "little-list")

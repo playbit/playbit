@@ -28,6 +28,15 @@ pub(super) struct Readiness {
 const _: () = assert!(std::mem::size_of::<Option<Readiness>>() * SCOPE_LIMIT <= 128 * 1024);
 
 impl Entry {
+    pub(super) fn retire_readiness(&mut self) {
+        // A capture running on its own retry keeps the attempt and its budget.
+        // An independent replacement takes ownership from a queued retry.
+        if self.readiness.is_some_and(|retry| !matches!(retry.state, State::Running)) {
+            self.readiness = None;
+            self.recovery_attempted = false;
+        }
+    }
+
     fn recovery_boundary(&self) -> Option<Boundary> {
         if !self.recovery_attempted {
             return None;
@@ -44,6 +53,32 @@ impl Entry {
 }
 
 impl LiveReplicas {
+    /// An explicit sync can rearm exhausted work. Keep the deadline of an
+    /// active retry, including one just scheduled while restoring subscriptions.
+    pub(crate) fn reset_recovery_attempts(&mut self) {
+        if let Some(entry) = &mut self.account {
+            entry.recovery_attempted = false;
+        }
+        for index in 0..self.entries.len() {
+            let entry = &self.entries[index];
+            if let Some(retry) = entry.readiness
+                && self.readiness_current(entry, retry)
+            {
+                if matches!(retry.state, State::Exhausted) {
+                    self.entries[index].readiness = Some(Readiness {
+                        state: State::Waiting(Instant::now()),
+                        gaps: 0,
+                        scheduled: 0,
+                        ..retry
+                    });
+                }
+            } else {
+                self.entries[index].recovery_attempted = false;
+                self.entries[index].readiness = None;
+            }
+        }
+    }
+
     pub(super) fn readiness_exhausted(&self, entry: &Entry) -> bool {
         entry.readiness.is_some_and(|retry| {
             matches!(retry.state, State::Exhausted) && self.readiness_current(entry, retry)
@@ -63,14 +98,18 @@ impl LiveReplicas {
     }
 
     pub(crate) fn readiness_wake_after(&self, now: Instant) -> Option<Duration> {
+        self.next_readiness().map(|(_, after)| after.saturating_duration_since(now))
+    }
+
+    pub(crate) fn next_readiness(&self) -> Option<(ScopeKey, Instant)> {
         self.entries
             .iter()
             .filter_map(|entry| {
                 let retry = entry.readiness?;
                 let State::Waiting(after) = retry.state else { return None };
-                self.readiness_current(entry, retry).then_some(after.saturating_duration_since(now))
+                self.readiness_current(entry, retry).then_some((entry.key, after))
             })
-            .min()
+            .min_by_key(|(_, after)| *after)
     }
 
     pub(crate) fn append_readiness_recoveries(&self, scopes: &mut Vec<ScopeKey>, now: Instant) {

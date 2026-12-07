@@ -323,7 +323,7 @@ mod tests {
         let executable = source.path().join("exe");
         let mut manifest = manifest();
         let declaration = playbit::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../../../guests/todo/playbit-volumes.json"
+            "../../../../../guests/scorekeeper/playbit-volumes.json"
         ))
         .unwrap();
         fs::write(

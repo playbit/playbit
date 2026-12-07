@@ -1,11 +1,6 @@
 //! Owned data syscall inputs/results shared by local executors and engine IPC.
 //! No guest pointers, storage transactions or process ownership live here.
-#[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
-use super::QueryLimits;
-use super::{
-    AuthenticatedFieldRead, FieldChange, FileChunk, HostError, HostResult, Id, ObjectPage,
-    ObjectRecord, Schema, VolumeRights,
-};
+use super::{FileChunk, HostError, HostResult, Id, VolumeRights};
 #[path = "data_bloblog.rs"]
 #[cfg(any(target_arch = "wasm32", feature = "wasm-runtime", feature = "native-runtime"))]
 mod bloblog;
@@ -34,16 +29,10 @@ pub struct DataCall {
     pub operation: DataOperation,
 }
 
+/// Kinds 1–7 belonged to the retired object database and stay unassigned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum DataKind {
-    SchemaRead = 1,
-    SchemaEstablish = 2,
-    Create = 3,
-    Read = 4,
-    Edit = 5,
-    Query = 6,
-    AuthenticatedField = 7,
     FileRead = 8,
     FileWrite = 9,
     FileTransferStart = 10,
@@ -78,13 +67,6 @@ impl DataKind {
 
     pub fn from_raw(value: u32) -> HostResult<Self> {
         match value {
-            1 => Ok(Self::SchemaRead),
-            2 => Ok(Self::SchemaEstablish),
-            3 => Ok(Self::Create),
-            4 => Ok(Self::Read),
-            5 => Ok(Self::Edit),
-            6 => Ok(Self::Query),
-            7 => Ok(Self::AuthenticatedField),
             8 => Ok(Self::FileRead),
             9 => Ok(Self::FileWrite),
             10 => Ok(Self::FileTransferStart),
@@ -112,10 +94,7 @@ impl DataKind {
 
     pub const fn rights(self) -> VolumeRights {
         match self {
-            Self::SchemaEstablish => VolumeRights::SCHEMA,
-            Self::Create
-            | Self::Edit
-            | Self::FileWrite
+            Self::FileWrite
             | Self::FileOpenWriter
             | Self::FileClose
             | Self::FileTransferStart
@@ -130,10 +109,7 @@ impl DataKind {
     pub const fn is_mutation(self) -> bool {
         matches!(
             self,
-            Self::SchemaEstablish
-                | Self::Create
-                | Self::Edit
-                | Self::FileWrite
+            Self::FileWrite
                 | Self::FileOpenWriter
                 | Self::FileClose
                 | Self::FileTransferStart
@@ -189,56 +165,6 @@ pub enum DataOperation {
     ResolveEntry {
         name: String,
     },
-    SchemaRead {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        entry_id: [u8; 15],
-    },
-    SchemaEstablish {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        entry_id: [u8; 15],
-        schema: Schema,
-    },
-    Create {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        entry_id: [u8; 15],
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        type_id: Id,
-        fields: Vec<FieldChange>,
-    },
-    Read {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        entry_id: [u8; 15],
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        object_id: Id,
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::list"))]
-        fields: Vec<Id>,
-    },
-    Edit {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        entry_id: [u8; 15],
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        object_id: Id,
-        fields: Vec<FieldChange>,
-    },
-    Query {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        entry_id: [u8; 15],
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        type_id: Id,
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::optional"))]
-        after: Option<Id>,
-        limit: u32,
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::optional_list"))]
-        projection: Option<Vec<Id>>,
-    },
-    AuthenticatedField {
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        entry_id: [u8; 15],
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        object_id: Id,
-        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
-        field_id: Id,
-    },
     FileMetadata {
         #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
         entry_id: [u8; 15],
@@ -291,6 +217,12 @@ pub enum DataOperation {
         name: String,
         data: Vec<u8>,
     },
+    /// Tool read that can distinguish the authorized local tail while offline.
+    InspectBloblog {
+        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
+        log: [u8; 15],
+        cursor: Option<crate::store::bloblog::Cursor>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -312,19 +244,12 @@ pub enum DataResult {
     EntryResolved(
         #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))] [u8; 15],
     ),
-    Schema(Schema),
-    Created(#[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))] Id),
-    Object(ObjectRecord),
-    Edited,
-    Page(ObjectPage),
-    AuthenticatedField(Option<AuthenticatedFieldRead>),
     File(FileChunk),
     FileMetadata {
         len_bytes: u64,
         digest: [u8; 32],
     },
     Written,
-    SchemaEstablished,
     FileTransfer {
         #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
         transfer: Id,
@@ -336,6 +261,7 @@ pub enum DataResult {
     BloblogPage(crate::store::bloblog::Page),
     ChannelEvents(Vec<crate::session_channel::Event>),
     ChannelCompleted,
+    BloblogCachedEnd,
 }
 
 #[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
@@ -344,12 +270,9 @@ impl DataResult {
     /// It grants no new read access after its original authority is withdrawn.
     pub(crate) fn is_receipt(&self, expected: DataKind) -> bool {
         let returned = match self {
-            Self::Created(_) => Some(DataKind::Create),
-            Self::Edited => Some(DataKind::Edit),
             Self::KvWritten => Some(DataKind::KvPut),
             Self::KvDeleted => Some(DataKind::KvDelete),
             Self::Written => Some(DataKind::FileWrite),
-            Self::SchemaEstablished => Some(DataKind::SchemaEstablish),
             Self::FileTransfer { .. } => Some(DataKind::FileTransferStart),
             Self::FileTransferred { .. } => Some(DataKind::FileTransferChunk),
             Self::BloblogAppended(_) => Some(DataKind::BloblogAppend),
@@ -375,59 +298,20 @@ impl DataCall {
     /// Validate a retained completion against the request which admitted it.
     /// This is bounded memory work, never a new storage read or mutation.
     #[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
-    pub(crate) fn validate_result(
-        &self,
-        result: &DataResult,
-        limits: QueryLimits,
-    ) -> HostResult<()> {
-        use crate::runtime::syscall::data_validation as validate;
+    pub(crate) fn validate_result(&self, result: &DataResult) -> HostResult<()> {
         match (&self.operation, result) {
             (DataOperation::ResolveEntry { .. }, DataResult::EntryResolved(entry_id))
                 if *entry_id != [0; 15] =>
             {
                 Ok(())
             }
-            (DataOperation::SchemaRead { .. }, DataResult::Schema(schema)) => {
-                validate::schema(schema).map_err(validate::host_error)
-            }
-            (DataOperation::Create { .. }, DataResult::Created(id)) if *id != [0; 16] => Ok(()),
-            (DataOperation::Read { object_id, fields, .. }, DataResult::Object(object)) => {
-                if object.id != *object_id
-                    || object.fields.iter().any(|field| !fields.contains(&field.field_id))
-                {
-                    return Err(HostError::Internal);
-                }
-                validate::changes(&object.fields).map_err(validate::host_error).map(|_| ())
-            }
-            (
-                DataOperation::Query { type_id, after, limit, projection, .. },
-                DataResult::Page(page),
-            ) => validate::query_page(
-                page,
-                *type_id,
-                *after,
-                *limit,
-                projection.as_deref(),
-                limits.value_bytes,
-            ),
-            (
-                DataOperation::AuthenticatedField { entry_id, object_id, field_id },
-                DataResult::AuthenticatedField(field),
-            ) => crate::runtime::syscall::authenticated_field::validate_record(
-                super::EntryAddress { volume_id: self.volume, entry_id: *entry_id },
-                *object_id,
-                *field_id,
-                field.as_ref(),
-            ),
             (DataOperation::FileRead { offset, limit, .. }, DataResult::File(file)) => {
                 if !file_chunk_fits(file.total_bytes, *offset, *limit, file.bytes.len()) {
                     return Err(HostError::Internal);
                 }
                 Ok(())
             }
-            (DataOperation::SchemaEstablish { .. }, DataResult::SchemaEstablished)
-            | (DataOperation::Edit { .. }, DataResult::Edited)
-            | (DataOperation::FileWrite { .. }, DataResult::Written) => Ok(()),
+            (DataOperation::FileWrite { .. }, DataResult::Written) => Ok(()),
             (
                 DataOperation::KvKeys { .. }
                 | DataOperation::KvRead { .. }
@@ -435,9 +319,12 @@ impl DataCall {
                 | DataOperation::KvDelete { .. },
                 _,
             ) => self.validate_kv_result(result),
-            (DataOperation::BloblogAppend { .. } | DataOperation::BloblogRead { .. }, _) => {
-                self.validate_bloblog_result(result)
-            }
+            (
+                DataOperation::BloblogAppend { .. }
+                | DataOperation::BloblogRead { .. }
+                | DataOperation::InspectBloblog { .. },
+                _,
+            ) => self.validate_bloblog_result(result),
             _ => self.validate_file_channel_result(result),
         }
     }
@@ -473,8 +360,7 @@ impl DataCall {
     /// A lost reply does not authorize repeating this call.
     #[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
     pub fn execute(self, host: &mut dyn super::Host) -> HostResult<DataResult> {
-        let limits = host.query_limits();
-        self.operation.validate(limits)?;
+        self.operation.validate()?;
         let volume = self.volume;
         let result = match &self.operation {
             DataOperation::KvKeys { .. }
@@ -483,35 +369,6 @@ impl DataCall {
             | DataOperation::KvDelete { .. } => self.execute_kv(host)?,
             DataOperation::ResolveEntry { name } => {
                 DataResult::EntryResolved(host.resolve_entry(volume, name)?)
-            }
-            DataOperation::SchemaRead { .. } | DataOperation::SchemaEstablish { .. } => {
-                self.execute_schema(host)?
-            }
-            DataOperation::Create { entry_id, type_id, fields } => DataResult::Created(
-                host.create_object(address(volume, *entry_id), *type_id, fields)?,
-            ),
-            DataOperation::Read { entry_id, object_id, fields } => DataResult::Object(
-                host.read_object(address(volume, *entry_id), *object_id, fields)?,
-            ),
-            DataOperation::Edit { entry_id, object_id, fields } => {
-                host.edit_fields(address(volume, *entry_id), *object_id, fields)?;
-                DataResult::Edited
-            }
-            DataOperation::Query { entry_id, type_id, after, limit, projection } => {
-                DataResult::Page(host.query_objects(
-                    address(volume, *entry_id),
-                    *type_id,
-                    *after,
-                    *limit,
-                    projection.as_deref(),
-                )?)
-            }
-            DataOperation::AuthenticatedField { entry_id, object_id, field_id } => {
-                DataResult::AuthenticatedField(host.read_authenticated_field(
-                    address(volume, *entry_id),
-                    *object_id,
-                    *field_id,
-                )?)
             }
             DataOperation::FileMetadata { entry_id } => {
                 let (len_bytes, digest) = host.file_metadata(address(volume, *entry_id))?;
@@ -526,7 +383,8 @@ impl DataCall {
             }
             DataOperation::FileTransferStart { .. }
             | DataOperation::FileTransferChunk { .. }
-            | DataOperation::FileTransferCommit { .. } => return Err(HostError::Unsupported),
+            | DataOperation::FileTransferCommit { .. }
+            | DataOperation::InspectBloblog { .. } => return Err(HostError::Unsupported),
             DataOperation::ChannelEvents { .. } | DataOperation::ChannelCommand { .. } => {
                 return Err(HostError::Unsupported);
             }
@@ -537,22 +395,8 @@ impl DataCall {
                 DataResult::BloblogPage(host.bloblog_read(address(volume, *log), cursor.as_ref())?)
             }
         };
-        self.validate_result(&result, limits)?;
+        self.validate_result(&result)?;
         Ok(result)
-    }
-
-    #[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
-    fn execute_schema(&self, host: &mut dyn super::Host) -> HostResult<DataResult> {
-        match &self.operation {
-            DataOperation::SchemaRead { entry_id } => {
-                Ok(DataResult::Schema(host.schema(address(self.volume, *entry_id))?))
-            }
-            DataOperation::SchemaEstablish { entry_id, schema } => {
-                host.establish_schema(address(self.volume, *entry_id), schema)?;
-                Ok(DataResult::SchemaEstablished)
-            }
-            _ => Err(HostError::Internal),
-        }
     }
 }
 
@@ -568,18 +412,13 @@ impl DataOperation {
             | Self::KvRead { entry_id, .. }
             | Self::KvPut { entry_id, .. }
             | Self::KvDelete { entry_id, .. }
-            | Self::SchemaRead { entry_id }
-            | Self::SchemaEstablish { entry_id, .. }
-            | Self::Create { entry_id, .. }
-            | Self::Read { entry_id, .. }
-            | Self::Edit { entry_id, .. }
-            | Self::Query { entry_id, .. }
-            | Self::AuthenticatedField { entry_id, .. }
             | Self::FileMetadata { entry_id }
             | Self::FileRead { entry_id, .. }
             | Self::FileWrite { entry_id, .. }
             | Self::FileTransferStart { entry_id, .. } => Some(*entry_id),
-            Self::BloblogAppend { log, .. } | Self::BloblogRead { log, .. } => Some(*log),
+            Self::BloblogAppend { log, .. }
+            | Self::BloblogRead { log, .. }
+            | Self::InspectBloblog { log, .. } => Some(*log),
             _ => None,
         }
     }
@@ -591,13 +430,6 @@ impl DataOperation {
             Self::KvPut { .. } => DataKind::KvPut,
             Self::KvDelete { .. } => DataKind::KvDelete,
             Self::ResolveEntry { .. } => DataKind::ResolveEntry,
-            Self::SchemaRead { .. } => DataKind::SchemaRead,
-            Self::SchemaEstablish { .. } => DataKind::SchemaEstablish,
-            Self::Create { .. } => DataKind::Create,
-            Self::Read { .. } => DataKind::Read,
-            Self::Edit { .. } => DataKind::Edit,
-            Self::Query { .. } => DataKind::Query,
-            Self::AuthenticatedField { .. } => DataKind::AuthenticatedField,
             Self::FileMetadata { .. } => DataKind::FileMetadata,
             Self::FileRead { .. } => DataKind::FileRead,
             Self::FileWrite { .. } => DataKind::FileWrite,
@@ -605,7 +437,7 @@ impl DataOperation {
             Self::FileTransferChunk { .. } => DataKind::FileTransferChunk,
             Self::FileTransferCommit { .. } => DataKind::FileTransferCommit,
             Self::BloblogAppend { .. } => DataKind::BloblogAppend,
-            Self::BloblogRead { .. } => DataKind::BloblogRead,
+            Self::BloblogRead { .. } | Self::InspectBloblog { .. } => DataKind::BloblogRead,
             Self::ChannelEvents { .. } => DataKind::ChannelEvents,
             Self::ChannelCommand { .. } => DataKind::ChannelCommand,
         }
@@ -621,7 +453,8 @@ impl DataOperation {
         match self {
             Self::FileTransferStart { .. }
             | Self::FileTransferChunk { .. }
-            | Self::FileTransferCommit { .. } => true,
+            | Self::FileTransferCommit { .. }
+            | Self::InspectBloblog { .. } => true,
             Self::ChannelEvents { .. } | Self::ChannelCommand { .. } => false,
             _ => false,
         }
@@ -635,9 +468,7 @@ impl DataOperation {
     /// Authorization is separate: the service must resolve the bound context
     /// and recheck current authority before execution and result delivery.
     #[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
-    pub(crate) fn validate(&self, limits: QueryLimits) -> HostResult<()> {
-        use crate::runtime::syscall::data_validation;
-        limits.validate()?;
+    pub(crate) fn validate(&self) -> HostResult<()> {
         if self.entry_id() == Some([0; 15]) {
             return Err(HostError::InvalidArgument);
         }
@@ -649,38 +480,10 @@ impl DataOperation {
             Self::ResolveEntry { name } => crate::store::volume_index::validate_name(name)
                 .map(|_| ())
                 .map_err(|_| HostError::InvalidArgument),
-            Self::SchemaRead { .. } | Self::FileMetadata { .. } => Ok(()),
-            Self::AuthenticatedField { object_id, field_id, .. } => {
-                if *object_id == [0; 16] || *field_id == [0; 16] {
-                    return Err(HostError::InvalidArgument);
-                }
-                Ok(())
-            }
+            Self::FileMetadata { .. } => Ok(()),
             Self::ChannelEvents { .. } => Ok(()),
             Self::ChannelCommand { name, data, action, .. } => {
                 crate::session_channel::validate_command(name, *action, data.len())
-            }
-            Self::SchemaEstablish { schema, .. } => data_validation::schema(schema),
-            Self::Create { fields, .. } => data_validation::changes(fields).map(|_| ()),
-            Self::Read { fields, .. } => data_validation::ids(fields),
-            Self::Edit { fields, .. } => {
-                data_validation::changes(fields)?;
-                if fields.is_empty() {
-                    return Err(HostError::InvalidArgument);
-                }
-                Ok(())
-            }
-            Self::Query { limit, projection, .. } => {
-                if *limit == 0 {
-                    return Err(HostError::InvalidArgument);
-                }
-                if *limit > limits.records {
-                    return Err(HostError::LimitExceeded);
-                }
-                if let Some(fields) = projection {
-                    data_validation::ids(fields)?;
-                }
-                Ok(())
             }
             Self::FileRead { .. }
             | Self::FileWrite { .. }
@@ -690,7 +493,7 @@ impl DataOperation {
             Self::BloblogAppend { blobs, .. } => {
                 playbit_api::abi::bloblog::validate_lengths(blobs.iter().map(Vec::len))
             }
-            Self::BloblogRead { cursor, .. } => {
+            Self::BloblogRead { cursor, .. } | Self::InspectBloblog { cursor, .. } => {
                 if let Some(cursor) = cursor {
                     crate::store::bloblog::Cursor::validate(cursor.as_str())
                         .map_err(|_| HostError::InvalidArgument)?;

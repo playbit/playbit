@@ -216,6 +216,7 @@ mod native {
             context: Context,
             volume: Id,
             root: (bool, Id, crate::engine::blob::BlobTransport),
+            placement: Arc<Managed>,
         ) -> HostResult<Work> {
             let (write, epoch, transport) = root;
             let authority = self
@@ -245,7 +246,7 @@ mod native {
                         session: Some(instance.session.clone()),
                         transport,
                         authority,
-                        placement: executor::PlacementSource::Managed(self.placement.clone()),
+                        placement: executor::PlacementSource::Managed(placement),
                     },
                 )?,
             ))
@@ -260,6 +261,8 @@ mod native {
     struct Binding {
         instance: super::super::session_instance::SessionInstance,
         session: crate::store::Session,
+        store: Arc<crate::store::LocalStore>,
+        checked_revision: Option<(Id, u64)>,
     }
     pub(crate) struct State {
         executor: executor::Executor,
@@ -269,7 +272,6 @@ mod native {
         bundles: BTreeMap<Id, Arc<executor::Bundle>>,
         grants: BTreeMap<(Id, GrantKey), Arc<Authority>>,
         bindings: BTreeMap<Id, Binding>,
-        checked_revision: Option<(Id, u64)>,
         #[cfg(test)]
         pub(crate) volume_grant_checks: usize,
     }
@@ -280,6 +282,7 @@ mod native {
         ) -> std::io::Result<Self> {
             let private = Arc::new(PrivateObjects::default());
             super::super::compiled_cache::protect(&profile, &private)?;
+            private.protect(Arc::new(super::super::incognito::directory(&profile)?))?;
             let placement = Arc::new(Managed::new(profile, private.clone()));
             Ok(Self {
                 executor: executor::Executor::new(move || wake.notify())?,
@@ -289,7 +292,6 @@ mod native {
                 bundles: BTreeMap::new(),
                 grants: BTreeMap::new(),
                 bindings: BTreeMap::new(),
-                checked_revision: None,
                 #[cfg(test)]
                 volume_grant_checks: 0,
             })
@@ -391,7 +393,13 @@ mod native {
                 .as_ref()
                 .and_then(|files| files.bindings.get(&context.handle))
                 .map(|binding| &binding.session);
-            authorize_request(&self.services.store, &instance, &request, cleanup, retained)?;
+            let services = self.instance_services(&instance).map_err(|_| Error::StaleHandle)?;
+            let store = services.store.clone();
+            let private_io = services.private_io.clone();
+            if private_io.is_some() && matches!(request, Request::HostRoot { .. }) {
+                return Err(Error::AccessDenied);
+            }
+            authorize_request(&store, &instance, &request, cleanup, retained)?;
             if self.file_service.is_none() {
                 if cleanup {
                     return Err(Error::StaleHandle);
@@ -413,7 +421,9 @@ mod native {
                 Some((
                     root.rights.contains(crate::runtime::host::VolumeRights::WRITE),
                     Id::from_bytes(root.source_epoch),
-                    self.network.blobs.clone(),
+                    private_io
+                        .as_ref()
+                        .map_or_else(|| self.network.blobs.clone(), |(blobs, _)| blobs.clone()),
                 ))
             } else {
                 None
@@ -424,11 +434,20 @@ mod native {
                 return Err(Error::LimitExceeded);
             }
             state.sequences.entry(context.handle).or_default().admit(operation)?;
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                state.bindings.entry(context.handle)
-            {
-                let session = instance_session(&self.services.store, &instance)?;
-                entry.insert(Binding { instance: instance.clone(), session });
+            match state.bindings.entry(context.handle) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let session = instance_session(&store, &instance)?;
+                    entry.insert(Binding {
+                        instance: instance.clone(),
+                        session,
+                        store: store.clone(),
+                        checked_revision: None,
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) if private_io.is_some() => {
+                    entry.get_mut().instance.extra_volumes.clone_from(&instance.extra_volumes);
+                }
+                _ => {}
             }
             let kind = request.kind();
             let inner = match request {
@@ -438,7 +457,10 @@ mod native {
                         .entry(context.handle)
                         .or_insert_with(|| {
                             Arc::new(executor::Bundle::new(
-                                self.services.path.join(crate::paths::BUILDS).join(&instance.build),
+                                store
+                                    .profile_path()
+                                    .join(crate::paths::BUILDS)
+                                    .join(&instance.build),
                                 instance.build.clone(),
                             ))
                         })
@@ -456,11 +478,12 @@ mod native {
                 }
                 Request::HostRoot { mount } => state.open_host(context, &instance, mount)?,
                 Request::VolumeRoot { volume } => state.open_volume(
-                    &self.services.store,
+                    &store,
                     &instance,
                     context,
                     volume,
                     volume_root.expect("volume root was authorized"),
+                    private_io.map_or_else(|| state.placement.clone(), |(_, placement)| placement),
                 )?,
                 Request::Operation(call) if matches!(call.action, crate::runtime::host::files::Action::Close { flags } if flags == playbit_api::abi::files::FILE_CLOSE_DISCARD) => {
                     Work::Retirement(state.executor.discard(context.handle, call.file)?)
@@ -474,105 +497,69 @@ mod native {
             };
             Ok(Ticket { context, operation, kind, inner })
         }
-        /// Revalidate after observed authority changes. Object database and
+        /// Revalidate after observed authority changes. Key-value store and
         /// bloblog payload edits cannot change binding authority; index,
         /// revocation and local policy changes still require a fresh check.
         pub(crate) fn maintain_files(&mut self) -> HostResult<()> {
-            let Some(files) = self.file_service.as_ref() else { return Ok(()) };
-            let revision = self.services.store.delivery_revision();
-            let checks = if revision.is_none() || revision != files.checked_revision {
-                files
-                    .bindings
-                    .iter()
-                    .map(|(handle, binding)| {
-                        let scope = match super::super::service_call::instance_delivery_volumes(
-                            &self.services.store,
-                            &binding.instance,
-                        ) {
-                            Ok(scope) => scope,
-                            Err(_) => return (*handle, Err(Error::AccessDenied)),
-                        };
-                        let (scope_revision, changed) = self
-                            .services
-                            .store
-                            .delivery_snapshot_revision(files.checked_revision, &scope);
-                        if scope_revision.is_some() && changed.is_none() {
-                            return (*handle, Ok(()));
-                        }
-                        let result = scope_revision
-                            .ok_or(Error::Unavailable)
-                            .and_then(|_| instance_session(&self.services.store, &binding.instance))
-                            .and_then(|session| {
-                                check_grant(
-                                    &self.services.store,
-                                    &binding.instance,
-                                    &session,
-                                    Some(&binding.session),
-                                )
-                            });
-                        (*handle, result)
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let files = self.file_service.as_mut().expect("checked file service");
-            for (owner, result) in checks {
-                if result.is_err() {
-                    // Explicit authority loss differs from a build reload or
-                    // owner exit. Accepted closes retain truthful outcomes.
-                    for ((handle, _), grant) in &files.grants {
-                        if *handle == owner {
-                            grant.revoke().map_err(|_| Error::Internal)?;
-                        }
-                    }
+            let Some(files) = self.file_service.as_mut() else { return Ok(()) };
+            for (handle, binding) in &mut files.bindings {
+                let store = &binding.store;
+                let revision = store.delivery_revision();
+                let previous = binding.checked_revision;
+                if revision.is_some() && previous == revision {
+                    continue;
                 }
-            }
-            if revision.is_none() || revision != files.checked_revision {
-                for ((owner, key), authority) in &files.grants {
+                binding.checked_revision = revision;
+                let authorized = || -> HostResult<()> {
+                    let scope = super::super::service_call::instance_delivery_volumes(
+                        store,
+                        &binding.instance,
+                    )
+                    .map_err(|_| Error::AccessDenied)?;
+                    let (current, changed) = store.delivery_snapshot_revision(previous, &scope);
+                    current.ok_or(Error::Unavailable)?;
+                    if changed.is_some() {
+                        let session = instance_session(store, &binding.instance)?;
+                        check_grant(store, &binding.instance, &session, Some(&binding.session))?;
+                    }
+                    Ok(())
+                };
+                let admitted = authorized().is_ok();
+                for ((owner, key), authority) in
+                    files.grants.range((*handle, GrantKey::Host(Id::from_bytes([0; 16])))..)
+                {
+                    if owner != handle {
+                        break;
+                    }
+                    if !admitted {
+                        authority.revoke().map_err(|_| Error::Internal)?;
+                        continue;
+                    }
                     let GrantKey::Volume(volume, write, epoch) = key else { continue };
-                    let binding = files.bindings.get(owner).ok_or(Error::Internal)?;
-                    // The owner pass already validates this exact root binding
-                    // and revokes every owner grant on failure. Other volumes
-                    // have additional dependencies and need their own check.
                     if *volume == binding.instance.root
-                        && !self
-                            .services
-                            .store
+                        && !store
                             .has_automatic_scopes(&binding.instance.session)
                             .map_err(|_| Error::AccessDenied)?
                     {
                         continue;
                     }
-                    // Unrelated commits and backing-content edits cannot change
-                    // this grant. Missing history and global policy changes recheck;
-                    // a closed feed fails closed even after a live outer read.
-                    let replica = self
-                        .services
-                        .store
-                        .session(&binding.instance.session)
-                        .map_err(|_| Error::AccessDenied)?
-                        .replica_volume();
-                    let (scope_revision, changed) = self
-                        .services
-                        .store
-                        .delivery_snapshot_revision(files.checked_revision, &[replica, *volume]);
-                    if scope_revision.is_some() && changed.is_none() {
+                    let replica = binding.session.replica_volume();
+                    let (current, changed) =
+                        store.delivery_snapshot_revision(previous, &[replica, *volume]);
+                    if current.is_some() && changed.is_none() {
                         continue;
                     }
                     #[cfg(test)]
                     {
                         files.volume_grant_checks += 1;
                     }
-                    let result = scope_revision.ok_or(Error::Unavailable).and_then(|_| {
-                        check_volume_grant(&self.services.store, binding, *volume, *write, *epoch)
-                    });
-                    if result.is_err() {
+                    if current.is_none()
+                        || check_volume_grant(store, binding, *volume, *write, *epoch).is_err()
+                    {
                         authority.revoke().map_err(|_| Error::Internal)?;
                     }
                 }
             }
-            files.checked_revision = revision;
             files.maintain(&self.session_instances)
         }
         pub(crate) fn reconcile_host_mounts(&mut self, instance: Id) -> HostResult<()> {
@@ -608,15 +595,12 @@ mod native {
             &instance.build,
         );
         let current = instance_session(store, instance)?;
-        let automatic = store
-            .automatic_volume_addresses(&current)
-            .map_err(|_| Error::AccessDenied)?
-            .and_then(|addresses| addresses.into_iter().find(|address| address.volume == volume));
-        if let Some(address) = automatic {
+        let scopes = store.guest_scopes(&current).map_err(|_| Error::AccessDenied)?;
+        if let Some(address) = scopes.address(volume) {
             store
                 .admit_file_binding(&access, &binding.session, instance.root)
                 .map_err(|_| Error::AccessDenied)?;
-            let write_now = automatic_file_write(
+            let (write_now, expected) = automatic_file_grant(
                 store,
                 &access,
                 &binding.session,
@@ -624,7 +608,7 @@ mod native {
                 volume,
                 address.overridden,
             )?;
-            if epoch != Id::from_bytes([0; 16]) || write_now != write {
+            if epoch != expected || write_now != write {
                 return Err(Error::AccessDenied);
             }
             // The File worker owns first materialization. Its pending root has
@@ -662,31 +646,42 @@ mod native {
         }
         Ok(())
     }
-    fn automatic_file_write(
+    fn automatic_file_grant(
         store: &crate::store::LocalStore,
         access: &crate::store::Access,
         retained: &crate::store::Session,
         role: crate::package::AutomaticVolumeRole,
         volume: Id,
         overridden: bool,
-    ) -> HostResult<bool> {
+    ) -> HostResult<(bool, Id)> {
         let account = store.account().id;
+        let zero = Id::from_bytes([0; 16]);
         if overridden {
             use crate::store::object_contract::{Permission, Principal};
             let policy = store
                 .file_binding_policy(access, retained, volume)
                 .map_err(|_| Error::AccessDenied)?;
-            return Ok(policy.volume().owner == account
+            let write = policy.volume().owner == account
                 || policy
                     .default_permissions()
-                    .permits(Some(Principal::Human(account)), Permission::Write));
+                    .permits(Some(Principal::Human(account)), Permission::Write);
+            return Ok((write, zero));
         }
         if role != crate::package::AutomaticVolumeRole::Root {
-            return Ok(true);
+            return Ok((true, zero));
         }
         match store.volume(volume) {
-            Ok(volume) => Ok(volume.owner == account),
-            Err(crate::store::Error::NotFound(_)) => Ok(retained.app.publisher == account),
+            Ok(volume) => {
+                // A changed epoch retires cached roots. File workers check the data policy
+                // and the retained epoch together under the source authority gate.
+                let epoch = if store.is_incognito() {
+                    store.incognito_world_file_epoch(retained).map_err(|_| Error::AccessDenied)?
+                } else {
+                    zero
+                };
+                Ok((volume.owner == account, epoch))
+            }
+            Err(crate::store::Error::NotFound(_)) => Ok((retained.app.publisher == account, zero)),
             Err(_) => Err(Error::AccessDenied),
         }
     }

@@ -8,37 +8,6 @@ pub const LIMIT: usize = super::codec::MAX_MESSAGE;
 
 struct Budget(usize);
 impl Budget {
-    fn data_values(
-        &mut self,
-        values: &rkyv::vec::ArchivedVec<crate::runtime::host::ArchivedValue>,
-    ) -> Result<()> {
-        use crate::runtime::host::{ArchivedValue as V, Value};
-        self.array::<Value>(values.len())?;
-        for value in values.iter() {
-            match value {
-                V::Text(text) => self.add(text.len())?,
-                V::Bytes(bytes) => self.add(bytes.len())?,
-                V::Boolean(_)
-                | V::Integer(_)
-                | V::Float(_)
-                | V::Reference { .. }
-                | V::File { .. } => {}
-            }
-        }
-        Ok(())
-    }
-    fn data_fields(
-        &mut self,
-        fields: &rkyv::vec::ArchivedVec<crate::runtime::host::ArchivedFieldChange>,
-    ) -> Result<()> {
-        self.array::<crate::runtime::host::FieldChange>(fields.len())?;
-        for field in fields.iter() {
-            if let Some(values) = field.values.as_ref() {
-                self.data_values(values)?;
-            }
-        }
-        Ok(())
-    }
     fn data(&mut self, call: &crate::runtime::host::ArchivedDataCall) -> Result<()> {
         use crate::runtime::host::{self as h, ArchivedDataOperation as O};
         self.add(std::mem::size_of::<h::DataCall>())?;
@@ -54,30 +23,11 @@ impl Budget {
                 self.add(value.len())?;
             }
             O::ResolveEntry { name } => self.add(name.len())?,
-            O::SchemaRead { .. }
-            | O::FileMetadata { .. }
+            O::FileMetadata { .. }
             | O::ChannelEvents { .. }
-            | O::AuthenticatedField { .. }
             | O::FileRead { .. }
             | O::FileTransferStart { .. }
             | O::FileTransferCommit { .. } => {}
-            O::SchemaEstablish { schema, .. } => {
-                self.array::<h::TypeDeclaration>(schema.types.len())?;
-                for ty in schema.types.iter() {
-                    self.add(ty.name.len())?;
-                    self.array::<h::FieldDeclaration>(ty.fields.len())?;
-                    for field in ty.fields.iter() {
-                        self.add(field.name.len())?;
-                    }
-                }
-            }
-            O::Create { fields, .. } | O::Edit { fields, .. } => self.data_fields(fields)?,
-            O::Read { fields, .. } => self.array::<playbit_api::abi::syscall::Id>(fields.len())?,
-            O::Query { projection, .. } => {
-                if let Some(fields) = projection.as_ref() {
-                    self.array::<playbit_api::abi::syscall::Id>(fields.len())?;
-                }
-            }
             O::FileWrite { bytes, .. }
             | O::FileTransferChunk { bytes, .. }
             | O::ChannelCommand { data: bytes, .. } => self.add(bytes.len())?,
@@ -87,7 +37,7 @@ impl Budget {
                     self.add(blob.len())?;
                 }
             }
-            O::BloblogRead { cursor, .. } => {
+            O::BloblogRead { cursor, .. } | O::InspectBloblog { cursor, .. } => {
                 if let Some(cursor) = cursor.as_ref() {
                     self.add(cursor.as_str().len())?;
                 }
@@ -106,55 +56,10 @@ impl Budget {
     fn array<T>(&mut self, count: usize) -> Result<()> {
         self.add(count.checked_mul(std::mem::size_of::<T>()).ok_or("request size overflow")?)
     }
-    fn map<K, V>(&mut self, count: usize) -> Result<()> {
-        // Rust's BTreeMap nodes have up to 11 key/value slots. Charge a full
-        // 12-slot node plus 512 bytes of links/header per entry: every allocated
-        // node contains an entry, including partially occupied internal nodes.
-        // This intentionally overcounts; no node-layout casts are involved.
-        let per_entry = std::mem::size_of::<(K, V)>()
-            .checked_mul(12)
-            .and_then(|n| n.checked_add(512))
-            .ok_or("request size overflow")?;
-        self.add(count.checked_mul(per_entry).ok_or("request size overflow")?)
-    }
     fn acl(&mut self, acl: &object::ArchivedAcl) -> Result<()> {
         self.array::<object::Grant>(acl.grants.len())?;
         for grant in acl.grants.iter() {
             self.array::<object::Permission>(grant.permissions.len())?;
-        }
-        Ok(())
-    }
-    fn draft_values(
-        &mut self,
-        values: Option<&rkyv::vec::ArchivedVec<object::ArchivedValue>>,
-        scalar: bool,
-    ) -> Result<()> {
-        if let Some(values) = values {
-            if values.len() > store::browser_drafts::MAX_VALUES {
-                return Err("Too many browser draft values".into());
-            }
-            let mut bytes = 0usize;
-            for value in values.iter() {
-                let payload = match value {
-                    object::ArchivedValue::Text(text) => {
-                        text.len().checked_mul(if scalar { 1 } else { 6 })
-                    }
-                    object::ArchivedValue::Bytes(bytes) => {
-                        bytes.len().checked_mul(if scalar { 1 } else { 4 })
-                    }
-                    object::ArchivedValue::File { .. } => Some(if scalar { 31 } else { 128 }),
-                    object::ArchivedValue::Reference { .. } => Some(if scalar { 47 } else { 192 }),
-                    object::ArchivedValue::Boolean(_) => Some(if scalar { 1 } else { 32 }),
-                    _ => Some(if scalar { 8 } else { 32 }),
-                }
-                .ok_or("Browser draft value size overflow")?;
-                bytes = bytes
-                    .checked_add(payload)
-                    .and_then(|bytes| bytes.checked_add(if scalar { 0 } else { 32 }))
-                    .filter(|bytes| *bytes <= store::browser_drafts::MAX_FIELD_TEXT)
-                    .ok_or("Browser draft value payload exceeds its bound")?;
-            }
-            self.values(values)?;
         }
         Ok(())
     }
@@ -173,7 +78,6 @@ impl Budget {
         match &draft.body {
             Body::Kv(value) => self.draft_kv(value),
             Body::Permissions(value) => self.draft_permissions(value),
-            Body::Record(value) => self.draft_record(value),
         }
     }
     fn draft_kv(&mut self, value: &drafts::ArchivedKvDraft) -> Result<()> {
@@ -210,57 +114,6 @@ impl Budget {
         }
         for acl in [value.base_retained.as_ref(), value.retained.as_ref()].into_iter().flatten() {
             self.draft_acl(acl)?;
-        }
-        Ok(())
-    }
-    fn draft_record(&mut self, value: &drafts::ArchivedRecordDraft) -> Result<()> {
-        if value.fields.len() > drafts::MAX_RECORD_FIELDS
-            || value.values.len() > drafts::MAX_RECORD_FIELDS
-        {
-            return Err("Too many browser draft fields".into());
-        }
-        self.array::<drafts::RecordFieldDraft>(value.fields.len())?;
-        for field in value.fields.iter() {
-            if field.text.len() > drafts::MAX_FIELD_TEXT {
-                return Err("Browser draft field exceeds its bound".into());
-            }
-            self.add(field.text.len())?;
-            self.draft_values(field.base_values.as_ref(), true)?;
-        }
-        self.array::<drafts::RecordValuesDraft>(value.values.len())?;
-        for values in value.values.iter() {
-            if values.input.len() > drafts::MAX_FIELD_TEXT {
-                return Err("Browser draft input exceeds its bound".into());
-            }
-            self.add(values.input.len())?;
-            self.draft_values(values.base_values.as_ref(), false)?;
-            self.draft_values(values.values.as_ref(), false)?;
-        }
-        Ok(())
-    }
-    fn schema(&mut self, schema: &object::ArchivedSchema) -> Result<()> {
-        self.map::<store::Id, object::TypeDeclaration>(schema.types.len())?;
-        for (_, ty) in schema.types.iter() {
-            self.add(ty.name.len())?;
-            self.map::<store::Id, object::FieldDeclaration>(ty.fields.len())?;
-            for (_, field) in ty.fields.iter() {
-                self.add(field.name.len())?;
-            }
-        }
-        Ok(())
-    }
-    fn values(&mut self, values: &rkyv::vec::ArchivedVec<object::ArchivedValue>) -> Result<()> {
-        self.array::<object::Value>(values.len())?;
-        for value in values.iter() {
-            match value {
-                object::ArchivedValue::Text(value) => self.add(value.len())?,
-                object::ArchivedValue::Bytes(value) => self.add(value.len())?,
-                object::ArchivedValue::Float(_)
-                | object::ArchivedValue::Boolean(_)
-                | object::ArchivedValue::Integer(_)
-                | object::ArchivedValue::File { .. }
-                | object::ArchivedValue::Reference { .. } => {}
-            }
         }
         Ok(())
     }
@@ -304,25 +157,10 @@ impl Budget {
     fn database(
         &mut self,
         name: &str,
-        kind: &store::volume_index::ArchivedEntryKind,
+        _kind: &store::volume_index::ArchivedEntryKind,
     ) -> Result<()> {
         self.add(name.len())?;
         self.array::<store::volume_index::EntryKind>(1)?;
-        if let store::volume_index::ArchivedEntryKind::ObjectDb { schema } = kind {
-            self.schema(schema)?;
-        }
-        Ok(())
-    }
-    fn fields(
-        &mut self,
-        fields: &rkyv::Archived<std::collections::BTreeMap<store::Id, Option<Vec<object::Value>>>>,
-    ) -> Result<()> {
-        self.map::<store::Id, Option<Vec<object::Value>>>(fields.len())?;
-        for (_, values) in fields.iter() {
-            if let Some(values) = values.as_ref() {
-                self.values(values)?;
-            }
-        }
         Ok(())
     }
     fn initialization(
@@ -341,20 +179,6 @@ impl Budget {
         self.array::<store::InitialDatabase>(declaration.databases.len())?;
         for database in declaration.databases.iter() {
             self.add(database.name.len())?;
-            if let store::initialization::ArchivedInitialDatabaseKind::ObjectDb {
-                schema,
-                objects,
-            } = &database.kind
-            {
-                self.schema(schema)?;
-                self.array::<store::InitialObject>(objects.len())?;
-                for object in objects.iter() {
-                    self.map::<store::Id, Vec<object::Value>>(object.fields.len())?;
-                    for (_, values) in object.fields.iter() {
-                        self.values(values)?;
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -382,12 +206,6 @@ pub fn required(request: &R) -> Result<usize> {
         | R::FileCreate { session, .. }
         | R::FileCreateIn { session, .. }
         | R::PayloadSize { session, .. }
-        | R::Schema { session, .. }
-        | R::CreateObject { session, .. }
-        | R::ReadObject { session, .. }
-        | R::EditObject { session, .. }
-        | R::RemoveObject { session, .. }
-        | R::Objects { session, .. }
         | R::RenameEntryComponent { session, .. }
         | R::KvRename { session, .. }
             if session.is_some() =>
@@ -468,6 +286,21 @@ pub fn required(request: &R) -> Result<usize> {
             }
             b.add(name.len())?;
         }
+        R::StartIncognito { selector, grants, .. } => {
+            use super::super::incognito::ArchivedSelection;
+            if grants.len() >= playbit_api::abi::syscall::MAX_VOLUMES {
+                return Err("Too many incognito volume grants".into());
+            }
+            b.array::<store::PersonalVolumeGrant>(grants.len())?;
+            b.add(std::mem::size_of::<super::super::incognito::Selection>())?;
+            b.add(match selector.as_ref() {
+                ArchivedSelection::Bundle(path) => path.len(),
+                ArchivedSelection::Build(build) => build.len(),
+                ArchivedSelection::App(app) => app.app_id.len(),
+            })?;
+        }
+        R::IncognitoInstance { .. } | R::WaitIncognitoEnd { .. } => {}
+        R::UpdateIncognito { bundle, .. } => b.add(bundle.len())?,
         R::PrepareApp { bundle: bytes }
         | R::SignPackage { bundle: bytes }
         | R::AuthenticatePackage { bundle: bytes }
@@ -525,8 +358,6 @@ pub fn required(request: &R) -> Result<usize> {
             b.payloads(&[name.len(), path.len()])?;
         }
         R::FileRead { session, path, .. } => b.file_read(session, path)?,
-        R::Schema { schema, .. } => b.schema(schema)?,
-        R::CreateObject { fields, .. } | R::EditObject { fields, .. } => b.fields(fields)?,
         R::PublishApp { bundle, notes, .. } => b.payloads(&[bundle.len(), notes.len()])?,
         R::SetAppBuildNotes { app, build, notes } => {
             if !crate::package::valid_app_id(app.app_id.as_str())
@@ -575,10 +406,10 @@ pub fn required(request: &R) -> Result<usize> {
         | R::InstanceLaunchFailed { .. } | R::InstanceChannelsAck { .. } | R::InstanceChannelsClose { .. } | R::InstanceEvents { .. } | R::ToolContextClose { .. }
         | R::ToolContextOpen { scope: crate::engine::service_call::ArchivedToolScope::Account }
         | R::ToolContextOpen { scope: crate::engine::service_call::ArchivedToolScope::Volume(_) | crate::engine::service_call::ArchivedToolScope::BrowserVolume(_) }
-        | R::DecideVolumeInvitation { .. } | R::DeleteVolume { .. } | R::DuplicateVolume { .. } | R::DuplicateEntry { .. }
+        | R::DecideVolumeInvitation { .. } | R::TrashVolume { .. } | R::RestoreVolume { .. } | R::DuplicateVolume { .. } | R::DuplicateEntry { .. }
         | R::LocalProtocol | R::AcceptAgreement { .. } | R::Entries { .. } | R::DirectoryEntries { .. } | R::VolumeDetails { .. } | R::EntryDetails { .. }
-        | R::EntryRevisions { .. } | R::RejectedEntries { .. } | R::Objects { .. } | R::ReadObject { .. }
-        | R::RemoveObject { .. } | R::RemoveEntry { .. } | R::Status | R::DesktopLaunch | R::WaitChanges { .. }
+        | R::EntryRevisions { .. } | R::RejectedEntries { .. }
+        | R::RemoveEntry { .. } | R::Status | R::DesktopLaunch | R::WaitChanges { .. }
         | R::UiZoom { .. } | R::CacheBudget { .. } | R::Usage { .. } | R::PayloadSize { .. }
         | R::PrepareSignIn | R::SavedAccount | R::RetryAccountKeyBackup
         | R::RecoveryStatus | R::PrepareRecovery | R::SaveRecovery | R::Sync | R::StartSync
@@ -821,10 +652,10 @@ mod tests {
         );
         let request = Request::InitializeRoot {
             volume: store::Id::from_bytes([1; 16]),
-            name: "TODO".into(),
+            name: "Scorekeeper".into(),
             declaration: Box::new(
                 crate::package::VolumeInitializers::from_json(include_bytes!(
-                    "../../../../guests/todo/playbit-volumes.json"
+                    "../../../../guests/scorekeeper/playbit-volumes.json"
                 ))
                 .unwrap()
                 .for_role(crate::package::AutomaticVolumeRole::Session),
@@ -832,76 +663,7 @@ mod tests {
         };
         let bytes = codec::encode(&request, codec::MAX_ARCHIVE).unwrap();
         let charge = required(codec::access::<R>(&bytes).unwrap()).unwrap();
-        assert!(charge > bytes.len(), "owned maps are charged beyond their archived storage");
+        assert!(charge > bytes.len(), "owned declarations include heap storage");
         assert!(charge < 64 * 1024);
-    }
-
-    #[test]
-    fn float_accounting_is_value_independent_and_store_validation_rejects_nonfinite() {
-        use std::collections::BTreeMap;
-        let volume = store::Id::from_bytes([1; 16]);
-        let type_id = store::Id::from_bytes([2; 16]);
-        let field_id = store::Id::from_bytes([3; 16]);
-        let object_id = store::Id::from_bytes([4; 16]);
-        let schema = object::Schema {
-            types: BTreeMap::from([(
-                type_id,
-                object::TypeDeclaration {
-                    name: "Measurement".into(),
-                    deprecated: false,
-                    fields: BTreeMap::from([(
-                        field_id,
-                        object::FieldDeclaration {
-                            name: "value".into(),
-                            value_type: object::ValueType::Float,
-                            repeated: false,
-                            deprecated: false,
-                        },
-                    )]),
-                },
-            )]),
-        };
-        let mut charge = None;
-        for value in [0.0, f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let values = vec![object::Value::Float(value)];
-            let request = Request::Syscall {
-                context: crate::engine::service_call::Context::Tool {
-                    handle: volume,
-                    incarnation: volume,
-                },
-                operation: 1,
-                mutation: 1,
-                call: Box::new(crate::runtime::host::DataCall {
-                    volume: *volume.as_bytes(),
-                    operation: crate::runtime::host::DataOperation::Create {
-                        entry_id: [5; 15],
-                        type_id: *type_id.as_bytes(),
-                        fields: vec![crate::runtime::host::FieldChange {
-                            field_id: *field_id.as_bytes(),
-                            values: Some(
-                                values
-                                    .clone()
-                                    .into_iter()
-                                    .map(crate::runtime::store_bridge::from_owned_value)
-                                    .collect(),
-                            ),
-                        }],
-                    },
-                }),
-            };
-            let bytes = codec::encode(&request, codec::MAX_ARCHIVE).unwrap();
-            let required = required(codec::access::<R>(&bytes).unwrap()).unwrap();
-            assert_eq!(*charge.get_or_insert(required), required);
-            let mut object = object::ObjectFields::new(object_id, type_id);
-            let edit = object::FieldEdit {
-                object_id,
-                type_id,
-                field_id,
-                stamp: object::EditStamp { clock: 1, device_id: volume },
-                values: Some(values),
-            };
-            assert_eq!(object.apply(&schema, &edit).is_ok(), value.is_finite());
-            assert_eq!(object.fields.len(), usize::from(value.is_finite()));
-        }
     }
 }

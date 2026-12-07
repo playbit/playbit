@@ -33,10 +33,6 @@ impl Browser {
         let mut budgets = vec![0; parents.len()];
         let content_rows = if let Some(details) = &self.details {
             match &details.entry.info.kind {
-                EntryKind::ObjectDb { schema } => {
-                    schema.types.len().min(32)
-                        + self.records.page.as_ref().map_or(0, |page| page.objects.len().min(64))
-                }
                 EntryKind::KvDb {} if !self.overview => {
                     self.kv_navigation_keys().len() + self.kv_creating_drafts(cx).len()
                 }
@@ -262,9 +258,8 @@ impl Browser {
         let secondary = selected
             && (self.selected != Some(id)
                 || (!self.overview
-                    && ((entry.kind == crate::store::EntryType::KvDb && self.kv_editor_open())
-                        || (entry.kind == crate::store::EntryType::ObjectDb
-                            && self.records.type_id.is_some()))));
+                    && entry.kind == crate::store::EntryType::KvDb
+                    && self.kv_editor_open()));
         let accessory = self
             .draft_for_entry(id, cx)
             .map(|draft| self.draft_button(draft, &format!("entry-{id}"), cx));
@@ -293,7 +288,7 @@ impl Browser {
                 && this.details.as_ref().is_some_and(|details| {
                     details.entry.id == id && details.writable && !details.entry.deleted
                 })
-                && this.creating_entry.is_none()
+                && this.creating_name.is_none()
                 && this.renaming.is_none()
         };
         if !eligible(self) {
@@ -330,14 +325,6 @@ impl Browser {
         {
             return self.blob_preview(window, cx);
         }
-        if !self.overview
-            && (self.database_address().is_some()
-                || (self.details.as_ref().is_some_and(|details| details.entry.deleted)
-                    && self.has_record_draft()))
-            && self.records.type_id.is_some()
-        {
-            return div().flex_1().min_w_0().min_h_0().child(self.records_panel(cx));
-        }
         let detail = match self.details.clone() {
             Some(details) => self.entry_detail(&details, cx),
             None => self.volume_content(cx),
@@ -358,20 +345,20 @@ impl Browser {
         let mut panel = div().flex().flex_col().gap(ui(12.));
         if !self.show_entry_details {
             panel = match &details.entry.info.kind {
-                EntryKind::ObjectDb { .. } => panel.child(self.schema_navigation(cx)),
                 EntryKind::Blob { .. } => panel,
                 EntryKind::Directory {} => {
                     panel.child(self.text("entry-directory", "Directory", cx))
                 }
-                EntryKind::KvDb {} => panel.child(self.text(
-                    "entry-database",
-                    if details.entry.info.protocol == Some(DatabaseProtocol::BlobLog) {
-                        "Append log"
-                    } else {
-                        "Key-value store"
-                    },
-                    cx,
-                )),
+                EntryKind::KvDb {}
+                    if details.entry.info.protocol == Some(DatabaseProtocol::BlobLog) =>
+                {
+                    panel
+                        .child(self.text("entry-database", "Append log", cx))
+                        .child(self.docdb_panel(cx))
+                }
+                EntryKind::KvDb {} => {
+                    panel.child(self.text("entry-database", "Key-value store", cx))
+                }
             };
         } else {
             panel = panel
@@ -397,7 +384,7 @@ impl Browser {
             !details.writable
                 || !valid
                 || self.files.busy()
-                || self.creating_entry.is_some()
+                || self.creating_name.is_some()
                 || self.renaming.as_ref().is_some_and(|rename| rename.submitted.is_some()),
             move |this, cx| this.rename_from_field(id, cx),
             cx,
@@ -429,11 +416,6 @@ impl Browser {
                 details.entry.name_conflict,
                 "conflict",
                 "Another entry uses this name. Rename this entry to resolve the conflict.",
-            ),
-            (
-                details.schema_pending,
-                "schema-pending",
-                "Some schema declarations have not arrived yet.",
             ),
         ] {
             if condition {
@@ -478,46 +460,17 @@ impl Browser {
     pub(super) fn retire_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui::Focusable;
         let retiring_control_focus = self.controls.iter().find_map(|(key, control)| {
-            (!self.rendered_controls.contains(key) && control.read(cx).focused(window)).then(|| {
-                (key.starts_with("schema-type-"), control.read(cx).keyboard_focus_visible(window))
-            })
+            (!self.rendered_controls.contains(key) && control.read(cx).focused(window))
+                .then(|| control.read(cx).keyboard_focus_visible(window))
         });
-        let retiring_schema_focus =
-            retiring_control_focus.filter(|(schema, _)| *schema).map(|(_, visible)| visible);
         let retired_focused = retiring_control_focus.is_some()
             || self.identifier_fields.iter().any(|(key, editor)| {
                 !self.rendered_text.contains(*key)
                     && editor.read(cx).focus_handle(cx).is_focused(window)
             });
-        let schema_target = retiring_schema_focus.and_then(|_| {
-            self.records
-                .page
-                .iter()
-                .flat_map(|page| &page.objects)
-                .filter_map(|object| {
-                    let key = format!("record-{}", object.object_id);
-                    self.rendered_controls.contains(&key).then_some(key)
-                })
-                .next()
-                .or_else(|| {
-                    let entry = self.catalog_entry(self.selected?)?;
-                    let key = Self::entry_control_key(entry);
-                    self.rendered_controls.contains(&key).then_some(key)
-                })
-                .and_then(|key| self.controls.get(&key).cloned())
-        });
-        if let Some(control) = schema_target {
-            control.update(cx, |control, cx| {
-                if retiring_schema_focus == Some(true) {
-                    control.focus(window);
-                    control.show_keyboard_focus_if_focused(window, cx);
-                } else {
-                    control.focus_from_arrow(window, cx);
-                }
-            });
-        } else if retired_focused {
+        if retired_focused {
             let control = if self.can_create_entry_in(None)
-                && self.creating_entry.is_none()
+                && self.creating_name.is_none()
                 && !self.files.busy()
             {
                 self.controls.get("create-entry-menu")
@@ -539,7 +492,7 @@ impl Browser {
             };
             if let Some(control) = control {
                 control.update(cx, |control, cx| {
-                    if retiring_control_focus.is_some_and(|(_, visible)| !visible) {
+                    if retiring_control_focus == Some(false) {
                         control.focus_without_ring(window, cx);
                     } else {
                         control.focus(window);
@@ -551,7 +504,7 @@ impl Browser {
                 .find_map(|(key, editor)| self.rendered_text.contains(*key).then_some(editor))
             {
                 identifier.update(cx, |editor, cx| {
-                    if retiring_control_focus.is_none_or(|(_, visible)| visible) {
+                    if retiring_control_focus != Some(false) {
                         editor.focus_from_tab(window, cx);
                     } else {
                         editor.focus_handle(cx).focus(window);
@@ -584,7 +537,6 @@ fn entry_glyph(kind: crate::store::EntryType, protocol: Option<DatabaseProtocol>
             "entry-append-log"
         }
         crate::store::EntryType::KvDb => "entry-kv-db",
-        crate::store::EntryType::ObjectDb => "entry-object-db",
         crate::store::EntryType::Blob => "entry-file",
     }
 }

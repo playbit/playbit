@@ -10,7 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { OpfsStore } from "./opfs-store.ts";
-import { File, schema, account, key, version, bootstrap, createHost, entryId, pull } from "../tests/host-fixture.mjs";
+import { File, account, key, version, bootstrap, createHost, entryId, pull } from "../tests/host-fixture.mjs";
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 test('compiled housekeeping retains named backing locations without granting guest access', async () => {
     const profile = bootstrap(encodeId(new Uint8Array(16).fill(0xa8)));
@@ -99,6 +99,7 @@ test("compiled prepared pull holds no writer and merges against a newer local ed
     const received = structuredClone(profile); received.replica_ids = [21,22];
     let wall = 1800000000;
     const sender = await createHost(profile, undefined, () => wall), receiver = await createHost(received, undefined, () => wall);
+    assert.equal(receiver.edit(true), 0);
     assert.equal(sender.edit(true), 0);
     let request = receiver.raw("pb_sync_begin", empty, 65, 0);
     assert(request instanceof Uint8Array);
@@ -361,7 +362,7 @@ test('compiled live edits commit before ACK, duplicate/reordered delivery conver
         assert.equal(source.host.exports.pb_live_ack(change.ticket), 0); older = change.incoming;
     }
 });
-test('object birth publishes one complete record and survives duplicate delivery', async () => {
+test('new KV key publishes its value and survives duplicate delivery', async () => {
     const { source, target, advance } = await pair(); advance();
     const id = source.create(true); assert(id instanceof Uint8Array);
     const change = head(source); assert.equal(change.database, entryId);
@@ -370,22 +371,22 @@ test('object birth publishes one complete record and survives duplicate delivery
     assert.equal(target.raw('pb_live_apply', change.incoming, change.incoming.length).length, 0);
     assert.equal(target.query().length, 2);
 });
-test('failed birth commit publishes no partial object or changeset', async () => {
+test('failed KV commit publishes no key or changeset', async () => {
     const { source } = await pair(), backing = source.stores.get(65), begin = backing.begin.bind(backing);
     backing.begin = write => {
         const tx = begin(write);
-        if (write) { const end = tx.end.bind(tx); tx.end = commit => { end(false); if (commit) throw new Error('injected birth commit failure'); }; }
+        if (write) { const end = tx.end.bind(tx); tx.end = commit => { end(false); if (commit) throw new Error('injected KV commit failure'); }; }
         return tx;
     };
     const before = source.query(); assert(source.create(true) < 0); assert.deepEqual(source.query(), before);
     assert.equal(head(source), null); assert(backing.resources.writers.every(writer => !writer.busy));
 });
-test('overflow retains committed objects and stale tickets cannot pop a rebased head', async () => {
+test('overflow retains committed values and stale tickets cannot pop a rebased head', async () => {
     const { source, advance } = await pair(); source.edit(true); const old = head(source);
-    for (let index = 0; index < 64; index++) { advance(); assert.equal(source.edit(false), 0); }
-    assert(source.raw('pb_live_peek', empty) < 0); assert.equal(source.read(), false);
+    for (let index = 0; index < 64; index++) { advance(); assert.equal(source.edit(index % 2 !== 0), 0); }
+    assert(source.raw('pb_live_peek', empty) < 0); assert.equal(source.read(), true);
     assert(source.host.exports.pb_live_ack(old.ticket) < 0); assert.equal(source.host.exports.pb_live_rebase(), 0);
-    advance(); source.edit(true); const next = head(source); assert(next.ticket > old.ticket);
+    advance(); source.edit(false); const next = head(source); assert(next.ticket > old.ticket);
     assert(source.host.exports.pb_live_ack(old.ticket) < 0); assert.deepEqual(head(source), next);
     assert.equal(source.host.exports.pb_live_ack(next.ticket), 0);
 });
@@ -608,7 +609,7 @@ test('Shared invitation and recovery retain only the native session capability a
     const ciphertext = await seal(profile.account, 1, await backupKey(profile.account, accountKey), encoder.encode(JSON.stringify(catalog)));
     const vault = { request: async () => ({ data: { revision: 1, ciphertext } }) };
     const restored = new RecoveryClient(vault, profile.account, recoveryMemory(), callback => callback());
-    assert.equal((await restored.recover(formatAccountKey(accountKey))).kind, 'ready');
+    assert.equal((await restored.recover(formatAccountKey(accountKey), async () => [])).kind, 'ready');
     assert.deepEqual((await restored.state()).catalog, catalog);
     const updated = structuredClone(catalog); updated.scopes[0].creation_build = encodeId(new Uint8Array(32).fill(99));
     await assert.rejects(mergeCatalog(catalog, updated), /scope conflicts/);

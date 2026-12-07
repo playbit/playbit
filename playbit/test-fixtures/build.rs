@@ -4,7 +4,7 @@ use std::{io, path::PathBuf, process::Command};
 
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var_os("CARGO_FEATURE_WASM").is_none() {
+    if !cfg!(feature = "wasm") {
         return Ok(());
     }
 
@@ -16,32 +16,40 @@ fn main() -> io::Result<()> {
         "Cargo.lock",
         ".cargo/config.toml",
         "playbit-api",
-        "guests/todo",
         "guests/shared-note",
         "guests/ui-gallery",
-        "guests/little-list",
+        "playbit/test-fixtures/list",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
 
     let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
-    for (guest, target, feature) in [
-        ("todo", "target", None),
-        ("shared-note", "target", None),
-        ("ui-gallery", "target", None),
-        ("little-list", "target", None),
-        ("todo", "root-target", Some("fixture-root")),
+    let library = &["--lib", "--crate-type", "cdylib"][..];
+    for (guest, target, args) in [
+        ("shared-note", "target", library),
+        ("ui-gallery", "target", library),
+        (
+            "playbit-test-fixtures",
+            "target",
+            &["--example", "session_list", "--features", "playbit-api"],
+        ),
+        (
+            "playbit-test-fixtures",
+            "target",
+            &["--example", "world_list", "--features", "playbit-api"],
+        ),
+        (
+            "shared-note",
+            "root-target",
+            &["--lib", "--crate-type", "cdylib", "--features", "fixture-root"],
+        ),
     ] {
-        let features: Vec<_> = feature.into_iter().flat_map(|name| ["--features", name]).collect();
         let status = Command::new(std::env::var_os("CARGO").expect("Cargo executable"))
             .current_dir(root)
             .args([
                 "rustc",
                 "--locked",
                 "--release",
-                "--lib",
-                "--crate-type",
-                "cdylib",
                 "--target",
                 "wasm32-unknown-unknown",
                 "--jobs",
@@ -51,7 +59,7 @@ fn main() -> io::Result<()> {
                 "--target-dir",
             ])
             .arg(output.join(target))
-            .args(features)
+            .args(args)
             // The child cannot share its waiting parent's jobserver token or native flags.
             .env_remove("CARGO_MAKEFLAGS")
             .env_remove("MAKEFLAGS")

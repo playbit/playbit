@@ -14,6 +14,30 @@ impl Remote {
         self.initializations.schedule_world(shared, Instant::now())
     }
 
+    pub(super) fn sync_optional_world(
+        &mut self,
+        store: &Arc<LocalStore>,
+        session: &Session,
+        needs_admission: bool,
+    ) -> Result<()> {
+        if session.is_distinct_world(session.root_volume)
+            && session.app.publisher != store.account().id
+            && store.shared_session_initialized(&session.id)?
+        {
+            // Recovery can select a sibling before its Shared stream has been
+            // restored. Open its exact session/build on this connection first.
+            if needs_admission && let Err(error) = self.admit(store, session) {
+                let shared = session.replica_volume();
+                return self.finish_world_controls(
+                    initialization::Source::WorldControls(shared),
+                    Err(sync_failure::volume(store, shared, error)),
+                );
+            }
+            self.sync_invited_world(store, session)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn sync_invited_world(
         &mut self,
         store: &Arc<LocalStore>,
@@ -92,7 +116,7 @@ impl Remote {
             now,
         )?;
         Err(if self.initializations.scheduled(controls) && !error.is::<initialization::Pending>() {
-            Box::new(initialization::Pending(error))
+            Box::new(initialization::Pending::Source(error))
         } else {
             error
         })
@@ -160,7 +184,12 @@ impl Remote {
         Ok(false)
     }
 
-    pub(super) fn retry_world_controls(&mut self, store: &Arc<LocalStore>) -> Result<bool> {
+    pub(super) fn retry_world_controls(
+        &mut self,
+        store: &Arc<LocalStore>,
+        active: &[String],
+        denied: &mut Vec<(String, Id)>,
+    ) -> Result<bool> {
         let mut due = self.initializations.due_world_controls(Instant::now());
         if due.is_empty() {
             return Ok(false);
@@ -177,21 +206,27 @@ impl Remote {
             due.swap_remove(index);
             let controls = initialization::Source::WorldControls(shared);
             self.initializations.start(controls);
-            // Session admission is connection-bound. An earlier join may have
-            // observed the wait on a transport that has since been replaced.
-            let admitted = self.admit(store, &session);
-            let result = match admitted {
-                Ok(()) => self.sync_optional_world(store, &session),
-                Err(error) => self.finish_world_controls(
-                    controls,
-                    Err(sync_failure::volume(store, session.replica_volume(), error)),
-                ),
-            };
+            if !store.session_sync_requested(&session, active)? {
+                self.initializations.forget(controls);
+                continue;
+            }
+            let result = self.sync_optional_world(store, &session, true);
             if let Err(error) = result {
-                if self.connection.as_ref().is_none_or(|connection| connection.is_closed()) {
+                let disconnected =
+                    self.connection.as_ref().is_none_or(|connection| connection.is_closed());
+                if sync_failure::denied_catalog(error.as_ref()) == Some(session.root_volume) {
+                    denied.push((session.id, session.root_volume));
+                    if disconnected {
+                        return Err(sync_failure::session_catalog_denial(
+                            store,
+                            std::mem::take(denied),
+                        ));
+                    }
+                } else if disconnected {
                     return Err(error);
+                } else {
+                    initialization::retain_error(&mut failure, error);
                 }
-                initialization::retain_error(&mut failure, error);
             } else {
                 self.initializations.forget(controls);
             }

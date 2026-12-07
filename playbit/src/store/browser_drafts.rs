@@ -1,5 +1,5 @@
 //! Installation-local editor recovery. Drafts never authorize or publish data.
-use super::object_contract::{Acl, EntryAcl, Subject, Value, ValueType};
+use super::object_contract::{Acl, EntryAcl, Subject};
 use super::{EntryId, Error, Id, Result, catalog::record, key_value};
 use record::{Codec, Mode, View};
 use serde::{Deserialize, Serialize};
@@ -10,9 +10,6 @@ pub const MAX_RECORD_BYTES: usize = 512 * 1024;
 pub const MAX_ANCESTORS: usize = 64;
 pub const MAX_KEY_TEXT: usize = kvdb::KEY_SIZE_MAX * 2;
 pub const MAX_VALUE_TEXT: usize = key_value::MAX_BYTES * 2 + (key_value::MAX_BYTES - 1) / 4;
-pub const MAX_RECORD_FIELDS: usize = 16;
-pub const MAX_FIELD_TEXT: usize = 8192;
-pub const MAX_VALUES: usize = 128;
 pub const MAX_PRINCIPAL_TEXT: usize = 128;
 const MAX_ACL_GRANTS: usize = 64;
 
@@ -40,7 +37,6 @@ pub struct BrowserDraft {
 pub enum BrowserDraftBody {
     Kv(KvDraft),
     Permissions(PermissionDraft),
-    Record(RecordDraft),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,44 +79,9 @@ pub struct PermissionDraft {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "app-host", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
-pub struct RecordDraft {
-    pub type_id: Id,
-    pub object: Id,
-    pub fields: Vec<RecordFieldDraft>,
-    pub values: Vec<RecordValuesDraft>,
-    pub active_values: Option<Id>,
-    pub changed_during_edit: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "app-host", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
-pub struct RecordFieldDraft {
-    pub field: Id,
-    pub text: String,
-    pub base_values: Option<Vec<Value>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "app-host", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
-pub struct RecordValuesDraft {
-    pub field: Id,
-    pub kind: ValueType,
-    pub repeated: bool,
-    pub base_values: Option<Vec<Value>>,
-    pub values: Option<Vec<Value>>,
-    pub input: String,
-    pub editing: Option<u32>,
-    pub after: u32,
-    pub input_dirty: bool,
-    pub dirty: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "app-host", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub enum BrowserDraftTarget {
     Permissions,
     Kv { original_key: Option<Vec<u8>>, creating: bool },
-    Record { type_id: Id, object: Id },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -208,27 +169,6 @@ impl BrowserDraft {
                     acl_memory(&mut bytes, acl)?;
                 }
             }
-            BrowserDraftBody::Record(draft) => {
-                charge(
-                    &mut bytes,
-                    draft.fields.capacity(),
-                    std::mem::size_of::<RecordFieldDraft>(),
-                )?;
-                for field in &draft.fields {
-                    charge(&mut bytes, field.text.capacity(), 1)?;
-                    values_memory(&mut bytes, field.base_values.as_ref())?;
-                }
-                charge(
-                    &mut bytes,
-                    draft.values.capacity(),
-                    std::mem::size_of::<RecordValuesDraft>(),
-                )?;
-                for values in &draft.values {
-                    charge(&mut bytes, values.input.capacity(), 1)?;
-                    values_memory(&mut bytes, values.base_values.as_ref())?;
-                    values_memory(&mut bytes, values.values.as_ref())?;
-                }
-            }
         }
         Ok(bytes)
     }
@@ -249,9 +189,6 @@ impl BrowserDraft {
                 creating: draft.creating,
             },
             BrowserDraftBody::Permissions(_) => BrowserDraftTarget::Permissions,
-            BrowserDraftBody::Record(draft) => {
-                BrowserDraftTarget::Record { type_id: draft.type_id, object: draft.object }
-            }
         };
         BrowserDraftSummary {
             id: self.id,
@@ -286,7 +223,6 @@ impl BrowserDraft {
         match &self.body {
             BrowserDraftBody::Kv(draft) => validate_kv(draft, self.entry),
             BrowserDraftBody::Permissions(draft) => validate_permissions(draft, self.entry),
-            BrowserDraftBody::Record(draft) => validate_record(draft, self.entry),
         }
     }
 }
@@ -337,40 +273,6 @@ fn validate_permissions(draft: &PermissionDraft, entry: Option<EntryId>) -> Resu
     Ok(())
 }
 
-fn validate_record(draft: &RecordDraft, entry: Option<EntryId>) -> Result<()> {
-    if entry.is_none()
-        || draft.fields.len() > MAX_RECORD_FIELDS
-        || draft.values.len() > MAX_RECORD_FIELDS
-        || draft
-            .active_values
-            .is_some_and(|field| !draft.values.iter().any(|values| values.field == field))
-    {
-        return Err(Error::InvalidInput("invalid record draft bounds"));
-    }
-    for (index, field) in draft.fields.iter().enumerate() {
-        if field.text.len() > MAX_FIELD_TEXT
-            || draft.fields[..index].iter().any(|other| other.field == field.field)
-        {
-            return Err(Error::InvalidInput("invalid record field draft"));
-        }
-        validate_scalar_values(field.base_values.as_deref())?;
-    }
-    for (index, values) in draft.values.iter().enumerate() {
-        if values.input.len() > MAX_FIELD_TEXT
-            || draft.values[..index].iter().any(|other| other.field == values.field)
-            || values.after as usize > MAX_VALUES
-            || values
-                .editing
-                .is_some_and(|index| index as usize >= values.values.as_ref().map_or(0, Vec::len))
-        {
-            return Err(Error::InvalidInput("invalid value-list draft cursor"));
-        }
-        validate_values(values.base_values.as_deref())?;
-        validate_values(values.values.as_deref())?;
-    }
-    Ok(())
-}
-
 fn validate_acl(acl: &Acl) -> Result<()> {
     if acl.grants.len() > MAX_ACL_GRANTS
         || acl.grants.iter().any(|grant| grant.permissions.len() > 4)
@@ -398,76 +300,6 @@ fn acl_memory(bytes: &mut usize, acl: &Acl) -> Result<()> {
     }
     Ok(())
 }
-fn values_memory(bytes: &mut usize, values: Option<&Vec<Value>>) -> Result<()> {
-    if let Some(values) = values {
-        charge(bytes, values.capacity(), std::mem::size_of::<Value>())?;
-        for value in values {
-            match value {
-                Value::Text(value) => charge(bytes, value.capacity(), 1)?,
-                Value::Bytes(value) => charge(bytes, value.capacity(), 1)?,
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_values(values: Option<&[Value]>) -> Result<()> {
-    let values = values.unwrap_or_default();
-    if values.len() > MAX_VALUES {
-        return Err(Error::LimitExceeded);
-    }
-    let mut bytes = 0usize;
-    for value in values {
-        let payload = match value {
-            Value::Text(text) => text.len().checked_mul(6),
-            Value::Bytes(bytes) => bytes.len().checked_mul(4),
-            Value::File { .. } => Some(128),
-            Value::Reference { .. } => Some(192),
-            Value::Float(value) if !value.is_finite() => {
-                return Err(Error::InvalidInput("nonfinite draft value"));
-            }
-            _ => Some(32),
-        }
-        .ok_or(Error::LimitExceeded)?;
-        bytes = bytes
-            .checked_add(payload)
-            .and_then(|bytes| bytes.checked_add(32))
-            .ok_or(Error::LimitExceeded)?;
-        if bytes > MAX_FIELD_TEXT {
-            return Err(Error::LimitExceeded);
-        }
-    }
-    Ok(())
-}
-
-// Scalar text editors already admit 8 KiB of literal input. Preserve that full
-// baseline without applying the repeated editor's conservative JSON estimate.
-fn validate_scalar_values(values: Option<&[Value]>) -> Result<()> {
-    let values = values.unwrap_or_default();
-    if values.len() > MAX_VALUES {
-        return Err(Error::LimitExceeded);
-    }
-    let mut bytes = 0usize;
-    for value in values {
-        let payload = match value {
-            Value::Text(text) => text.len(),
-            Value::Bytes(bytes) => bytes.len(),
-            Value::File { .. } => 31,
-            Value::Reference { .. } => 47,
-            Value::Boolean(_) => 1,
-            Value::Float(value) if !value.is_finite() => {
-                return Err(Error::InvalidInput("nonfinite draft value"));
-            }
-            _ => 8,
-        };
-        bytes = bytes
-            .checked_add(payload)
-            .filter(|bytes| *bytes <= MAX_FIELD_TEXT)
-            .ok_or(Error::LimitExceeded)?;
-    }
-    Ok(())
-}
 
 fn read_text(value: View<'_>, limit: usize) -> Result<String> {
     let bytes = value.body(record::TEXT)?;
@@ -475,21 +307,6 @@ fn read_text(value: View<'_>, limit: usize) -> Result<String> {
         return Err(Error::LimitExceeded);
     }
     std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| Error::corrupt("invalid draft UTF-8"))
-}
-fn read_values(value: View<'_>, mode: Mode, scalar: bool) -> Result<Option<Vec<Value>>> {
-    if value.0 == [record::NULL] {
-        return Ok(None);
-    }
-    if value.sequence()?.count()? > MAX_VALUES {
-        return Err(Error::LimitExceeded);
-    }
-    let values = Vec::<Value>::read(value, mode)?;
-    if scalar {
-        validate_scalar_values(Some(&values))?;
-    } else {
-        validate_values(Some(&values))?;
-    }
-    Ok(Some(values))
 }
 fn read_acl(value: View<'_>, mode: Mode) -> Result<Acl> {
     let grants = value.fields(mode, &[1])?.get(1)?;
@@ -571,49 +388,6 @@ impl Codec for PermissionDraft {
         })
     }
 }
-impl Codec for RecordDraft {
-    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
-        out.push(record::STRUCT);
-        record::put(out, 1, &self.type_id)?;
-        record::put(out, 2, &self.object)?;
-        record::put(out, 3, &self.fields)?;
-        record::put(out, 4, &self.values)?;
-        record::put(out, 5, &self.changed_during_edit)?;
-        record::put(out, 6, &self.active_values)
-    }
-    fn read(value: View<'_>, mode: Mode) -> Result<Self> {
-        let fields = value.fields(mode, &[1, 2, 3, 4, 5, 6])?;
-        if fields.get(3)?.sequence()?.count()? > MAX_RECORD_FIELDS
-            || fields.get(4)?.sequence()?.count()? > MAX_RECORD_FIELDS
-        {
-            return Err(Error::LimitExceeded);
-        }
-        Ok(Self {
-            type_id: fields.required(1, mode)?,
-            object: fields.required(2, mode)?,
-            fields: fields.required(3, mode)?,
-            values: fields.required(4, mode)?,
-            changed_during_edit: fields.required(5, mode)?,
-            active_values: fields.required(6, mode)?,
-        })
-    }
-}
-impl Codec for RecordFieldDraft {
-    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
-        out.push(record::STRUCT);
-        record::put(out, 1, &self.field)?;
-        record::put(out, 2, &self.text)?;
-        record::put(out, 3, &self.base_values)
-    }
-    fn read(value: View<'_>, mode: Mode) -> Result<Self> {
-        let fields = value.fields(mode, &[1, 2, 3])?;
-        Ok(Self {
-            field: fields.required(1, mode)?,
-            text: read_text(fields.get(2)?, MAX_FIELD_TEXT)?,
-            base_values: read_values(fields.get(3)?, mode, true)?,
-        })
-    }
-}
 
 impl Codec for DraftEncoding {
     fn write(&self, out: &mut Vec<u8>) -> Result<()> {
@@ -648,10 +422,6 @@ impl Codec for BrowserDraftBody {
                 record::variant(out, 2);
                 record::put(out, 1, value)
             }
-            Self::Record(value) => {
-                record::variant(out, 3);
-                record::put(out, 1, value)
-            }
         }
     }
     fn read(value: View<'_>, mode: Mode) -> Result<Self> {
@@ -660,7 +430,6 @@ impl Codec for BrowserDraftBody {
         match tag {
             1 => Ok(Self::Kv(fields.required(1, mode)?)),
             2 => Ok(Self::Permissions(fields.required(1, mode)?)),
-            3 => Ok(Self::Record(fields.required(1, mode)?)),
             _ => Err(Error::InvalidInput("unsupported browser draft kind")),
         }
     }
@@ -739,42 +508,6 @@ impl Codec for KvDraft {
             uncertain: fields.required(9, mode)?,
             read_unavailable: fields.required(10, mode)?,
             complete_put: fields.required(11, mode)?,
-        })
-    }
-}
-impl Codec for RecordValuesDraft {
-    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
-        out.push(record::STRUCT);
-        record::put(out, 1, &self.field)?;
-        record::put(out, 2, &self.kind)?;
-        record::put(out, 3, &self.repeated)?;
-        record::put(out, 4, &self.base_values)?;
-        record::put(out, 5, &self.values)?;
-        record::put(out, 6, &self.input)?;
-        record::put(out, 7, &self.editing.map(u64::from))?;
-        record::put(out, 8, &u64::from(self.after))?;
-        record::put(out, 9, &self.input_dirty)?;
-        record::put(out, 10, &self.dirty)
-    }
-    fn read(value: View<'_>, mode: Mode) -> Result<Self> {
-        let fields = value.fields(mode, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?;
-        let editing = fields
-            .required::<Option<u64>>(7, mode)?
-            .map(u32::try_from)
-            .transpose()
-            .map_err(|_| Error::LimitExceeded)?;
-        Ok(Self {
-            field: fields.required(1, mode)?,
-            kind: fields.required(2, mode)?,
-            repeated: fields.required(3, mode)?,
-            base_values: read_values(fields.get(4)?, mode, false)?,
-            values: read_values(fields.get(5)?, mode, false)?,
-            input: read_text(fields.get(6)?, MAX_FIELD_TEXT)?,
-            editing,
-            after: u32::try_from(fields.required::<u64>(8, mode)?)
-                .map_err(|_| Error::LimitExceeded)?,
-            input_dirty: fields.required(9, mode)?,
-            dirty: fields.required(10, mode)?,
         })
     }
 }

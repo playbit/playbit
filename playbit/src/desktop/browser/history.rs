@@ -57,7 +57,7 @@ impl Row {
             EntryChange::Content { .. } => Activity::Database,
             EntryChange::Delete {} => Activity::Delete,
             EntryChange::Move { name, .. } => Activity::Move(name),
-            EntryChange::Schema { .. } => Activity::Schema,
+            EntryChange::LegacySchema {} => Activity::Schema,
         };
         Self { clock: record.origin_clock, change }
     }
@@ -392,13 +392,17 @@ fn visible_rows(
 }
 
 /// The HLC's physical seconds are the recorded activity time, not file mtime.
-#[allow(unsafe_code, reason = "Formats recorded HLC wall seconds with reentrant calendar APIs.")]
 pub(super) fn history_time(clock: u64) -> String {
     let clock = kvdb::Clock::from_u64(clock);
     if clock.is_zero() {
         return String::new();
     }
     let seconds = kvdb::clock::EPOCH_UNIX_SECS + u64::from(clock.time);
+    local_time(seconds)
+}
+
+#[allow(unsafe_code, reason = "Formats recorded wall seconds with reentrant calendar APIs.")]
+pub(super) fn local_time(seconds: u64) -> String {
     let Ok(seconds) = libc::time_t::try_from(seconds) else { return String::new() };
     let mut calendar = std::mem::MaybeUninit::<libc::tm>::uninit();
     let mut buffer = [0u8; 64];

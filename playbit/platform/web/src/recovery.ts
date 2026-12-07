@@ -174,8 +174,13 @@ export async function validateCatalog(catalog: Partial<RecoveryCatalog> | null |
     }
     return catalog as RecoveryCatalog;
 }
-export async function mergeCatalog(remote: RecoveryCatalog, local: RecoveryCatalog): Promise<RecoveryCatalog> {
+export async function mergeCatalog(remote: RecoveryCatalog, local: RecoveryCatalog, deleted: readonly string[] = []): Promise<RecoveryCatalog> {
     await validateCatalog(remote, local.account); await validateCatalog(local, local.account);
+    // A retired capability can carry different provisional keys on the two devices.
+    if (deleted.length) {
+        remote = await availableCatalog(remote, deleted);
+        local = await availableCatalog(local, deleted);
+    }
     const volumes = new Map<string, CatalogVolume>(remote.volumes.map(item => [item.volume.id, item]));
     for (const item of local.volumes) {
         const old = volumes.get(item.volume.id);
@@ -278,19 +283,23 @@ export class RecoveryClient {
             await this.backupUnlocked(); return this.status();
         });
     }
-    async recover(text: unknown): Promise<RecoveryStatus> {
+    async recover(text: unknown, readDeletions: (account: string, key: Uint8Array<ArrayBuffer>) => Promise<string[]>): Promise<RecoveryStatus> {
         if (this.recovering) throw new Error("Private credential recovery is already in progress");
         this.recovering = true;
         try {
             const secret = parseAccountKey(text), vault = await this.vault();
             if (!vault.revision) throw new Error("No private credential backup exists for this account");
             const remote = await validateCatalog(JSON.parse(decoder.decode(await open(this.account, vault.revision, await backupKey(this.account, secret), vault.ciphertext))), this.account, true);
+            // Even an empty vault can be merged with invitations retained while locked.
+            const fences = await readDeletions(this.account, secret);
             // Network and decryption precede the serialized local commit.
             return await this.lock(async () => {
                 const snapshot = await this.snapshot(), state = snapshot.state;
                 if (vault.revision < state.revision) throw new Error("The backup is older than this web browser’s acknowledgment");
-                const catalog = await mergeCatalog(remote, state.catalog);
-                await this.store(snapshot, { catalog, secret: Array.from(secret), acknowledged: true, revision: vault.revision, digest: same(catalog, remote) ? await digest(catalog) : null });
+                const deleted_volumes = [...new Set([...(state.deleted_volumes ?? []), ...fences])];
+                if (deleted_volumes.length > 4096) throw Error('Account deletion capacity exceeded');
+                const catalog = await mergeCatalog(remote, state.catalog, deleted_volumes);
+                await this.store(snapshot, { catalog, deleted_volumes, secret: Array.from(secret), acknowledged: true, revision: vault.revision, digest: same(catalog, remote) ? await digest(catalog) : null });
                 return this.status();
             });
         } finally { this.recovering = false; }
@@ -305,7 +314,7 @@ export class RecoveryClient {
             if (latest.revision < state.revision) throw new Error("The backup is older than this web browser’s acknowledgment");
             if (!latest.revision) return state.catalog;
             const remote = await validateCatalog(JSON.parse(decoder.decode(await open(this.account, latest.revision, await backupKey(this.account, Uint8Array.from(state.secret!)), latest.ciphertext))), this.account, true);
-            state.catalog = await mergeCatalog(remote, state.catalog);
+            state.catalog = await mergeCatalog(remote, state.catalog, state.deleted_volumes);
             state.revision = latest.revision;
             state.digest = same(state.catalog, remote) ? await digest(state.catalog) : null;
             // An uncertain upload retains its operation ID and exact ciphertext
@@ -318,7 +327,7 @@ export class RecoveryClient {
         return this.lock(async () => {
             await retainedSessionKeys(invitation);
             const snapshot = await this.snapshot(), state = snapshot.state;
-            state.catalog = await mergeCatalog(state.catalog, { account: this.account, volumes: [replicaCapability(invitation)], invitations: [invitation] });
+            state.catalog = await mergeCatalog(state.catalog, { account: this.account, volumes: [replicaCapability(invitation)], invitations: [invitation] }, state.deleted_volumes);
             await this.store(snapshot);
             await this.backupUnlocked();
         });
@@ -356,7 +365,7 @@ export class RecoveryClient {
                 if (!state.revision) { state.acknowledged = false; delete state.pending; await this.store(snapshot); }
                 throw failure;
             }
-            catalog = await availableCatalog(await mergeCatalog(remote, catalog), state.deleted_volumes);
+            catalog = await mergeCatalog(remote, catalog, state.deleted_volumes);
             if (same(catalog, remote)) {
                 state.catalog = catalog; state.revision = latest.revision; state.digest = await digest(catalog);
                 delete state.pending;

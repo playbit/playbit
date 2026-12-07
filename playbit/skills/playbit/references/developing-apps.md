@@ -20,7 +20,7 @@ activation, and a text field's `events()` for all edits and submissions. Boolean
 queries remain true for that control through the end of the turn. The encoder
 borrows that turn’s input; submitting it retains the scene buffer for reuse.
 Read the starter before replacing it: its event loop, asynchronous operations,
-schema and trace declarations form a working example.
+and docdb schema form a working example.
 
 Use the semantic controls in the installed `ui` module; they render as native
 controls. Check the available layout and image methods in that source rather

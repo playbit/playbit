@@ -184,9 +184,7 @@ mod tests {
     };
 
     #[gpui::test]
-    fn consent_blocks_switching_and_retains_reports_created_after_the_prompt(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn consent_retains_reports_created_after_the_prompt(cx: &mut gpui::TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         reports::write(profile.path(), ReleaseChannel::Testing, "first panic").unwrap();
         let (host, _, _) = super::super::test_support::host(cx);
@@ -196,7 +194,6 @@ mod tests {
             host.crash_report_profile = Some(profile.path().into());
             maybe_send_crash_reports(cx, host);
             assert!(host.crash_reports_pending);
-            assert!(host.switch_channel(ReleaseChannel::Public, cx).is_err());
         });
         cx.run_until_parked();
         reports::write(profile.path(), ReleaseChannel::Testing, "later panic").unwrap();

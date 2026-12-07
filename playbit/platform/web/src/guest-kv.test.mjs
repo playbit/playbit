@@ -107,7 +107,7 @@ test("compiled web KV validates roots and refuses chunks across another write", 
     assert.equal(a.ops.pb_kv_read_begin(8, 128, 1, 48), -3);
     new Uint8Array(a.memory.buffer, 24, 15).set(Buffer.from(decodeId(entryId, 15)));
     assert(a.read(Uint8Array.of(1)) > 0n); await a.settle(); a.buffer(64);
-    assert.equal(a.ops.pb_kv_read_take(...a.handle(), ...a.takeArgs()), -3);
+    assert.equal(a.ops.pb_kv_read_take(...a.handle(), ...a.takeArgs()), -1);
 });
 
 test("current personal withdrawal blocks a retained compiled KV result without disclosure", async () => {

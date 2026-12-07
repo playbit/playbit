@@ -24,6 +24,7 @@ impl LocalStore {
             permissions: policy.permissions,
             created_clock,
             name_clock,
+            trash_since_ms: self.trash_mark(volume)?.map(|mark| mark.entered_ms),
         })
     }
 
@@ -45,6 +46,15 @@ impl LocalStore {
         let gate = self.volume_operation(volume)?;
         let _guards = operations.lock_for_publication(&gate)?;
         let _profile = self.lock_profile()?;
+        self.delete_volume_locked(volume)?;
+        drop(_profile);
+        drop(_guards);
+        #[cfg(any(feature = "ios", all(target_os = "ios", feature = "file-provider")))]
+        self.reclamation_ready.notify_one();
+        Ok(())
+    }
+
+    pub(super) fn delete_volume_locked(&self, volume: Id) -> Result<()> {
         if self.volume_deleted(volume)? {
             return Ok(());
         }
@@ -75,11 +85,11 @@ mod tests {
 
     #[test]
     fn duplicate_volume_preserves_current_contents_with_independent_identity() {
-        // Copy KV, object, blob and append-log contents, then reopen and edit only the copy.
+        // Copy KV, blob and append-log contents, then reopen and edit only the copy.
         let directory = tempfile::tempdir().unwrap();
         let store = LocalStore::open(directory.path()).unwrap();
         let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../../guests/todo/playbit-volumes.json"
+            "../../../../guests/scorekeeper/playbit-volumes.json"
         ))
         .unwrap()
         .for_role(crate::package::AutomaticVolumeRole::Session);
@@ -183,6 +193,22 @@ mod tests {
         assert_eq!(source.account_record_dependencies(&deletion).unwrap(), [None, None]);
         target.stage_account_record(&deletion).unwrap().unwrap();
         target.reconcile_account_records().unwrap();
+        let header = fs::read(target.profile_path().join(profile_format::FILE)).unwrap();
+        assert_eq!(
+            profile::format::promote_app_scopes(&header, profile::format::VOLUME_TRASH).unwrap(),
+            header
+        );
+        assert_eq!(
+            target
+                .metadata
+                .begin_read()
+                .unwrap()
+                .get(profile::format::KEY)
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            header
+        );
         target.stage_account_record(&creation).unwrap();
         target.reconcile_account_records().unwrap();
         assert!(target.volumes().unwrap().is_empty());

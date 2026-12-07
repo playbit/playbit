@@ -39,6 +39,9 @@ pub mod client;
     any(test, feature = "connected-engine")
 ))]
 mod credentials;
+#[cfg(all(not(target_arch = "wasm32"), feature = "process"))]
+#[doc(hidden)]
+pub mod docdb_schema;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
 pub mod engine;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ap-protocol"))]

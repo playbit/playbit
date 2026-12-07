@@ -23,8 +23,6 @@ mod session;
 pub use session::{Channel, ChannelMessage, Session, SessionInfo};
 mod trace;
 pub use trace::TraceSpan;
-mod authenticated;
-pub use authenticated::{AuthenticatedField, AuthenticatedReadError, Principal, Provenance};
 mod data;
 mod environment;
 mod file_ownership;
@@ -37,15 +35,10 @@ pub use crate::abi::data::{EntryHandle, VolumeRole};
 pub use crate::abi::environment::{HostLimit, HostPlatform, Participant, Surface};
 pub use crate::abi::files::FileReference;
 pub use crate::abi::pending::OperationHandle;
+pub use data::{ReadError, Volume, VolumeHandle, Volumes};
 pub use environment::{Arguments, Capabilities, MetadataError};
 pub use files::{FileCloseResult, FileHandle, FileListEntry, FileListHandle, FileStatus};
 pub use pending::Completion;
-mod schema;
-pub use data::{
-    Field, FieldChange, Object, Page, PageObject, PageStorage, Query, QueryError, ReadError, Value,
-    ValueRef, Volume, VolumeHandle, Volumes,
-};
-pub use schema::{FieldDefinition, Schema, SchemaField, SchemaType, TypeDefinition, ValueType};
 
 /// Reusable SDK state, owned per instance by registered apps.
 /// Direct ABI callers retain one state across callbacks.

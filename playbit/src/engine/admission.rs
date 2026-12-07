@@ -111,6 +111,10 @@ request_routes! {
     InstanceRestore { .. } => None, Concurrent,
     InstanceMounts { .. } => None, Concurrent,
     InstanceReserve { .. } => None, Concurrent,
+    StartIncognito { .. } => None, Concurrent,
+    WaitIncognitoEnd { .. } => None, Concurrent,
+    IncognitoInstance { .. } => None, Concurrent,
+    UpdateIncognito { .. } => None, Concurrent,
     InstanceStartup { .. } => None, Concurrent,
     InstanceShow { .. } => None, Concurrent,
     InstanceCompile { .. } => None, Network,
@@ -124,7 +128,8 @@ request_routes! {
     UiZoom { .. } => None, Concurrent,
     BrowserDrafts { .. } => None, Concurrent,
     DecideVolumeInvitation { .. } => None, Concurrent,
-    DeleteVolume { .. } => None, Concurrent,
+    TrashVolume { .. } => None, Concurrent,
+    RestoreVolume { .. } => None, Network,
     DuplicateVolume { .. } => None, Network,
     DuplicateEntry { .. } => None, Network,
     Entries { .. } => None, Concurrent,
@@ -134,12 +139,6 @@ request_routes! {
     EntryRevisions { .. } => None, Concurrent,
     RecoverEntry { .. } => None, Network,
     RejectedEntries { .. } => None, Network,
-    Schema { .. } => None, Concurrent,
-    CreateObject { .. } => None, Concurrent,
-    Objects { .. } => None, Concurrent,
-    ReadObject { .. } => None, Concurrent,
-    EditObject { .. } => None, Concurrent,
-    RemoveObject { .. } => None, Concurrent,
     CreateDatabase { .. } => None, Concurrent,
     CreateDatabaseIn { .. } => None, Concurrent,
     RenameEntry { .. } => None, Concurrent,
@@ -284,6 +283,12 @@ enum State {
     WaitingChanges {
         after: crate::engine::ChangeToken,
     },
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    Incognito(Box<super::incognito::Stream>),
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    IncognitoEdit(std::sync::mpsc::Receiver<Reply>),
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    WaitingIncognitoEnd(super::Id),
     AppWatch(Box<app_watch::Watch>),
     Writing {
         header: [u8; codec::HEADER_LEN],
@@ -296,13 +301,18 @@ struct Pending {
     token: usize,
     stream: UnixStream,
     state: State,
+    /// Park this connection after its observer admission frame is sent.
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    incognito_observer: Option<super::Id>,
     accepted: Instant,
     deadline: Instant,
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    append_receipt: Option<crate::engine::service_call::executor::Ticket>,
 }
 impl Pending {
     fn is_events(&self) -> bool {
         #[cfg(all(not(target_os = "ios"), feature = "process"))]
-        if matches!(self.state, State::InstanceEvents { .. }) {
+        if matches!(self.state, State::InstanceEvents { .. } | State::Incognito(_)) {
             return true;
         }
         matches!(self.state, State::AppWatch(_))
@@ -313,7 +323,11 @@ impl Pending {
             token,
             stream,
             accepted,
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            incognito_observer: None,
             deadline: accepted + READ_TIMEOUT,
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            append_receipt: None,
             state: State::Reading {
                 header: [0; codec::HEADER_LEN],
                 header_read: 0,
@@ -327,6 +341,12 @@ impl Pending {
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
             State::InstanceEvents { .. } => 0,
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            State::Incognito(_) => super::incognito::FRAME_BYTES,
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            State::IncognitoEdit(_) => super::incognito::FRAME_BYTES,
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            State::WaitingIncognitoEnd(_) => 256,
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
             State::Service { .. } | State::FileService { .. } => 0,
             State::Reading { body, header_read, .. } => {
                 body.capacity() + if *header_read >= 4 { 256 } else { 0 }
@@ -339,20 +359,25 @@ impl Pending {
             State::WaitingChanges { .. } | State::AppWatch(_) => 1024,
         }
     }
-    fn receiving_channels(&self) -> bool {
+    fn waiting_for_remote(&self) -> bool {
         #[cfg(all(not(target_os = "ios"), feature = "process"))]
         if matches!(&self.state, State::Service { ticket }
-            if ticket.kind == crate::runtime::host::DataKind::ChannelEvents as u32)
+            if ticket.kind == crate::runtime::host::DataKind::ChannelEvents as u32
+                || ticket.append_drain.is_some())
         {
             return true;
         }
         false
     }
+    fn waiting_for_change(&self) -> bool {
+        #[cfg(all(not(target_os = "ios"), feature = "process"))]
+        if matches!(self.state, State::WaitingIncognitoEnd(_)) {
+            return true;
+        }
+        matches!(self.state, State::WaitingChanges { .. })
+    }
     fn timeout(&self, now: Instant) -> Option<Duration> {
-        if self.is_events()
-            || self.receiving_channels()
-            || matches!(self.state, State::WaitingChanges { .. })
-        {
+        if self.is_events() || self.waiting_for_remote() || self.waiting_for_change() {
             None
         } else {
             Some(self.deadline.saturating_duration_since(now))
@@ -360,7 +385,13 @@ impl Pending {
     }
     fn dispatched(&self) -> bool {
         #[cfg(all(not(target_os = "ios"), feature = "process"))]
-        if matches!(self.state, State::Service { .. } | State::FileService { .. }) {
+        if matches!(
+            self.state,
+            State::Service { .. }
+                | State::FileService { .. }
+                | State::IncognitoEdit(_)
+                | State::WaitingIncognitoEnd(_)
+        ) {
             return true;
         }
         if self.is_events() {
@@ -373,12 +404,14 @@ impl Pending {
     }
     fn expired(&self) -> bool {
         !self.is_events()
-            && !self.receiving_channels()
-            && !matches!(self.state, State::WaitingChanges { .. })
+            && !self.waiting_for_remote()
+            && !self.waiting_for_change()
             && self.deadline <= Instant::now()
     }
     fn interest(&self) -> Event {
         match self.state {
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            State::Incognito(ref watch) => Event::new(self.token, true, watch.writing()),
             State::AppWatch(ref watch) => Event::new(self.token, true, watch.writing()),
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
             State::InstanceEvents { ref channel } => {
@@ -395,6 +428,18 @@ impl Pending {
         loop {
             match self.stream.read(&mut byte) {
                 Ok(0) => return Ok(false),
+                #[cfg(all(not(target_os = "ios"), feature = "process"))]
+                Ok(1)
+                    if byte[0] == ipc::AppendControl::Drain as u8
+                        && let State::Service { ticket } = &self.state
+                        && let Some(draining) = &ticket.append_drain =>
+                {
+                    // The ticket still needs its remote wait until it can deliver Closed.
+                    if draining.send_replace(true) {
+                        return Err("append is already draining".into());
+                    }
+                    return Ok(true);
+                }
                 Ok(_) => return Err("one request per local connection".into()),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(true),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -407,7 +452,13 @@ impl Pending {
             return self.still_connected();
         }
         #[cfg(all(not(target_os = "ios"), feature = "process"))]
-        if matches!(self.state, State::Service { .. } | State::FileService { .. }) {
+        if matches!(
+            self.state,
+            State::Service { .. }
+                | State::FileService { .. }
+                | State::IncognitoEdit(_)
+                | State::WaitingIncognitoEnd(_)
+        ) {
             return self.still_connected();
         }
         if matches!(
@@ -502,6 +553,10 @@ impl Pending {
     }
 
     fn write(&mut self, budget: &mut usize) -> Result<bool> {
+        #[cfg(all(not(target_os = "ios"), feature = "process"))]
+        if let State::Incognito(watch) = &mut self.state {
+            return watch.write(&mut self.stream, budget);
+        }
         if let State::AppWatch(watch) = &mut self.state {
             return watch.write(&mut self.stream, budget);
         }
@@ -532,6 +587,16 @@ impl Pending {
             }
         }
         let incomplete = *written != codec::HEADER_LEN + body.len();
+        #[cfg(all(not(target_os = "ios"), feature = "process"))]
+        if !incomplete && let Some(id) = self.incognito_observer.take() {
+            self.state = State::WaitingIncognitoEnd(id);
+            return Ok(true);
+        }
+        #[cfg(all(not(target_os = "ios"), feature = "process"))]
+        if !incomplete && let Some(ticket) = self.append_receipt.take() {
+            self.state = State::Service { ticket };
+            return Ok(true);
+        }
         Ok(incomplete)
     }
 }
@@ -544,6 +609,8 @@ pub struct AdmissionQueue {
     endpoint_watch: Option<(usize, std::os::fd::OwnedFd)>,
     #[cfg(all(not(target_os = "ios"), feature = "process"))]
     endpoint_changed: bool,
+    #[cfg(all(target_os = "macos", feature = "process"))]
+    finder_reader: Option<(usize, std::os::fd::OwnedFd)>,
     events: Events,
     listener: UnixListener,
     completion: UnixStream,
@@ -558,16 +625,29 @@ pub struct AdmissionQueue {
 impl AdmissionQueue {
     #[cfg(all(not(target_os = "ios"), feature = "process"))]
     #[allow(unsafe_code, reason = "The owned duplicate outlives its poll registration.")]
-    pub(crate) fn watch_endpoint(&mut self, changes: &std::os::fd::OwnedFd) -> Result<()> {
-        assert!(self.endpoint_watch.is_none(), "one endpoint watch per owner");
-        let changes = changes.try_clone()?;
+    fn register_readable(
+        &mut self,
+        source: &impl std::os::fd::AsFd,
+    ) -> Result<(usize, std::os::fd::OwnedFd)> {
+        let changes = source.as_fd().try_clone_to_owned()?;
         let token = self.next_token;
         self.next_token = token.checked_add(1).ok_or("Local endpoint event token exhausted")?;
         // SAFETY: Drop removes registration before closing the descriptor.
         unsafe {
             self.poller.add(&changes, Event::readable(token))?;
         }
-        self.endpoint_watch = Some((token, changes));
+        Ok((token, changes))
+    }
+    #[cfg(all(target_os = "macos", feature = "process"))]
+    pub(crate) fn watch_finder_reader(&mut self, stream: &UnixStream) -> Result<()> {
+        assert!(self.finder_reader.is_none(), "one Finder watcher per owner");
+        self.finder_reader = Some(self.register_readable(stream)?);
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    pub(crate) fn watch_endpoint(&mut self, changes: &std::os::fd::OwnedFd) -> Result<()> {
+        assert!(self.endpoint_watch.is_none(), "one endpoint watch per owner");
+        self.endpoint_watch = Some(self.register_readable(changes)?);
         self.endpoint_changed = true;
         Ok(())
     }
@@ -637,6 +717,8 @@ impl AdmissionQueue {
             endpoint_watch: None,
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
             endpoint_changed: false,
+            #[cfg(all(target_os = "macos", feature = "process"))]
+            finder_reader: None,
             events: Events::new(),
             listener,
             completion,
@@ -757,6 +839,8 @@ impl AdmissionQueue {
         None
     }
     fn finish_completions(&mut self, engine: &mut Engine) -> Result<()> {
+        #[cfg(all(not(target_os = "ios"), feature = "process"))]
+        engine.maintain_incognito()?;
         if MAX_BUFFERED.saturating_sub(self.allocated()) >= MAX_MESSAGE
             && let Some(task) = &self.bundle
             && let Some(preparation) = task.take()
@@ -829,12 +913,13 @@ impl AdmissionQueue {
                 self.rearm(index)?;
             }
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
-            if matches!(&self.pending[index].state, State::Service { ticket } if ticket.ready()) {
+            if matches!(&self.pending[index].state, State::Service { ticket } if ticket.ready() || ticket.persisted())
+            {
                 let credit = MAX_BUFFERED.saturating_sub(self.allocated());
                 if credit < MAX_MESSAGE {
                     break;
                 }
-                let State::Service { ticket } = std::mem::replace(
+                let State::Service { mut ticket } = std::mem::replace(
                     &mut self.pending[index].state,
                     State::Reading {
                         header: [0; codec::HEADER_LEN],
@@ -845,6 +930,12 @@ impl AdmissionQueue {
                 ) else {
                     unreachable!()
                 };
+                if let Some(admitted) = ticket.take_append_admission() {
+                    self.pending[index].reply(&Reply::Syscall(admitted), credit)?;
+                    self.pending[index].append_receipt = Some(ticket);
+                    self.rearm(index)?;
+                    continue;
+                }
                 let mut response =
                     engine.service_executor.take(ticket).map(Reply::Syscall).unwrap_or_else(
                         |error| Reply::Error {
@@ -879,11 +970,15 @@ impl AdmissionQueue {
                 ) else {
                     unreachable!()
                 };
+                let revision = engine
+                    .instance_store(ticket.context.instance)
+                    .ok()
+                    .and_then(|store| store.delivery_revision());
                 let outcome = engine
                     .file_service
                     .as_mut()
                     .expect("file ticket retains its executor")
-                    .take(&ticket, engine.services.store.delivery_revision());
+                    .take(&ticket, revision);
                 let Some(outcome) = outcome else {
                     // A recovery grant can be revoked after readiness. Keep the
                     // receipt and ownership until its worker cleanup completes.
@@ -928,6 +1023,36 @@ impl AdmissionQueue {
     fn finish_change_waits(&mut self, engine: &mut Engine) -> Result<()> {
         let current = engine.change_token();
         for index in 0..self.pending.len() {
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            match &mut self.pending[index].state {
+                State::Incognito(stream) => {
+                    if stream.refresh(engine)? {
+                        self.rearm(index)?;
+                    }
+                    continue;
+                }
+                State::WaitingIncognitoEnd(instance) => {
+                    if !engine.session_instances.is_private(*instance) {
+                        self.pending[index].reply(&Reply::IncognitoEnded, 256)?;
+                        self.rearm(index)?;
+                    }
+                    continue;
+                }
+                State::IncognitoEdit(receipt) => {
+                    use std::sync::mpsc::TryRecvError;
+                    let reply = match receipt.try_recv() {
+                        Ok(reply) => reply,
+                        Err(TryRecvError::Empty) => continue,
+                        Err(TryRecvError::Disconnected) => {
+                            Reply::Error { error: "Incognito run ended".into() }
+                        }
+                    };
+                    self.pending[index].reply(&reply, super::incognito::FRAME_BYTES)?;
+                    self.rearm(index)?;
+                    continue;
+                }
+                _ => {}
+            }
             if let State::AppWatch(watch) = &mut self.pending[index].state {
                 if watch.refresh(engine)? {
                     self.rearm(index)?;
@@ -946,12 +1071,17 @@ impl AdmissionQueue {
     }
     #[cfg(all(not(target_os = "ios"), feature = "process"))]
     fn finish_instance_events(&mut self, engine: &Engine) -> Result<()> {
-        let revision = engine.services.store.delivery_revision();
         let mut bytes = 0usize;
         let mut count = 0usize;
         for index in 0..self.pending.len() {
             if let State::InstanceEvents { channel } = &mut self.pending[index].state {
                 count += 1;
+                let binding =
+                    engine.session_instances.descriptor_ref(channel.context.instance).ok();
+                let store = binding
+                    .and_then(|binding| engine.instance_services(binding).ok())
+                    .map(|services| services.store.as_ref());
+                let revision = store.and_then(|store| store.delivery_revision());
                 let stop = (!engine.session_instances.owns_context(channel.context))
                     .then_some(crate::engine::service_events::StopReason::ContextUnavailable);
                 let mount_revision =
@@ -960,32 +1090,20 @@ impl AdmissionQueue {
                 if channel.needs_update(revision, mount_revision, stop) {
                     // Keep omitted personal roots in the dependency scope: a
                     // later authority change can make them eligible again.
-                    let binding = engine.session_instances.descriptor(channel.context.instance);
-                    let scope = binding.as_ref().ok().and_then(|binding| {
-                        super::service_call::instance_delivery_volumes(
-                            &engine.services.store,
-                            binding,
-                        )
-                        .ok()
+                    let scope = binding.and_then(|binding| {
+                        super::service_call::instance_delivery_volumes(store?, binding).ok()
                     });
-                    let ((revision, changed), (authority_revision, authority_changed)) = match scope
-                    {
-                        Some(scope) => (
-                            engine
-                                .services
-                                .store
-                                .delivery_scope_revision(channel.observed(), &scope),
-                            engine
-                                .services
-                                .store
-                                .delivery_snapshot_revision(channel.observed(), &scope),
-                        ),
-                        None => ((None, None), (None, None)),
-                    };
+                    let ((revision, changed), (authority_revision, authority_changed)) =
+                        match store.zip(scope) {
+                            Some((store, scope)) => (
+                                store.delivery_scope_revision(channel.observed(), &scope),
+                                store.delivery_snapshot_revision(channel.observed(), &scope),
+                            ),
+                            None => ((None, None), (None, None)),
+                        };
                     // Never advance to the second query's frontier: changes
                     // arriving between queries remain pending for the next pass.
-                    let revision =
-                        revision.filter(|_| authority_revision.is_some() && binding.is_ok());
+                    let revision = revision.filter(|_| authority_revision.is_some());
                     let data_revision = changed.unwrap_or(channel.data_revision());
                     let volumes = if revision.is_none() {
                         Err("Guest context delivery is unavailable".into())
@@ -1044,6 +1162,8 @@ impl AdmissionQueue {
         engine.start_network_work();
         self.finish_change_waits(engine)?;
         let now = Instant::now();
+        #[cfg(all(not(target_os = "ios"), feature = "process"))]
+        let deadline = deadline.into_iter().chain(engine.incognito.claim_deadline()).min();
         let timeout = if self.dispatchable(engine).is_some() {
             Some(Duration::ZERO)
         } else {
@@ -1102,6 +1222,20 @@ impl AdmissionQueue {
                     self.poller.modify(&self.completion, Event::readable(COMPLETION))?;
                 }
                 token => {
+                    #[cfg(all(target_os = "macos", feature = "process"))]
+                    if let Some((watched, descriptor)) = &self.finder_reader
+                        && token == *watched
+                    {
+                        let drives =
+                            engine.finder_drives.as_mut().expect("registered Finder reader");
+                        if drives.reader_ready() {
+                            self.poller.modify(descriptor, Event::readable(token))?;
+                        } else {
+                            self.poller.delete(descriptor)?;
+                            self.finder_reader = None;
+                        }
+                        continue;
+                    }
                     #[cfg(all(not(target_os = "ios"), feature = "process"))]
                     if let Some((watched, descriptor)) = &self.endpoint_watch
                         && token == *watched
@@ -1150,7 +1284,8 @@ impl AdmissionQueue {
                     self.last_io_token = token;
                     let persistent = self.pending[index].is_events();
                     #[cfg(all(not(target_os = "ios"), feature = "process"))]
-                    let event_writing = matches!(&self.pending[index].state, State::InstanceEvents { channel } if channel.writing());
+                    let event_writing = matches!(&self.pending[index].state, State::InstanceEvents { channel } if channel.writing())
+                        || matches!(&self.pending[index].state, State::Incognito(stream) if stream.writing());
                     #[cfg(not(all(not(target_os = "ios"), feature = "process")))]
                     let event_writing = false;
                     let writing = matches!(self.pending[index].state, State::Writing { .. })
@@ -1241,6 +1376,19 @@ impl AdmissionQueue {
             }
             crate::trace::mark("ipc.dispatch_start");
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            if matches!(
+                &request,
+                Request::StartIncognito { .. }
+                    | Request::IncognitoInstance { .. }
+                    | Request::WaitIncognitoEnd { .. }
+                    | Request::UpdateIncognito { .. }
+            ) || matches!(&request, Request::SelectPersonalVolumes {session,..}|Request::AddPersonalVolumes {session,..}|Request::PersonalVolumes {session}
+                    if engine.incognito.services(session).is_some())
+            {
+                self.dispatch_incognito(index, engine, request)?;
+                return Ok(());
+            }
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
             if let Request::InstanceEvents { context } = request {
                 let channels: Vec<_> = self
                     .pending
@@ -1259,10 +1407,11 @@ impl AdmissionQueue {
                         .session_instances
                         .authorize(context, &self.pending[index].stream)
                         .map_err(|error| error.to_string().into())
-                        .and_then(|_| {
+                        .and_then(|instance| {
+                            let store = &engine.instance_services(&instance)?.store;
                             crate::engine::service_events::channel::Channel::new(
                                 context,
-                                engine.services.store.delivery_revision(),
+                                store.delivery_revision(),
                                 engine.session_instances.mount_revision(context.instance),
                                 engine.instance_volumes(context)?,
                                 engine.services.store.guest_display_name().clone(),
@@ -1324,7 +1473,10 @@ impl AdmissionQueue {
                                 operation,
                                 kind,
                                 result,
-                                engine.services.store.delivery_revision(),
+                                engine
+                                    .instance_store(context.instance)
+                                    .ok()
+                                    .and_then(|store| store.delivery_revision()),
                             )),
                             credit,
                         )?;
@@ -1417,8 +1569,16 @@ impl AdmissionQueue {
                 assert!(self.bundle.is_none(), "one local preparation at a time");
                 #[cfg(all(not(target_os = "ios"), feature = "process"))]
                 if let Request::InstanceCompile { context, .. } = &request
-                    && let Err(error) =
-                        engine.session_instances.authorize(*context, &self.pending[index].stream)
+                    && let Err(error) = engine
+                        .session_instances
+                        .authorize(*context, &self.pending[index].stream)
+                        .and_then(|instance| {
+                            if engine.session_instances.is_private(instance.id) {
+                                Err("Incognito compilation belongs to its run".into())
+                            } else {
+                                Ok(())
+                            }
+                        })
                 {
                     self.error_reply(index, error.to_string())?;
                     return Ok(());
@@ -1498,6 +1658,67 @@ impl AdmissionQueue {
         }
         Ok(())
     }
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    fn dispatch_incognito(
+        &mut self,
+        index: usize,
+        engine: &mut Engine,
+        request: Request,
+    ) -> Result<()> {
+        let result = (|| -> Result<Option<State>> {
+            let peer = &self.pending[index].stream;
+            let reply = match request {
+                Request::StartIncognito { selector, root, user, grants } => {
+                    let stream = super::incognito::Stream::start(
+                        engine, peer, *selector, root, user, grants,
+                    )?;
+                    return Ok(Some(State::Incognito(Box::new(stream))));
+                }
+                Request::IncognitoInstance { instance } => engine.incognito_instance(instance)?,
+                Request::WaitIncognitoEnd { instance } => {
+                    if engine.session_instances.is_private(instance) {
+                        if self.pending.iter().any(|p| {
+                            p.incognito_observer == Some(instance)
+                                || matches!(p.state, State::WaitingIncognitoEnd(id) if id == instance)
+                        }) {
+                            return Err(
+                                "This incognito instance already has a lifetime observer".into()
+                            );
+                        }
+                        self.pending[index].reply(&Reply::IncognitoWatching { instance }, 256)?;
+                        self.pending[index].incognito_observer = Some(instance);
+                        return Ok(None);
+                    }
+                    Reply::IncognitoEnded
+                }
+                Request::PersonalVolumes { session } => {
+                    let services =
+                        engine.incognito.services(&session).ok_or("Incognito run ended")?;
+                    let reply = Reply::PersonalVolumes {
+                        volumes: engine.services.store.personal_volumes()?,
+                        grants: services.store.personal_volume_grants(&session)?,
+                        session,
+                    };
+                    let credit = MAX_BUFFERED - self.allocated();
+                    self.pending[index].reply(&reply, credit)?;
+                    return Ok(None);
+                }
+                request => {
+                    let receipt = engine.start_incognito_edit(request, peer)?;
+                    return Ok(Some(State::IncognitoEdit(receipt)));
+                }
+            };
+            self.pending[index].reply(&reply, super::incognito::FRAME_BYTES)?;
+            Ok(None)
+        })();
+        match result {
+            Ok(Some(state)) => self.pending[index].state = state,
+            Ok(None) => {}
+            Err(error) => self.pending[index]
+                .reply(&Reply::Error { error: error.to_string() }, super::incognito::FRAME_BYTES)?,
+        }
+        self.rearm(index)
+    }
     fn dispatch_wait(&mut self, index: usize, engine: &Engine, request: &Request) -> Result<bool> {
         if let Request::WatchAppBuilds { app } = request {
             if self.pending.iter().filter(|p| matches!(p.state, State::AppWatch(_))).count()
@@ -1543,6 +1764,10 @@ impl AdmissionQueue {
 }
 impl Drop for AdmissionQueue {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "macos", feature = "process"))]
+        if let Some((_, descriptor)) = &self.finder_reader {
+            let _ = self.poller.delete(descriptor);
+        }
         #[cfg(all(not(target_os = "ios"), feature = "process"))]
         if let Some((_, descriptor)) = &self.endpoint_watch {
             let _ = self.poller.delete(descriptor);
@@ -1565,6 +1790,8 @@ mod tests {
     use super::*;
     #[cfg(all(not(target_os = "ios"), feature = "process"))]
     mod files;
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    mod incognito;
     mod kv_rename;
     use std::io;
     fn encode_request(request: &Request) -> Result<codec::Bytes> {
@@ -1645,150 +1872,25 @@ mod tests {
     }
 
     #[test]
-    fn archived_nonfinite_fields_are_rejected_without_creating_objects() {
-        use crate::store::{Access, Id, object_contract::*};
-        use std::collections::BTreeMap;
-        let mut fixture = Fixture::new();
-        let root = fixture.engine.services.store.create_volume("Float values", false).unwrap();
-        let access = Access::owner(fixture.engine.services.store.account().id);
-        let type_id = Id::from_bytes([2; 16]);
-        let field_id = Id::from_bytes([3; 16]);
-        let schema = Schema {
-            types: BTreeMap::from([(
-                type_id,
-                TypeDeclaration {
-                    name: "Measurement".into(),
-                    deprecated: false,
-                    fields: BTreeMap::from([(
-                        field_id,
-                        FieldDeclaration {
-                            name: "value".into(),
-                            value_type: ValueType::Float,
-                            repeated: false,
-                            deprecated: false,
-                        },
-                    )]),
-                },
-            )]),
-        };
-        let entry = fixture
-            .engine
-            .services
-            .store
-            .create_database(
-                &access,
-                root.id,
-                "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema },
-            )
-            .unwrap();
-        let database =
-            crate::store::volume_index::EntryAddress { volume: root.id, entry: entry.id };
-        let Reply::ToolContext { context } = fixture.exchange(Request::ToolContextOpen {
-            scope: crate::engine::service_call::ToolScope::Account,
-        }) else {
-            panic!("tool context")
-        };
-        for (index, value) in
-            [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.5].into_iter().enumerate()
-        {
-            let call = crate::runtime::host::DataCall {
-                volume: *root.id.as_bytes(),
-                operation: crate::runtime::host::DataOperation::Create {
-                    entry_id: *database.entry.as_bytes(),
-                    type_id: *type_id.as_bytes(),
-                    fields: vec![crate::runtime::host::FieldChange {
-                        field_id: *field_id.as_bytes(),
-                        values: Some(vec![crate::runtime::host::Value::Float(value)]),
-                    }],
-                },
-            };
-            let operation = index as u64 + 1;
-            let Reply::Syscall(outcome) = fixture.exchange(Request::Syscall {
-                context,
-                operation,
-                mutation: operation,
-                call: Box::new(call.clone()),
-            }) else {
-                panic!("typed data outcome")
-            };
-            let result = outcome.take(context, operation, operation, &call);
-            assert_eq!(result.is_ok(), value.is_finite());
-            assert!(
-                fixture
-                    .engine
-                    .services
-                    .store
-                    .query_objects(&access, database, type_id, None, 64)
-                    .unwrap()
-                    .objects
-                    .len()
-                    == usize::from(value.is_finite())
-            );
-        }
-        assert_eq!(
-            fixture
-                .engine
-                .services
-                .store
-                .query_objects(&access, database, type_id, None, 64)
-                .unwrap()
-                .objects
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn same_name_object_database_recovery_preserves_content_through_ipc_and_restart() {
+    fn same_name_kv_recovery_preserves_content_through_ipc_and_restart() {
         use crate::engine::reply::DiagnosticReply;
-        use crate::store::initialization::InitialDatabaseKind;
         use crate::store::volume_index::{EntryAddress, EntryKind};
-        use crate::store::{Access, Id, LocalStore, object_contract::Value};
-        use std::collections::BTreeMap;
+        use crate::store::{Access, Id, LocalStore};
 
         let mut fixture = Fixture::new();
         let store = fixture.engine.services.store.clone();
         let access = Access::owner(store.account().id);
         let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../guests/todo/playbit-volumes.json"
+            "../../../guests/scorekeeper/playbit-volumes.json"
         ))
         .unwrap()
         .for_role(crate::package::AutomaticVolumeRole::Session);
         let volume =
             store.initialize_root(Id::generate().unwrap(), "My app", false, &declaration).unwrap();
-        let InitialDatabaseKind::ObjectDb { schema, .. } = declaration.databases[0].kind.clone()
-        else {
-            panic!("object database fixture")
-        };
-        let original = store
-            .create_database(
-                &access,
-                volume.id,
-                "data2",
-                EntryKind::ObjectDb { schema: Default::default() },
-            )
-            .unwrap();
+        let original =
+            store.create_database(&access, volume.id, "data2", EntryKind::KvDb {}).unwrap();
         let source = EntryAddress { volume: volume.id, entry: original.id };
-        assert!(matches!(
-            fixture.exchange(Request::Schema {
-                session: None,
-                database: source,
-                schema: schema.clone()
-            }),
-            Reply::Schema { ok: true, .. }
-        ));
-        let record = store
-            .create_object_with_fields(
-                &access,
-                source,
-                Id::from_bytes([1; 16]),
-                &BTreeMap::from([(
-                    Id::from_bytes([2; 16]),
-                    Some(vec![Value::Text("retained through recovery".into())]),
-                )]),
-            )
-            .unwrap();
+        store.kv_put(&access, source, b"entry", b"retained").unwrap();
         assert!(matches!(
             fixture.exchange(Request::RemoveEntry {
                 session: None,
@@ -1808,8 +1910,10 @@ mod tests {
         };
         assert_ne!(entry.id, original.id);
         let recovered = EntryAddress { volume: volume.id, entry: entry.id };
-        assert_eq!(store.schema(&access, recovered).unwrap(), schema);
-        assert_eq!(store.read_object(&access, recovered, record.object_id).unwrap(), record);
+        assert_eq!(
+            store.kv_read(&access, recovered, b"entry", 0, 8, None).unwrap().bytes,
+            b"retained"
+        );
         assert!(store.entry_details(&access, volume.id, original.id).unwrap().entry.deleted);
         assert!(matches!(
             fixture.exchange(Request::RecoverEntry {
@@ -1826,7 +1930,48 @@ mod tests {
         drop(engine);
         let reopened = LocalStore::open(directory.path().join("profile")).unwrap();
         assert_eq!(reopened.resolve_entry(&access, volume.id, "data2").unwrap().id, entry.id);
-        assert_eq!(reopened.read_object(&access, recovered, record.object_id).unwrap(), record);
+        assert_eq!(
+            reopened.kv_read(&access, recovered, b"entry", 0, 8, None).unwrap().bytes,
+            b"retained"
+        );
+    }
+
+    #[test]
+    fn volume_trash_hides_the_listing_while_the_running_session_keeps_its_data() {
+        // Exercise both management routes and a guest turn while the same root is in trash.
+        use crate::engine::{
+            input_event, local_owner_test_support::LocalApps, reply::DiagnosticReply,
+        };
+        use crate::store::Access;
+
+        let mut fixture = Fixture::new();
+        let store = fixture.engine.services.store.clone();
+        let volume = store.create_volume("Working notes", false).unwrap().id;
+        let access = Access::owner(store.account().id);
+        let entry = store.create_blob(&access, volume, "draft", b"same draft").unwrap();
+        let session =
+            fixture.engine.create_session(crate::engine::tests::button_package(), volume).unwrap();
+        let mut apps = LocalApps::default();
+        let instance = apps.open(&mut fixture.engine, &session.id).unwrap();
+        apps.settle();
+
+        assert!(
+            matches!(fixture.exchange(Request::TrashVolume { volume }), Reply::VolumeTrashed { trashed } if trashed == volume)
+        );
+        let listing = store.volume_listing().unwrap();
+        assert!(!listing.volumes.iter().any(|row| row.id == volume));
+        assert!(listing.trashed_volumes.iter().any(|row| row.id == volume));
+        apps.input(instance, input_event(2, 1, vec![]).unwrap()).unwrap();
+        assert_eq!(apps.apps.logs(instance).unwrap(), ["turn", "turn"]);
+        apps.quit(&mut fixture.engine, instance).unwrap();
+
+        assert!(
+            matches!(fixture.exchange(Request::RestoreVolume { volume }), Reply::Diagnostic(DiagnosticReply::VolumeRestored { restored }) if restored == volume)
+        );
+        let listing = store.volume_listing().unwrap();
+        assert!(listing.volumes.iter().any(|row| row.id == volume));
+        assert!(!listing.trashed_volumes.iter().any(|row| row.id == volume));
+        assert_eq!(store.read_blob_entry(&access, volume, entry.id).unwrap(), b"same draft");
     }
 
     struct Fixture {
@@ -2119,16 +2264,6 @@ mod tests {
         };
         assert_eq!(first.sequence, 1);
         assert!(first.stop.is_none());
-        let schema = crate::store::object_contract::Schema {
-            types: std::collections::BTreeMap::from([(
-                Id::from_bytes([91; 16]),
-                crate::store::object_contract::TypeDeclaration {
-                    name: "Scoped".into(),
-                    deprecated: false,
-                    fields: Default::default(),
-                },
-            )]),
-        };
         let owner = crate::store::Access::owner(f.engine.services.store.account().id);
         f.engine
             .services
@@ -2137,7 +2272,7 @@ mod tests {
                 &owner,
                 other.id,
                 "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: schema.clone() },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
         for _ in 0..8 {
@@ -2159,7 +2294,7 @@ mod tests {
                 &owner,
                 root.id,
                 "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
         for _ in 0..8 {
@@ -2176,10 +2311,11 @@ mod tests {
         f.engine
             .services
             .store
-            .create_object(
+            .kv_put(
                 &owner,
                 crate::store::volume_index::EntryAddress { volume: root.id, entry: entry.id },
-                Id::from_bytes([91; 16]),
+                b"key",
+                b"changed",
             )
             .unwrap();
         for _ in 0..8 {
@@ -2207,6 +2343,7 @@ mod tests {
             root.id,
             log,
             &entries,
+            crate::store::bloblog::ApReceipt::Batch,
             &f.engine.completion.wake,
         )
         .unwrap();
@@ -2283,6 +2420,51 @@ mod tests {
 
     #[cfg(all(not(target_os = "ios"), feature = "process"))]
     #[test]
+    fn offline_append_drain_keeps_its_terminal_reply_after_the_write_deadline() {
+        use crate::{
+            engine::service_call::ToolScope,
+            runtime::host::{DataCall, DataOperation},
+            store::{Access, Id},
+        };
+        let mut f = Fixture::new();
+        let store = &f.engine.services.store;
+        let volume = store.create_volume("Offline appends", true).unwrap().id;
+        let log = store.create_bloblog(&Access::owner(store.account().id), volume, "log").unwrap();
+        let (mut guest, server) = UnixStream::pair().unwrap();
+        let context =
+            f.engine.tool_contexts.open(store, ToolScope::Volume(volume), &server).unwrap();
+        let call = DataCall {
+            volume: *volume.as_bytes(),
+            operation: DataOperation::BloblogAppend {
+                log: *log.id.as_bytes(),
+                append_id: *Id::generate().unwrap().as_bytes(),
+                blobs: vec![b"queued".to_vec()],
+            },
+        };
+        let mut ticket = f.engine.begin_service(context, 1, 1, call, &server).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ticket.take_append_admission().is_none() {
+            assert!(Instant::now() < deadline, "append never reached the durable queue");
+            f.turn();
+        }
+
+        let mut pending = Pending::new(999, server);
+        pending.state = State::Service { ticket };
+        pending.deadline = Instant::now() - Duration::from_secs(1);
+        guest.write_all(&[ipc::AppendControl::Drain as u8]).unwrap();
+        assert!(pending.still_connected().unwrap());
+        assert!(!pending.expired());
+        let State::Service { ticket } = pending.state else { panic!("expected an append receipt") };
+        while !ticket.ready() {
+            assert!(Instant::now() < deadline, "append never returned its close receipt");
+            f.turn();
+        }
+        let reply = f.engine.service_executor.take(ticket).unwrap();
+        assert_eq!(reply.status, playbit_api::abi::syscall::Error::Closed as i32);
+    }
+
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    #[test]
     fn channel_socket_keeps_idle_receives_and_routes_acknowledgements() {
         use crate::{
             engine::session_instance::Context,
@@ -2290,7 +2472,7 @@ mod tests {
             store::Id,
         };
         let mut f = Fixture::new();
-        let root = crate::engine::tests::object_volume(&f.engine.services.store, "Channels", false);
+        let root = crate::engine::tests::kv_volume(&f.engine.services.store, "Channels", false);
         let session =
             f.engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
         let reserved = f.request(Request::InstanceReserve {
@@ -2351,15 +2533,12 @@ mod tests {
     fn binary_data_exchange_loss_preserves_owner_and_never_replays_creation() {
         use crate::{
             engine::session_instance::Context,
-            runtime::host::{
-                DataCall, DataOperation, DataResult, FieldChange, FieldDeclaration, Schema,
-                TypeDeclaration, Value as HostValue, ValueType,
-            },
+            runtime::host::{DataCall, DataOperation, DataResult},
             store::{Access, Id},
         };
         let mut f = Fixture::new();
         let root =
-            crate::engine::tests::object_volume(&f.engine.services.store, "Lost data reply", false);
+            crate::engine::tests::kv_volume(&f.engine.services.store, "Lost data reply", false);
         let session =
             f.engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
         let reserved = f.request(Request::InstanceReserve {
@@ -2388,43 +2567,28 @@ mod tests {
             assert!(archived.matches_request(request));
             rkyv::api::low::deserialize::<Reply, rkyv::rancor::Error>(archived).unwrap()
         };
-        let schema = DataCall {
+        let first = DataCall {
             volume: *root.id.as_bytes(),
-            operation: DataOperation::SchemaEstablish {
+            operation: DataOperation::KvPut {
                 entry_id: [5; 15],
-                schema: Schema {
-                    types: vec![TypeDeclaration {
-                        id: [1; 16],
-                        name: "Task".into(),
-                        deprecated: false,
-                        fields: vec![FieldDeclaration {
-                            id: [2; 16],
-                            name: "Title".into(),
-                            value_type: ValueType::Text,
-                            repeated: false,
-                            deprecated: false,
-                        }],
-                    }],
-                },
+                key: b"key".to_vec(),
+                value: vec![1],
             },
         };
         let request = Request::Syscall {
             context: context.into(),
             operation: 1,
             mutation: 1,
-            call: Box::new(schema.clone()),
+            call: Box::new(first.clone()),
         };
         let Reply::Syscall(outcome) = exchange(&mut f, &request) else { panic!("data completion") };
-        assert_eq!(outcome.take(context, 1, 1, &schema), Ok(DataResult::SchemaEstablished));
+        assert_eq!(outcome.take(context, 1, 1, &first), Ok(DataResult::KvWritten));
         let call = DataCall {
             volume: *root.id.as_bytes(),
-            operation: DataOperation::Create {
+            operation: DataOperation::KvPut {
                 entry_id: [5; 15],
-                type_id: [1; 16],
-                fields: vec![FieldChange {
-                    field_id: [2; 16],
-                    values: Some(vec![HostValue::Text("Exactly once".into())]),
-                }],
+                key: b"key".to_vec(),
+                value: b"Exactly once".to_vec(),
             },
         };
         let request = Request::Syscall {
@@ -2453,15 +2617,16 @@ mod tests {
             .engine
             .services
             .store
-            .query_objects(
+            .kv_read(
                 &Access::owner(f.engine.services.store.account().id),
-                crate::engine::tests::object_address(root.id),
-                Id::from_bytes([1; 16]),
+                crate::engine::tests::kv_address(root.id),
+                b"key",
+                0,
+                64,
                 None,
-                8,
             )
             .unwrap();
-        assert_eq!(page.objects.len(), 1);
+        assert_eq!(page.bytes, b"Exactly once");
         let Reply::Syscall(outcome) = exchange(&mut f, &request) else {
             panic!("duplicate rejection")
         };
@@ -2471,15 +2636,16 @@ mod tests {
             .engine
             .services
             .store
-            .query_objects(
+            .kv_read(
                 &Access::owner(f.engine.services.store.account().id),
-                crate::engine::tests::object_address(root.id),
-                Id::from_bytes([1; 16]),
+                crate::engine::tests::kv_address(root.id),
+                b"key",
+                0,
+                64,
                 None,
-                8,
             )
             .unwrap();
-        assert_eq!(page.objects.len(), 1);
+        assert_eq!(page.bytes, b"Exactly once");
     }
 
     #[test]
@@ -2672,7 +2838,7 @@ mod tests {
         let mut fixture = Fixture::new();
         let volume = crate::store::Id::generate().unwrap();
         let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../guests/todo/playbit-volumes.json"
+            "../../../guests/scorekeeper/playbit-volumes.json"
         ))
         .unwrap()
         .for_role(crate::package::AutomaticVolumeRole::Session);
@@ -2691,12 +2857,11 @@ mod tests {
         };
         let call = crate::runtime::host::DataCall {
             volume: *volume.as_bytes(),
-            operation: crate::runtime::host::DataOperation::Query {
+            operation: crate::runtime::host::DataOperation::KvKeys {
                 entry_id: *declaration.databases[0].id.as_bytes(),
-                type_id: [1; 16],
                 after: None,
-                limit: playbit_api::abi::syscall::MAX_PAGE_OBJECTS,
-                projection: None,
+                root: None,
+                limit: 16,
             },
         };
         let Reply::Syscall(outcome) = fixture.exchange(Request::Syscall {
@@ -2707,12 +2872,12 @@ mod tests {
         }) else {
             panic!("query outcome")
         };
-        let crate::runtime::host::DataResult::Page(page) =
+        let crate::runtime::host::DataResult::KvKeys(page) =
             outcome.take(context, 1, 0, &call).unwrap()
         else {
             panic!("page")
         };
-        assert_eq!(page.objects.len(), 1);
+        assert!(page.keys.is_empty());
         let status = fixture.request(Request::Status);
         assert_eq!(status["volumes"].as_array().unwrap().len(), 1);
     }

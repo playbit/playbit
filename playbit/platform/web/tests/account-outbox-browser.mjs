@@ -1,3 +1,5 @@
+import { bloblogOutboxCases } from './bloblog-outbox-browser.mjs';
+import { enqueueAppend } from '../src/bloblog-outbox.ts';
 import { numberedId } from './identifier-fixture.mjs';
 import { encodeId, validId } from '../src/identifier.ts';
 // Actual IndexedDB/WebCrypto. Run as a module worker; post {} for correctness or {benchmark:true,samples:1000}.
@@ -19,6 +21,12 @@ const summary = values => {
 };
 self.onmessage = async ({ data }) => {
     self.onmessage = null;
+    if (data.bloblogGuest) {
+        const { scope, intent, payload } = data.bloblogGuest;
+        try { await enqueueAppend(scope, intent, payload); self.postMessage({ saved: true }); }
+        catch (error) { self.postMessage({ error: error.stack }); }
+        self.close(); return;
+    }
     if (data.storageFormatCheck) {
         try { self.postMessage({ result: await webStorageFormatCases() }); }
         catch (error) { self.postMessage({ error: error.stack || error.message }); }
@@ -224,9 +232,10 @@ self.onmessage = async ({ data }) => {
             await recovery.store(snapshot);
             if (benchmark) recoveryTimings.push(now() - start);
         }
+        const bloblog = !benchmark && await bloblogOutboxCases();
         const typed_records = await webAccountRecordCases({ benchmark });
         const account_replica = await webAccountReplicaCases(accounts, { benchmark });
-        self.postMessage({ result: { typed_records, account_replica, checks: '128 existing versions retained; exact denial/version binding; native record encoding; stable replay; stale ACK; abort atomicity; stale preparation; one coalesced record; unacknowledged recovery local-only; commit-only notices and exact ACK notice',
+        self.postMessage({ result: { typed_records, account_replica, bloblog, checks: '128 existing versions retained; exact denial/version binding; native record encoding; stable replay; stale ACK; abort atomicity; stale preparation; one coalesced record; unacknowledged recovery local-only; commit-only notices and exact ACK notice',
             boundary: 'personalSelections through strict IndexedDB commit, remote adoption and recovery; excludes AP/UI',
             userAgent: navigator.userAgent, crossOriginIsolated,
             ...(benchmark ? { samples, total: summary(timings),

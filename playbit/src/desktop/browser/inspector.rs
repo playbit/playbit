@@ -49,7 +49,6 @@ impl Browser {
                     "Append log"
                 }
                 EntryKind::KvDb {} => "Key-value store",
-                EntryKind::ObjectDb { .. } => "Document database",
                 EntryKind::Blob { .. } => "Blob",
                 EntryKind::Directory {} => "Folder",
             }
@@ -77,22 +76,20 @@ impl Browser {
             false,
             |this, cx| {
                 this.retry_retired_kv_draft(cx);
-                this.retry_retired_record_draft(cx);
-                if !this.retired_kv_draft_pending() && !this.retired_record_draft_pending() {
+                if !this.retired_kv_draft_pending() {
                     this.error.clear();
                     this.alerted_error.clear();
                 }
             },
             cx,
         );
-        let busy = self.retired_kv_draft_busy(cx) || self.retired_record_draft_busy(cx);
+        let busy = self.retired_kv_draft_busy(cx);
         let discard = self.button(
             "discard-local-changes",
             "Discard Changes",
             busy,
             |this, cx| {
                 this.discard_retired_kv_draft(cx);
-                this.discard_retired_record_draft(cx);
                 this.error.clear();
                 if this.details.is_none() {
                     this.clear_selected_view(cx);
@@ -114,7 +111,10 @@ impl Browser {
         window_active: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let header = self.column_header("inspector-title", "Volume", window_active, cx);
+        let restore = self.trash.as_ref().and_then(|column| column.restore.clone());
+        let header = self
+            .column_header("inspector-title", "Volume", window_active, cx)
+            .when_some(restore, |header, restore| header.child(div().occlude().child(restore)));
         let id = self.identifier("volume-id", self.volume.id.to_string(), cx);
         let mut metadata = div()
             .flex()
@@ -133,6 +133,17 @@ impl Browser {
                 metadata =
                     metadata.child(self.metadata_row("volume-created", "Created", value, cx));
             }
+        }
+        if let Some(entered) =
+            self.volume_details.as_ref().and_then(|details| details.trash_since_ms)
+        {
+            let value = tabular_numerals(self.text(
+                "volume-trashed",
+                history::local_time(entered / 1000),
+                cx,
+            ))
+            .truncate();
+            metadata = metadata.child(self.metadata_row("volume-trashed", "Trashed", value, cx));
         }
         let permissions = self.volume_permissions_panel(window_active, cx);
         let mut history = div().flex().flex_col().flex_none().child(self.inspector_heading(

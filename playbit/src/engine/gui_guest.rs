@@ -70,6 +70,11 @@ struct Prepared {
 impl Prepared {
     fn load_compiled(&mut self) -> Result<()> {
         let _timing = crate::trace::Span::new("guest.compiled.admission");
+        // Incognito executions compile on this resident worker. The per-run runtime
+        // cache is reclaimed with its private build directory.
+        if self.admission.session_reference.is_none() {
+            return Ok(());
+        }
         let profile = &self.profile;
         let runtime = &self.runtime;
         let admission = &self.admission;
@@ -145,8 +150,9 @@ impl Prepared {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct GuestOptions {
+    pub private_path: Option<std::path::PathBuf>,
     pub fuel_limit: Option<std::num::NonZeroU64>,
     pub renderer: super::GuestRenderer,
 }
@@ -178,8 +184,12 @@ impl Guest {
         options: impl Into<GuestOptions>,
     ) -> Result<Self> {
         let admission = claim(profile, instance, session, root)?;
-        let package = read_package(profile, &admission.instance.build)?;
-        Self::create(profile, admission, package, wake, options.into())
+        let options = options.into();
+        let package = read_package(
+            options.private_path.as_deref().unwrap_or(profile),
+            &admission.instance.build,
+        )?;
+        Self::create(profile, admission, package, wake, options)
     }
     /// Reconstruction after restart or selected-build adoption. Record
     /// the exact target before admission: a lost reply or failed construction
@@ -192,47 +202,10 @@ impl Guest {
         options: impl Into<GuestOptions>,
         stop_reason: Option<super::service_events::StopReason>,
     ) -> Result<Self> {
-        let Reply::InstanceStatus { incarnation, .. } =
-            ipc::call_archive(profile, &Request::InstanceInspect { request: None })?
-                .into_owned()?
-        else {
-            return Err("Unexpected engine recovery-incarnation reply".into());
-        };
-        if stop_reason == Some(super::service_events::StopReason::ContextUnavailable)
-            && incarnation == prior.context.incarnation
-        {
-            // A stale syscall can precede the ordered selected-build notice.
-            // Probe this exact owner independently of catalog visibility/access.
-            let Reply::InstanceStopReason { incarnation: observed, reason, .. } =
-                ipc::call_archive(
-                    profile,
-                    &Request::InstanceStopReason { context: prior.context },
-                )?
-                .into_owned()?
-            else {
-                return Err("Unexpected stopped-owner classification reply".into());
-            };
-            if observed != incarnation {
-                return Err("The engine changed during app-stop classification; \
-                    inspect it again before recovery"
-                    .into());
-            }
-            match reason {
-                super::service_events::StopReason::ContextUnavailable => {
-                    return Err(RecoveryError::ContextUnavailable.into());
-                }
-                super::service_events::StopReason::SelectedBuildChanged => {}
-            }
-        }
-        let Reply::SessionPrepared(prepared) = ipc::call_archive(
-            profile,
-            &Request::PrepareSession { session: prior.instance.session.clone() },
-        )?
-        .into_owned()?
-        else {
-            return Err("Unexpected prepared reconstruction reply".into());
-        };
-        let target = (incarnation, prepared.session.resolved_build_id.clone());
+        let options = options.into();
+        let target =
+            Self::recovery_target(profile, prior, options.private_path.is_some(), stop_reason)?;
+        let incarnation = target.0;
         if target == *attempted {
             return Err(RecoveryError::AlreadyAttempted.into());
         }
@@ -264,15 +237,102 @@ impl Guest {
             || admission.instance.account != prior.instance.account
             || admission.instance.session != prior.instance.session
             || admission.instance.root != prior.instance.root
-            || admission.instance.extra_volumes != prior.instance.extra_volumes
+            || (prior.session_reference.is_some()
+                && admission.instance.extra_volumes != prior.instance.extra_volumes)
             || admission.instance.host_mounts != prior.instance.host_mounts
         {
             return Err(
                 "Recovery did not establish a fresh context for this exact session instance".into(),
             );
         }
-        let package = read_package(profile, &admission.instance.build)?;
-        Self::create(profile, admission, package, wake, options.into())
+        let package = read_package(
+            options.private_path.as_deref().unwrap_or(profile),
+            &admission.instance.build,
+        )?;
+        Self::create(profile, admission, package, wake, options)
+    }
+    fn recovery_target(
+        profile: &Path,
+        prior: &Admission,
+        private: bool,
+        stop_reason: Option<super::service_events::StopReason>,
+    ) -> Result<(Id, String)> {
+        let Reply::InstanceStatus { incarnation, .. } =
+            ipc::call_archive(profile, &Request::InstanceInspect { request: None })?
+                .into_owned()?
+        else {
+            return Err("Unexpected engine recovery-incarnation reply".into());
+        };
+        if private && incarnation != prior.context.incarnation {
+            return Err(RecoveryError::ContextUnavailable.into());
+        }
+        if stop_reason == Some(super::service_events::StopReason::ContextUnavailable)
+            && incarnation == prior.context.incarnation
+        {
+            Self::check_stopped_owner(profile, prior, private, incarnation)?;
+        }
+        let build = if private {
+            match ipc::call_archive(
+                profile,
+                &Request::IncognitoInstance { instance: prior.instance.id },
+            )?
+            .into_owned()?
+            {
+                Reply::IncognitoReady { session, .. } => session.resolved_build_id,
+                _ => return Err(RecoveryError::ContextUnavailable.into()),
+            }
+        } else {
+            let Reply::SessionPrepared(prepared) = ipc::call_archive(
+                profile,
+                &Request::PrepareSession { session: prior.instance.session.clone() },
+            )?
+            .into_owned()?
+            else {
+                return Err("Unexpected prepared reconstruction reply".into());
+            };
+            prepared.session.resolved_build_id
+        };
+        Ok((incarnation, build))
+    }
+    fn check_stopped_owner(
+        profile: &Path,
+        prior: &Admission,
+        private: bool,
+        incarnation: Id,
+    ) -> Result<()> {
+        // A stale syscall can precede the ordered selected-build notice.
+        // Probe this exact owner independently of catalog visibility/access.
+        let probe =
+            ipc::call_archive(profile, &Request::InstanceStopReason { context: prior.context });
+        if private
+            && probe.as_ref().is_err_and(|error| error.is::<ipc::RejectedReply>())
+            && matches!(
+                ipc::call_archive(
+                    profile,
+                    &Request::IncognitoInstance { instance: prior.instance.id }
+                )?
+                .archived(),
+                crate::engine::reply::ArchivedReply::IncognitoEnded
+            )
+        {
+            return Err(RecoveryError::ContextUnavailable.into());
+        }
+        let Reply::InstanceStopReason { incarnation: observed, reason, .. } =
+            probe?.into_owned()?
+        else {
+            return Err("Unexpected stopped-owner classification reply".into());
+        };
+        if observed != incarnation {
+            return Err("The engine changed during app-stop classification; \
+                inspect it again before recovery"
+                .into());
+        }
+        match reason {
+            super::service_events::StopReason::ContextUnavailable => {
+                Err(RecoveryError::ContextUnavailable.into())
+            }
+            super::service_events::StopReason::SelectedBuildChanged => Ok(()),
+        }
     }
     fn create(
         profile: &Path,
@@ -306,11 +366,17 @@ impl Guest {
         wake: Arc<dyn Fn() + Send + Sync>,
         options: GuestOptions,
     ) -> Result<Prepared> {
-        admission.session_reference.validate()?;
-        if admission.context.instance != admission.instance.id
+        if let Some(reference) = &admission.session_reference {
+            reference.validate()?;
+        }
+        if options.private_path.is_some() != admission.session_reference.is_none()
+            || admission.context.instance != admission.instance.id
             || admission.context.owner_generation != admission.instance.owner_generation
             || admission.instance.state != super::session_instance::State::Owned
-            || admission.session_reference.internal_id() != admission.instance.session
+            || admission
+                .session_reference
+                .as_ref()
+                .is_some_and(|reference| reference.internal_id() != admission.instance.session)
             || admission.session.id != admission.instance.session
             || admission.session.resolved_build_id != admission.instance.build
             || admission.session.root_volume != admission.instance.root
@@ -346,11 +412,15 @@ impl Guest {
             required_capabilities: package.required_host_features().iter().cloned().collect(),
             participants: vec![],
         };
-        let runtime = Runtime::with_fuel_limit(options.fuel_limit)?;
+        let mut runtime = Runtime::with_fuel_limit(options.fuel_limit)?;
+        if let Some(path) = &options.private_path {
+            runtime = runtime.with_cache(Arc::new(super::compiled_cache::Cache::open(path)?));
+        }
         let wasm = package.wasm()?;
         let (mut host, inbox) = GuestHost::start(profile.to_owned(), admission.context, wake)?;
         host.renderer = options.renderer;
-        host.session_key_secret = Some(admission.session_reference.key_secret());
+        host.session_key_secret =
+            admission.session_reference.as_ref().map(|reference| reference.key_secret());
         context.volumes =
             match host.prepare_files(context.volumes, admission.instance.restore_host_mounts) {
                 Ok(volumes) => volumes,
@@ -455,13 +525,7 @@ impl Guest {
             }
         }
         for ready in self.inbox.ready() {
-            let result = match ready.kind {
-                EventKind::ObjectCreationReady => {
-                    self.guest.notify_creation(ready.generation, ready.token)
-                }
-                EventKind::DataReady => self.guest.notify_data(ready.generation, ready.token),
-                _ => unreachable!("data host produces only data and creation readiness"),
-            };
+            let result = self.guest.notify_data(ready.generation, ready.token);
 
             if let Err(error) = result {
                 self.inbox.defer(ready);

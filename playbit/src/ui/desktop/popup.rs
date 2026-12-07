@@ -109,7 +109,7 @@ impl Request {
             opening_press: false,
             prepare_guest: None,
             update_action: None,
-            display: window.display(cx).map(|display| display.bounds()).unwrap_or(window.bounds()),
+            display: popup_display_bounds(window, cx),
             anchor: screen_bounds,
             label: Some(label),
             above: false,
@@ -125,6 +125,12 @@ impl Request {
 
     pub fn above_button(mut self) -> Self {
         self.label = None;
+        self.above = true;
+        self
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    pub(super) fn above_select_button(mut self) -> Self {
         self.above = true;
         self
     }
@@ -571,17 +577,6 @@ pub fn dismiss(cx: &mut App) {
         active.selected.set(None);
     }
     finish(cx);
-}
-
-/// Retire cached presentation before replacing a host's profile/UI owners.
-/// A later menu must receive a live window rather than a closed cached handle.
-pub fn retire(cx: &mut App) {
-    dismiss(cx);
-    if cx.has_global::<Coordinator>()
-        && let Some(menu) = cx.global_mut::<Coordinator>().idle_menu.take()
-    {
-        let _ = menu.update(cx, |_, window, _| window.remove_window());
-    }
 }
 
 fn finish(cx: &mut App) {
@@ -1367,6 +1362,31 @@ fn native_window(window: &Window) -> Option<*mut Object> {
     Some(unsafe { msg_send![view, window] })
 }
 
+// Match the display-relative, top-left coordinates used by the owner and the
+// popup. The visible frame excludes the menu bar and the Dock.
+fn popup_display_bounds(window: &Window, cx: &App) -> Bounds<Pixels> {
+    if let Some(owner) = native_window(window) {
+        let screen: *mut Object = unsafe { msg_send![owner, screen] };
+        if !screen.is_null() {
+            let frame: NSRect = unsafe { msg_send![screen, frame] };
+            let visible: NSRect = unsafe { msg_send![screen, visibleFrame] };
+            return display_relative_bounds(frame, visible);
+        }
+    }
+    window.display(cx).map(|display| display.bounds()).unwrap_or(window.bounds())
+}
+
+fn display_relative_bounds(frame: NSRect, visible: NSRect) -> Bounds<Pixels> {
+    Bounds::new(
+        point(
+            px((visible.origin.x - frame.origin.x) as f32),
+            px((frame.origin.y + frame.size.height - visible.origin.y - visible.size.height)
+                as f32),
+        ),
+        size(px(visible.size.width as f32), px(visible.size.height as f32)),
+    )
+}
+
 fn show_menu(
     native: *mut Object,
     view: *mut Object,
@@ -1634,6 +1654,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn long_popup_respects_the_visible_frame_of_an_offset_display(cx: &mut gpui::TestAppContext) {
+        use cocoa::foundation::NSSize;
+
+        let handle = menu(cx);
+        handle
+            .update(cx, |_, window, cx| {
+                let mut request = Request::context(
+                    window,
+                    point(px(520.), px(402.)),
+                    (0..20).map(|index| action(index, "Field type", false)).collect(),
+                    Rc::new(|_, _| {}),
+                    cx,
+                );
+                let screen = NSRect::new(NSPoint::new(-600., -200.), NSSize::new(600., 460.));
+                let visible = NSRect::new(NSPoint::new(-556., -180.), NSSize::new(556., 416.));
+                request.display = display_relative_bounds(screen, visible);
+                request.label = Some("Field type".into());
+                let request = request.above_select_button();
+
+                assert_eq!(request.display.origin, point(px(44.), px(24.)));
+                assert_eq!(place(&request, px(160.), px(100.)).bottom(), request.anchor.top());
+                let full_height = menu_height(&request.items, request.scale, request.pixel_scale);
+                assert!(full_height > request.display.size.height);
+                let bounds = place(&request, px(160.), request.display.size.height - px(8.));
+                assert_eq!(bounds.top(), request.display.top() + px(4.));
+                assert_eq!(bounds.bottom(), request.display.bottom() - px(4.));
+                assert_eq!(bounds.right(), request.display.right() - px(4.));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn emphasized_update_keeps_ordinary_selection_and_keyboard_activation(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1742,7 +1794,7 @@ mod tests {
                     );
 
                     if let MenuEntry::Action { icon, .. } = &mut request.items[0] {
-                        *icon = Some(MenuGlyph::Asset("entry-object-db"));
+                        *icon = Some(MenuGlyph::Asset("entry-kv-db"));
                     }
                     let mut request = request.align_icon_to_button();
                     // Match the actual snapped row padding, check column and 16dp glyph,

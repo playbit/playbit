@@ -159,36 +159,6 @@ fn open(
     let database = host.entry_database(&volume, entry)?;
     Ok((volume, database, entry))
 }
-#[unsafe(no_mangle)]
-pub extern "C" fn pb_bloblog_cache_append(length: usize) -> i32 {
-    call(length, 32 + 104 + crate::store::bloblog::MAX_BYTES, |host, bytes| {
-        if bytes.len() < 36 {
-            return Err(Error::InvalidArgument);
-        }
-        let volume = Id::from_bytes(bytes[..16].try_into().map_err(map_error)?);
-        let entry = EntryId::from_bytes(bytes[16..31].try_into().map_err(map_error)?)
-            .map_err(store_error)?;
-        let offset = 32 + bytes[31] as usize;
-        let batch = bytes.get(offset..).ok_or(Error::InvalidArgument)?;
-        let entries = crate::store::bloblog::decode(batch).map_err(store_error)?;
-        let (volume, database, entry) = open(
-            host,
-            &Address { volume, database: DatabaseId::Entry(entry) },
-            LogAccess::Replica,
-        )?;
-        Log {
-            database: &*database,
-            volume: volume.id,
-            entry,
-            encryption_key: None,
-            now: unsafe { now() } as u64,
-        }
-        .apply(&entries, false)
-        .map_err(store_error)?;
-        Ok(Vec::new())
-    })
-}
-
 fn call(length: usize, limit: usize, run: impl FnOnce(&Host, &[u8]) -> Result<Vec<u8>>) -> i32 {
     crate::platform::failure::guard();
     let result = (|| {

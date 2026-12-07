@@ -14,7 +14,7 @@ class FixtureArguments(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             output = root / 'fixture.pbapp'
-            result = subprocess.run([sys.executable, str(SCRIPT), 'todo', str(output),
+            result = subprocess.run([sys.executable, str(SCRIPT), 'shared-note', str(output),
                                      '--kit', str(root / 'missing.app'), '--profile', 'debug'],
                                     cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
@@ -22,7 +22,7 @@ class FixtureArguments(unittest.TestCase):
             self.assertEqual(list(root.iterdir()), [])
 
     def test_kit_and_profile_are_required(self):
-        result = subprocess.run([sys.executable, str(SCRIPT), 'todo', 'unused.pbapp'],
+        result = subprocess.run([sys.executable, str(SCRIPT), 'shared-note', 'unused.pbapp'],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn('--kit', result.stderr)

@@ -249,19 +249,17 @@ test('World entry overrides authorize the writable KV and protect its read-only 
     for (const slot of [3, 4, 67, 68]) assert.equal(guest.pb_sync_begin(slot, 1), -2);
 });
 
-test('projected publisher and guest share the KV ceiling while the credentialed publisher Root retains schema rights', async () => {
+test('projected publisher and guest share entry-scoped KV access while a credentialed publisher can write its Root', async () => {
     const allowed = (engine, handle, rights) => engine.host.exports.pb_web_volume_authorize(handle >> 32n, Number(handle & 0xffffffffn), rights);
     for (const account of [app.publisher, id(2)]) {
         const { engine, world } = await openWorld(undefined, undefined, account);
         assert.equal(allowed(engine, world, 1), 0);
         assert.equal(allowed(engine, world, 2), -2);
         assert.equal(allowed(engine, world, 4), -2);
-        assert.equal(engine.edit(true), -2);
         assert(put(engine, resolve(engine, world, 'world-state'), 2, 10) instanceof Uint8Array);
     }
-    const { engine } = await initialize(id(3, 32), app.publisher, id(43), undefined, undefined, bootstrap(id(90)).local, contents, true);
+    const { engine } = await initialize(id(3, 32), app.publisher, id(43), undefined, undefined, empty, contents, true);
     assert.equal(allowed(engine, select(engine, 1), 7), 0);
-    assert.equal(engine.edit(true), 0);
 });
 
 test('withdrawing the admitted World fences cached handles and leaves private Shared changes live', async () => {

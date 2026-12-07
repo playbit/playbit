@@ -4,233 +4,29 @@ use gpui::EntityInputHandler;
 use std::cell::{Cell, RefCell};
 
 #[gpui::test]
-fn channel_selection_precedes_authentication_and_admits_only_one_switch(
-    cx: &mut gpui::TestAppContext,
-) {
-    // The shared view delegates profile work; a pending switch cannot submit
-    // credentials or accept another environment choice.
-    let selected = Rc::new(RefCell::new(Vec::new()));
-    let sent = Rc::new(RefCell::new(Vec::new()));
-    let dispatch = sent.clone();
-    let (_, view) = cx.update(|cx| {
-        open(
-            ReleaseChannel::Public,
-            false,
-            Rc::new(move |work, _| {
-                record_submission(&dispatch, work);
-                Ok(())
-            }),
-            Rc::new(|_| {}),
-            cx,
-        )
-        .unwrap()
-    });
-    let received = selected.clone();
-    view.update(cx, |view, cx| {
-        view.show_environment_selector(
-            Some(Rc::new(move |channel, _| {
-                received.borrow_mut().push(channel);
-                Ok(())
-            })),
-            cx,
-        );
-        view.change_channel(ReleaseChannel::Testing, cx);
-        view.change_channel(ReleaseChannel::Testing, cx);
-        view.submit(cx);
-        assert!(view.channel_busy);
-    });
-    assert_eq!(*selected.borrow(), [ReleaseChannel::Testing]);
-    assert!(sent.borrow().is_empty());
-    view.update(cx, |view, cx| {
-        view.channel_failed("Close the other Playbit app and retry".into(), cx);
-        assert_eq!(view.channel, ReleaseChannel::Public);
-        assert!(!view.channel_busy);
-        assert_eq!(view.flow.error, "Close the other Playbit app and retry");
-        view.change_channel(ReleaseChannel::Testing, cx);
-    });
-    assert_eq!(*selected.borrow(), [ReleaseChannel::Testing, ReleaseChannel::Testing]);
-    assert!(sent.borrow().is_empty());
-}
-
-#[gpui::test]
-fn rejected_channel_selection_keeps_the_original_environment_and_error(
-    cx: &mut gpui::TestAppContext,
-) {
-    // A host refusal never relabels the current profile or starts enrollment.
-    let (_, view) = cx.update(|cx| {
-        open(ReleaseChannel::Public, false, Rc::new(|_, _| Ok(())), Rc::new(|_| {}), cx).unwrap()
-    });
-    view.update(cx, |view, cx| {
-        view.show_environment_selector(
-            Some(Rc::new(|_, _| Err("Another app is still using Public".into()))),
-            cx,
-        );
-        view.change_channel(ReleaseChannel::Testing, cx);
-        assert_eq!(view.channel, ReleaseChannel::Public);
-        assert!(!view.channel_busy);
-        assert_eq!(view.flow.error, "Another app is still using Public");
-        view.flow.step = Step::Code;
-        view.change_channel(ReleaseChannel::Testing, cx);
-        assert!(!view.channel_busy);
-    });
-}
-
-#[gpui::test]
-fn channel_failures_keep_the_current_setup_form_and_can_retry_the_switch(
-    cx: &mut gpui::TestAppContext,
-) {
-    // Both immediate refusal and background failure leave the current setup
-    // choice editable; retrying a switch must not acknowledge the account key.
-    for (step, deferred) in [Step::Name, Step::SaveKey]
-        .into_iter()
-        .flat_map(|step| [false, true].map(|deferred| (step, deferred)))
-    {
-        let attempts = Rc::new(Cell::new(0));
-        let selected = attempts.clone();
-        let sent = Rc::new(RefCell::new(Vec::new()));
-        let dispatch = sent.clone();
-        let (window, view) = cx.update(|cx| {
-            open(
-                ReleaseChannel::Public,
-                false,
-                Rc::new(move |work, _| {
-                    record_submission(&dispatch, work);
-                    Ok(())
-                }),
-                Rc::new(|_| {}),
-                cx,
-            )
-            .unwrap()
-        });
-        view.update(cx, |view, cx| {
-            view.flow = Flow::new(true);
-            view.flow.step = step;
-            view.flow.saved_key = crate::store::account_key::format(&[3; 16]);
-            view.saved.update(cx, |field, cx| field.acknowledge(None, &view.flow.saved_key, cx));
-            view.show_environment_selector(
-                Some(Rc::new(move |_, _| {
-                    selected.set(selected.get() + 1);
-                    if deferred { Ok(()) } else { Err("Another app is still using Public".into()) }
-                })),
-                cx,
-            );
-            view.change_channel(ReleaseChannel::Testing, cx);
-            if deferred {
-                view.channel_failed("Another app is still using Public".into(), cx);
-            }
-            assert_eq!(view.flow.step, step);
-            assert!(!view.flow.error_screen());
-            assert!(!view.channel_busy);
+fn sign_in_labels_only_non_public_environments(cx: &mut gpui::TestAppContext) {
+    for channel in ReleaseChannel::ALL {
+        let (window, _) = cx.update(|cx| {
+            open(channel, false, Rc::new(|_, _| Ok(())), Rc::new(|_| {}), cx).unwrap()
         });
         cx.run_until_parked();
         window
             .update(cx, |_, window, _| {
-                let nodes: Vec<_> = window.accessibility_nodes_for_test().map(|(_, n)| n).collect();
-                assert!(nodes.iter().any(|n| {
-                    n.role() == gpui::accesskit::Role::ComboBox
-                        && n.label() == Some("Environment: Public")
-                        && !n.is_disabled()
-                }));
-                let field = nodes
-                    .iter()
-                    .find(|n| {
-                        n.placeholder()
-                            == Some(if step == Step::Name {
-                                "Display name"
-                            } else {
-                                "Saved account key"
-                            })
-                    })
-                    .expect("the current setup field remains visible");
-                assert_eq!(field.is_read_only(), step == Step::SaveKey);
-                let primary = nodes
-                    .iter()
-                    .find(|n| {
-                        n.label()
-                            == Some(if step == Step::Name {
-                                "Done"
-                            } else {
-                                "I have saved my account key"
-                            })
-                    })
-                    .expect("the current setup action remains visible");
-                assert_eq!(primary.is_disabled(), step == Step::Name);
+                let indicator = window
+                    .accessibility_nodes_for_test()
+                    .map(|(_, node)| node)
+                    .find(|node| node.value() == Some("[testing]"));
+                if channel == ReleaseChannel::Public {
+                    assert!(indicator.is_none());
+                } else {
+                    let indicator = indicator.expect("Testing label");
+                    assert_eq!(indicator.role(), gpui::accesskit::Role::Label);
+                    assert!(indicator.is_read_only());
+                }
             })
             .unwrap();
-        assert!(sent.borrow().is_empty());
-        view.update(cx, |view, cx| view.change_channel(ReleaseChannel::Testing, cx));
-        assert_eq!(attempts.get(), 2);
-        assert!(sent.borrow().is_empty(), "switching never submits the setup form");
         window.update(cx, |_, window, _| window.remove_window()).unwrap();
     }
-}
-
-#[gpui::test]
-fn locked_public_account_can_select_testing_without_providing_its_key(
-    cx: &mut gpui::TestAppContext,
-) {
-    // Recovery belongs to Public. Its saved account cannot force a support
-    // user to unlock Public before choosing an independent Testing profile.
-    let selected = Rc::new(Cell::new(None));
-    let sent = Rc::new(RefCell::new(Vec::new()));
-    let dispatch = sent.clone();
-    let (_, view) = cx.update(|cx| {
-        open(
-            ReleaseChannel::Public,
-            false,
-            Rc::new(move |work, _| {
-                record_submission(&dispatch, work);
-                Ok(())
-            }),
-            Rc::new(|_| {}),
-            cx,
-        )
-        .unwrap()
-    });
-    let chosen = selected.clone();
-    view.update(cx, |view, cx| {
-        view.show_environment_selector(
-            Some(Rc::new(move |channel, _| {
-                chosen.set(Some(channel));
-                Ok(())
-            })),
-            cx,
-        );
-        view.flow = Flow::new(true);
-        let recovery = view.flow.start().unwrap();
-        view.change_channel(ReleaseChannel::Testing, cx);
-        assert_eq!(selected.get(), None, "an admitted recovery action must finish first");
-        view.receive(
-            recovery.ticket,
-            Ok(Reply::Recovery(crate::engine::reply::RecoveryStatus::Locked {
-                revision: 1,
-                pending_save: false,
-            })),
-            cx,
-        );
-        let profile = sent.borrow_mut().pop().expect("account metadata lookup");
-        assert!(matches!(profile.command, flow::Command::Profile));
-        view.receive(
-            profile.ticket,
-            Ok(Reply::Profile {
-                account: crate::identifier::encode(&[1; 16]),
-                email: "public@example.invalid".into(),
-                profile: crate::engine::reply::AccountProfile {
-                    agreement_required: false,
-                    replacement_required: false,
-                    display_name: None,
-                    unlocked: false,
-                    initialized: true,
-                },
-            }),
-            cx,
-        );
-        assert_eq!(view.flow.step, Step::RestoreKey);
-        view.change_channel(ReleaseChannel::Testing, cx);
-        assert_eq!(selected.get(), Some(ReleaseChannel::Testing));
-        assert!(view.channel_busy);
-    });
-    assert!(sent.borrow().is_empty(), "switching never submits the old account's key");
 }
 
 // Existing submission tests leave optional lookup unresolved; it must not block input.
@@ -983,16 +779,6 @@ fn tab_cycles_fields_and_enabled_button_in_both_directions(cx: &mut gpui::TestAp
                 field.replace_text_in_range(None, "replacement@example.test", window, cx);
                 assert_eq!(field.text(), "replacement@example.test");
             });
-        })
-        .unwrap();
-    view.update(cx, |view, cx| view.show_environment_selector(Some(Rc::new(|_, _| Ok(()))), cx));
-    cx.run_until_parked();
-    cx.simulate_keystrokes(window.into(), "shift-tab");
-    window
-        .update(cx, |view, window, cx| {
-            let selector = view.channel_control.as_ref().unwrap().read(cx);
-            assert!(selector.focused(window));
-            assert!(selector.keyboard_focus_visible(window));
         })
         .unwrap();
 }

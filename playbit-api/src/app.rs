@@ -953,7 +953,7 @@ mod tests {
         let optional = OPTIONAL_EVENT_KIND_BIT | 999;
         let mut host = ViewHost::default();
         let mut state = ContextState::default();
-        host.push(EventKind::ObjectCreationReady, 0, &[7; 8]);
+        host.push(EventKind::FileCopyReady, 0, &[7; 8]);
         host.push_raw(optional, 0, &[]);
         host.push_raw(optional, 0, &vec![3; MAX_EVENT_BYTES]);
         host.push(EventKind::Click, 1, &[]);
@@ -964,7 +964,7 @@ mod tests {
         assert_eq!(context.event_status(), Ok(()));
         assert_eq!(
             context.raw_events().map(|event| event.kind).collect::<Vec<_>>(),
-            [EventKind::ObjectCreationReady, EventKind::Click]
+            [EventKind::FileCopyReady, EventKind::Click]
         );
         assert_eq!(context.raw_events().next().expect("retained completion").data, &[7; 8]);
         assert!(host.events.is_empty());
@@ -997,16 +997,16 @@ mod tests {
     #[test]
     fn unknown_mandatory_event_delivers_prior_completions_then_stops_explicitly() {
         use crate::abi::syscall::{EventKind, OPTIONAL_EVENT_KIND_BIT};
-        for kind in [999, OPTIONAL_EVENT_KIND_BIT | EventKind::ObjectCreationReady as u32] {
+        for kind in [999, OPTIONAL_EVENT_KIND_BIT | EventKind::FileCopyReady as u32] {
             let mut host = ViewHost::default();
-            host.push(EventKind::ObjectCreationReady, 0, &[7; 8]);
+            host.push(EventKind::FileCopyReady, 0, &[7; 8]);
             host.push_raw(kind, 0, &[]);
             host.push(EventKind::Click, 1, &[]);
             let mut application = App {
                 turn: Box::new(|context, _| {
                     let events = context.raw_events().collect::<Vec<_>>();
                     assert_eq!(events.len(), 1);
-                    assert_eq!(events[0].kind, EventKind::ObjectCreationReady);
+                    assert_eq!(events[0].kind, EventKind::FileCopyReady);
                     assert_eq!(events[0].data, &[7; 8]);
                     assert_eq!(context.event_status(), Err(Error::Unsupported));
                     assert_eq!(

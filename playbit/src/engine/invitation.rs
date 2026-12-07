@@ -128,6 +128,7 @@ impl Engine {
     ) -> Result<Vec<crate::store::InvitationPreview>> {
         if let Some(session) = self.services.store.transient_desktop_session()? {
             self.cancel_session_open(&session)?;
+            self.retire_failed_open(&session);
             self.stop_invitation_watch(&session);
         }
         Ok(self.services.store.desktop_launch_invitations(|id| {
@@ -238,14 +239,18 @@ impl Engine {
         {
             return Ok(());
         }
-        let proof = self
-            .services
-            .store
-            .pending_invitation_proof(&invitation.session, self.services.store.account().id)?;
-        let received =
-            self.services.store.pending_invitation_preview(&invitation.session)?.received.is_some();
-        invitation.watch =
-            Some(remote.start_invitation_watch(invitation.session.clone(), proof, !received)?);
+        let Some((proof, needs_envelope)) =
+            self.services.store.invitation_watch_inputs(&invitation.session)?
+        else {
+            self.invitation = None;
+            self.state_changed();
+            return Ok(());
+        };
+        invitation.watch = Some(remote.start_invitation_watch(
+            invitation.session.clone(),
+            proof,
+            needs_envelope,
+        )?);
         invitation.state = InvitationState::Checking;
         self.state_changed();
         Ok(())
@@ -303,6 +308,7 @@ impl Engine {
         // A failed durable write is never acknowledged as paused.
         self.services.store.pause_invitation(session, true)?;
         self.cancel_invitation_transfer(session)?;
+        self.retire_failed_open(session);
         if let Some(invitation) = &mut self.invitation
             && invitation.session == session
         {

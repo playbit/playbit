@@ -12,10 +12,20 @@ pub(super) const AP_CAPACITY: &str = "AP request capacity exhausted";
 
 /// A scheduled retry is pending. Each attempt checks current authorization.
 #[derive(Debug)]
-pub(super) struct Pending(pub(super) Box<dyn std::error::Error + Send + Sync>);
+pub(super) enum Pending {
+    Source(super::sync_failure::Cause),
+    Subscription(super::sync_failure::Cause),
+}
+impl Pending {
+    pub(super) fn reason(&self) -> &(dyn std::error::Error + 'static) {
+        match self {
+            Self::Source(cause) | Self::Subscription(cause) => cause.as_ref(),
+        }
+    }
+}
 impl std::fmt::Display for Pending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        std::fmt::Display::fmt(self.reason(), f)
     }
 }
 impl std::error::Error for Pending {}
@@ -36,7 +46,19 @@ pub(super) fn retain_error(
     retained: &mut Option<Box<dyn std::error::Error + Send + Sync>>,
     error: Box<dyn std::error::Error + Send + Sync>,
 ) {
-    if retained.as_ref().is_none_or(|prior| prior.is::<Pending>()) {
+    let replace = match retained {
+        None => true,
+        Some(prior) => match prior.downcast_ref::<Pending>() {
+            None => false,
+            Some(Pending::Subscription(_)) => true,
+            // Full sync rechecks subscription waits against the live registry.
+            // Keep independent source waits until their own retry can run.
+            Some(Pending::Source(_)) => {
+                !matches!(error.downcast_ref::<Pending>(), Some(Pending::Subscription(_)))
+            }
+        },
+    };
+    if replace {
         *retained = Some(error);
     }
 }
@@ -44,6 +66,8 @@ pub(super) fn retain_error(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
     Volume(Id),
+    // A verified World capture encountered a local reader during installation.
+    AccountWorld,
     // The Shared ID is derived from the session. Its World admission is
     // independent of other sessions and of this room's own database capture.
     WorldControls(Id),
@@ -154,6 +178,10 @@ impl Initializations {
             }
             return Ok(());
         }
+        self.schedule_retry(source, now)
+    }
+
+    pub(super) fn schedule_retry(&mut self, source: Source, now: Instant) -> Result<()> {
         let slot = self.slot(source).ok_or("initial source readiness retry capacity exhausted")?;
         let retry = slot.get_or_insert(Retry { source, scheduled: 0, after: None });
         if retry.after.is_some() {
@@ -168,6 +196,11 @@ impl Initializations {
         let source = source.into();
         self.slots.iter().flatten().any(|retry| retry.source == source)
     }
+    pub(super) fn world_recovery_due(&self, now: Instant) -> bool {
+        self.slots.iter().flatten().any(|retry| {
+            retry.source == Source::AccountWorld && retry.after.is_some_and(|after| after <= now)
+        })
+    }
     pub(super) fn scheduled(&self, source: impl Into<Source>) -> bool {
         let source = source.into();
         self.slots.iter().flatten().any(|retry| retry.source == source && retry.after.is_some())
@@ -176,7 +209,7 @@ impl Initializations {
     pub(super) fn retrying(&self, error: &(dyn std::error::Error + 'static)) -> bool {
         // Completion owns no in-flight attempt. Any slot without a deadline
         // has exhausted its episode and must remain a visible failure.
-        error.is::<Pending>()
+        matches!(error.downcast_ref::<Pending>(), Some(Pending::Source(_)))
             && self.slots.iter().any(Option::is_some)
             && self.slots.iter().flatten().all(|retry| retry.after.is_some())
     }
@@ -305,6 +338,30 @@ mod tests {
     }
 
     #[test]
+    fn pinned_world_recovery_exhausts_its_budget_until_explicit_sync() {
+        let mut retries = Initializations::default();
+        let source = Source::AccountWorld;
+        let mut now = Instant::now();
+        for attempt in 0..RETRY_LIMIT {
+            retries.schedule_retry(source, now).expect("World retry fits");
+            let delay = FIRST_DELAY * (1 << attempt);
+            assert_eq!(retries.wake_after(now), Some(delay));
+            assert!(!retries.world_recovery_due(now));
+            now += delay;
+            assert!(retries.world_recovery_due(now));
+            retries.start(source);
+        }
+        for _ in 0..2 {
+            retries.schedule_retry(source, now).expect("existing World retry fits");
+            assert_eq!(retries.wake_after(now), None);
+            assert!(!retries.world_recovery_due(now));
+        }
+        retries.restart(now, |_| false);
+        retries.schedule_retry(source, now).expect("explicit sync renews the budget");
+        assert_eq!(retries.wake_after(now), Some(FIRST_DELAY));
+    }
+
+    #[test]
     fn world_capture_retries_keep_the_room_deadline_through_cut_changes_and_transport_loss() {
         let mut retries = Initializations::default();
         let mut now = Instant::now();
@@ -345,10 +402,18 @@ mod tests {
         let mut failure = None;
         retain_error(
             &mut failure,
-            Box::new(Pending("waiting for initial database synchronization".into())),
+            Box::new(Pending::Source("waiting for initial database synchronization".into())),
         );
+        retain_error(&mut failure, Box::new(Pending::Subscription(AP_CAPACITY.into())));
+        assert!(matches!(
+            failure.as_deref().and_then(|error| error.downcast_ref::<Pending>()),
+            Some(Pending::Source(_))
+        ));
         retain_error(&mut failure, "storage failed".into());
-        retain_error(&mut failure, Box::new(Pending("AP request capacity exhausted".into())));
+        retain_error(
+            &mut failure,
+            Box::new(Pending::Source("AP request capacity exhausted".into())),
+        );
         retain_error(&mut failure, "permission denied".into());
         assert_eq!(failure.expect("terminal failure retained").to_string(), "storage failed");
 
@@ -371,7 +436,7 @@ mod tests {
         pending.failed(Id::from_bytes([2; 16]), waiting, now).expect("retry fits");
         assert!(pending.wake_after(now).is_some());
         assert!(
-            !pending.retrying(&Pending(waiting.into())),
+            !pending.retrying(&Pending::Source(waiting.into())),
             "another retry cannot hide exhausted recovery"
         );
     }

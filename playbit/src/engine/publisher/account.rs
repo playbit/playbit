@@ -17,6 +17,7 @@ pub(super) enum Command {
 pub(crate) struct Notice {
     pub(crate) generation: u64,
     pub(crate) state: PublishState,
+    pub(super) outbox: AccountOutbox,
     pub(crate) error: Option<PublisherError>,
 }
 
@@ -30,6 +31,7 @@ pub(super) struct Account {
     pending: bool,
     restart: bool,
     blocked: bool,
+    outbox_failed: bool,
     cursor: Option<[u8; 32]>,
     display_name: Option<super::account_name::Publisher>,
     error: Option<PublisherError>,
@@ -46,21 +48,25 @@ impl Account {
             pending: false,
             restart: false,
             blocked: false,
+            outbox_failed: false,
             cursor: None,
             display_name: None,
             error: None,
         }
     }
     fn notice(&self) -> Notice {
+        let publishing = self.state == PublishState::Ready
+            && (self.pending || self.active.is_some() || self.blocked);
         Notice {
             generation: self.generation,
-            state: if self.state == PublishState::Ready
-                && (self.pending || self.active.is_some() || self.blocked)
-            {
-                PublishState::Pending
+            outbox: if self.fence.is_some() && publishing {
+                AccountOutbox::Fenced
+            } else if publishing || self.outbox_failed {
+                AccountOutbox::Publishing
             } else {
-                self.state
+                AccountOutbox::Inactive
             },
+            state: if publishing { PublishState::Pending } else { self.state },
             error: self.error.clone(),
         }
     }
@@ -73,6 +79,7 @@ impl Account {
             );
         }
         self.state = state;
+        self.outbox_failed = false;
         self.connection = None;
         self.display_name = None;
         self.error = Some(error.clone());
@@ -97,7 +104,7 @@ impl Publisher {
     #[cfg(test)]
     pub(crate) fn test_account_state(&self, generation: u64, state: PublishState) {
         self.signals.notices.lock().expect("mutex is not poisoned").account =
-            Some(Notice { generation, state, error: None });
+            Some(Notice { generation, state, outbox: AccountOutbox::Inactive, error: None });
     }
     pub(crate) async fn begin_account(&self) -> Result<u64> {
         let (reply, result) = self.reply()?;
@@ -383,6 +390,7 @@ impl Actor {
                         },
                         error,
                     );
+                    account.outbox_failed = true;
                 }
             }
         }

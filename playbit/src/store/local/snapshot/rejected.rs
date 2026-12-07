@@ -63,7 +63,7 @@ impl VolumeSnapshot {
 }
 
 impl LocalStore {
-    pub(super) fn capture_rejected(&self, capture: &Capture, access: &Access) -> Result<()> {
+    pub(super) fn capture_rejected(&self, capture: &Capture<'_>, access: &Access) -> Result<()> {
         let index = open_replica(
             &capture.snapshot.directory.0.join(DatabaseId::Index.file_name()),
             CACHE_BYTES,
@@ -76,7 +76,7 @@ impl LocalStore {
             if cut.volume != capture.snapshot.volume {
                 return Err(Error::corrupt("rejected cut belongs to a different snapshot volume"));
             }
-            let source = self.path.join(crate::paths::RECEIVED).join(cut.operation.to_string());
+            let source = self.rejected_directory(cut.volume, cut.operation);
             let original = open_replica(&source.join("rejected/index.kvdb"), CACHE_BYTES)?;
             cut.verify_index(&original)?;
             let retained = IndexSnapshot::new(original.begin_read()?);
@@ -91,12 +91,22 @@ impl LocalStore {
                 capture.cut.check()?;
             }
             if entries.is_empty() {
+                if capture.cut.work.is_some() {
+                    let mut tx = index.begin_write(now_unix_secs())?;
+                    tx.local_indexes().del(&received::rejected::key(cut.operation))?;
+                    tx.commit()?;
+                }
                 continue;
             }
             cut.entries = entries;
             let files = retained_files(&cut, &retained)?;
             cut.files.retain(|name, _| files.contains(name));
             copy_cut(capture, &source, &parent, &cut)?;
+            if capture.cut.work.is_some() {
+                let mut tx = index.begin_write(now_unix_secs())?;
+                tx.local_indexes().put(&received::rejected::key(cut.operation), &encode(&cut)?)?;
+                tx.commit()?;
+            }
             put(&capture.manifest, format!("rejected/{}", cut.operation).as_bytes(), &cut)?;
         }
         initialization::sync_directory(&parent)?;
@@ -137,7 +147,7 @@ fn retained_files(
     Ok(files)
 }
 
-fn copy_cut(capture: &Capture, source: &Path, parent: &Path, cut: &RejectedCut) -> Result<()> {
+fn copy_cut(capture: &Capture<'_>, source: &Path, parent: &Path, cut: &RejectedCut) -> Result<()> {
     let directory = parent.join(cut.operation.to_string());
     fs::DirBuilder::new().mode(0o700).create(&directory).map_err(io)?;
     let archive = directory.join("rejected");

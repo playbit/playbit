@@ -301,7 +301,7 @@ pub(crate) fn filenames(entries: &[EntrySummary]) -> Result<BTreeMap<EntryId, St
 }
 
 pub(crate) fn database(kind: EntryType) -> bool {
-    matches!(kind, EntryType::KvDb | EntryType::ObjectDb)
+    matches!(kind, EntryType::KvDb)
 }
 
 impl ProviderItem {
@@ -373,7 +373,7 @@ mod tests {
             ("é", EntryType::Blob),
             ("e\u{301}", EntryType::Blob),
             ("literal~name", EntryType::Blob),
-            (&"界".repeat(85), EntryType::ObjectDb),
+            (&"界".repeat(85), EntryType::KvDb),
         ]
         .into_iter()
         .enumerate()

@@ -1,9 +1,6 @@
 #![allow(clippy::unwrap_used, reason = "Tests assert valid browser fixtures.")]
 use super::*;
-use crate::engine::reply::{ObjectPageResult, ObjectResult};
-use crate::store::object_contract::{
-    Acl, EditStamp, FieldCell, FieldDeclaration, ObjectFields, TypeDeclaration, Value, ValueType,
-};
+use crate::store::object_contract::Acl;
 use crate::store::volume_index::{EntryInfo, EntrySummary, VolumeEntry};
 
 pub(super) fn start_permission_draft(browser: &mut Browser) -> EntryAcl {
@@ -45,6 +42,92 @@ pub(super) fn retained_permissions(
         panic!()
     };
     state.clone()
+}
+
+#[gpui::test]
+fn peer_trash_and_restore_retain_the_latest_editor_before_retirement(
+    cx: &mut gpui::TestAppContext,
+) {
+    // Deliver peer listings between text entry and draft capture, then repeat
+    // while the repository cannot accept the editor's newer text.
+    let (host, _, _requests, replies) = crate::desktop::test_support::host_with_responses(cx);
+    let volume = volume(9);
+    let status = |listed: bool, trashed: bool, cx: &mut gpui::TestAppContext| {
+        let mut reply = WorkerResponse::new(Ok(()));
+        reply.status_volumes = Some(listed.then(|| volume.clone()).into_iter().collect());
+        reply.trashed_volumes = trashed.then(|| volume.clone()).into_iter().collect();
+        replies.try_send(reply).unwrap();
+        cx.run_until_parked();
+    };
+    let open = |trash, cx: &mut gpui::TestAppContext| {
+        host.update(cx, |host, cx| {
+            host.sidebar_volumes = true;
+            host.trash_open = trash;
+            assert!(host.select_volume_in(volume.clone(), None, None, cx));
+            host.browser.as_ref().unwrap().clone()
+        })
+    };
+    status(true, false, cx);
+    for (from_trash, latest) in [(false, "edited before trash"), (true, "edited before restore")] {
+        let browser = open(from_trash, cx);
+        browser.update(cx, |browser, cx| {
+            creation_authority(browser);
+            browser.adding_grant = true;
+            browser.permissions = EntryAcl::Replace(Acl::default());
+            browser.permissions_base = Some(drafts::canonical_permissions(
+                &browser.permissions,
+                &browser.retained_permissions,
+            ));
+            browser.account.update(cx, |editor, cx| editor.acknowledge(None, "older input", cx));
+            assert!(browser.retain_local_drafts(cx), "{}", browser.error);
+            browser.account.update(cx, |editor, cx| editor.acknowledge(None, latest, cx));
+        });
+        status(from_trash, !from_trash, cx);
+        host.read_with(cx, |host, cx| {
+            assert!(host.browser.is_none());
+            assert_eq!(retained_permissions(volume.id, None, cx).grant_input, latest);
+        });
+    }
+
+    // A capture rejected by the profile repository must retain the raw editor,
+    // including when another peer promptly restores that same volume.
+    let browser = open(false, cx);
+    let latest = "pending while persisting";
+    let hold = cx.update(|cx| {
+        let app = crate::package::AppIdentity { publisher: volume.owner, app_id: "notes".into() };
+        crate::desktop::drafts::hold_for_erasure(volume.owner, app, cx).unwrap()
+    });
+    browser.update(cx, |browser, cx| {
+        creation_authority(browser);
+        browser.adding_grant = true;
+        browser.permissions = EntryAcl::Replace(Acl::default());
+        browser.permissions_base = Some(drafts::canonical_permissions(
+            &browser.permissions,
+            &browser.retained_permissions,
+        ));
+        browser.account.update(cx, |editor, cx| editor.acknowledge(None, latest, cx));
+    });
+    for trash in [true, false] {
+        status(!trash, trash, cx);
+        host.read_with(cx, |host, cx| {
+            assert_eq!(host.trash_open, trash);
+            assert_eq!(host.browser.as_ref(), Some(&browser));
+            assert_eq!(browser.read(cx).account.read(cx).text(), latest);
+            assert_eq!(
+                retained_permissions(volume.id, None, cx).grant_input,
+                "edited before restore"
+            );
+        });
+    }
+    hold.receipt.try_send(Vec::new()).unwrap();
+    cx.run_until_parked();
+    browser.update(cx, |browser, cx| {
+        assert_eq!(browser.account.read(cx).text(), latest);
+        assert!(browser.retain_local_drafts(cx), "{}", browser.error);
+        assert_eq!(retained_permissions(volume.id, None, cx).grant_input, latest);
+    });
+    status(false, false, cx);
+    host.read_with(cx, |host, _| assert!(host.browser.is_none(), "terminal deletion closes it"));
 }
 
 #[gpui::test]
@@ -137,7 +220,7 @@ fn renaming_another_volume_preserves_the_active_entry_and_its_permission_draft(
         while requests.try_recv().is_ok() {}
         browser.update(cx, |browser, cx| {
             creation_authority(browser);
-            browser.create_entry_in(None, EntryKind::KvDb {}, cx);
+            browser.create_kv_in(None, cx);
         });
         assert!(matches!(
             requests.try_recv().unwrap(),
@@ -212,7 +295,9 @@ fn importing_a_file_retains_its_browser_until_the_stable_entry_can_be_named(
     // Navigation cannot strand a new-file completion in a retired browser, even with no draft.
     use crate::engine::reply::DiagnosticReply;
     use crate::store::volume_index::EntryAddress;
-    let (host, _window, requests) = crate::desktop::test_support::host(cx);
+    let (host, _window, requests, responses) =
+        crate::desktop::test_support::host_with_responses(cx);
+    let link = crate::store::DatabaseReference { volume: volume(3).id, entry: entry(9).id };
     host.update(cx, |host, cx| {
         host.volumes = vec![volume(1), volume(2)];
         assert!(host.select_volume(volume(1), cx));
@@ -228,6 +313,10 @@ fn importing_a_file_retains_its_browser_until_the_stable_entry_can_be_named(
         assert!(!host.rename_volume(volume(2).id, cx));
         assert!(host.volume_rename.is_none());
         assert!(!host.select_volume(volume(2), cx));
+        host.trashed_volumes = vec![volume(3)];
+        host.open_url_result(Ok(link.to_string()), cx);
+        assert_eq!(host.pending_database, Some(link));
+        assert!(!host.trash_open);
         assert_eq!(host.browser.as_ref().unwrap().entity_id(), browser.entity_id());
         assert!(browser.read(cx).files.pending.is_some());
         assert!(browser.read(cx).selected.is_none());
@@ -257,8 +346,13 @@ fn importing_a_file_retains_its_browser_until_the_stable_entry_can_be_named(
             assert_eq!(browser.entry_title(cx), "sample.txt");
         });
         browser.update(cx, |browser, cx| browser.commit_rename(entry(4).id, "sample.txt", cx));
-        assert!(host.select_volume(volume(2), cx));
-        assert_ne!(host.browser.as_ref().unwrap().entity_id(), browser.entity_id());
+    });
+    responses.try_send(crate::desktop::WorkerResponse::new(Ok(()))).unwrap();
+    cx.run_until_parked();
+    host.read_with(cx, |host, cx| {
+        assert!(host.pending_database.is_none() && host.trash_open);
+        let opened = host.browser.as_ref().unwrap().read(cx);
+        assert_eq!((opened.volume.id, opened.selected), (link.volume, Some(link.entry)));
     });
 }
 
@@ -305,15 +399,28 @@ fn database_document_intent_waits_for_account_and_preserves_native_drafts(
             retained_permissions(reference.volume, Some(reference.entry), cx).active,
             active
         );
+        let trashed = crate::store::DatabaseReference { volume: volume(2).id, ..reference };
+        host.trashed_volumes = vec![volume(2)];
+        host.open_url_result(Ok(trashed.to_string()), cx);
+        assert!(host.sidebar_volumes && host.trash_open);
+        let browser = host.browser.as_ref().unwrap().read(cx);
+        assert_eq!((browser.volume.id, browser.selected), (trashed.volume, Some(trashed.entry)));
+        assert!(host.pending_database.is_none() && host.error.is_empty());
+        host.open_url_result(Ok(reference.to_string()), cx);
+        assert!(!host.trash_open);
+        assert_eq!(host.browser.as_ref().unwrap().read(cx).volume.id, reference.volume);
+        host.trashed_volumes.clear();
+        host.open_url_result(Ok(trashed.to_string()), cx);
+        assert!(host.pending_database.is_none() && host.error.contains("not available"));
     });
     cx.run_until_parked();
 }
 
 #[gpui::test]
-fn release_channel_retirement_captures_local_edits_before_releasing_the_worker(
+fn sign_out_retirement_captures_local_edits_before_releasing_the_worker(
     cx: &mut gpui::TestAppContext,
 ) {
-    // Exercise the switch's actual draft gate without relaunching the test process.
+    // Exercise the sign-out draft gate before retiring the worker.
     let (host, window, _requests) = crate::desktop::test_support::host(cx);
     host.update(cx, |host, cx| {
         let browser = cx.new(|cx| Browser::new(volume(1), host.send.clone(), cx));
@@ -321,30 +428,19 @@ fn release_channel_retirement_captures_local_edits_before_releasing_the_worker(
         let sender = host.send.clone();
         let active = browser.update(cx, |browser, cx| {
             browser.select(entry(1).id, cx);
-            browser.receive(Reply::EntryDetails { volume: volume(1).id, details: object_details() }, cx);
-            browser.select_record(Id::from_bytes([4; 16]), cx);
-            let database = browser.database_address().unwrap();
-            browser.receive(Reply::Object(ObjectResult { database, object: record(4, "saved", 1) }), cx);
-            let field = Id::from_bytes([3; 16]);
-            let editor = browser.field_editor(field, "saved", cx);
-            editor.update(cx, |editor, cx| editor.acknowledge(None, "unsaved value", cx));
-            browser.field_changed(field, "unsaved value", 1, cx);
+            browser.receive(
+                Reply::EntryDetails {
+                    volume: volume(1).id,
+                    details: details(1, EntryAcl::Inherit),
+                },
+                cx,
+            );
             start_permission_draft(browser)
         });
-        let target = if host.channel == crate::release_channel::ReleaseChannel::Public {
-            crate::release_channel::ReleaseChannel::Testing
-        } else {
-            crate::release_channel::ReleaseChannel::Public
-        };
-        assert!(!host.defer_draft_retirement(crate::desktop::draft_lifecycle::Retirement::Channel(target), cx));
+        assert!(
+            !host.defer_draft_retirement(crate::desktop::draft_lifecycle::Retirement::SignOut, cx)
+        );
         assert_eq!(retained_permissions(volume(1).id, Some(entry(1).id), cx).active, active);
-        let saved = crate::desktop::drafts::snapshots(cx).into_iter().find(|draft|
-            matches!(draft.target, crate::store::browser_drafts::BrowserDraftTarget::Record { object, .. } if object == Id::from_bytes([4; 16]))
-        ).unwrap();
-        let saved = crate::desktop::drafts::get(saved.id, cx).unwrap();
-        let crate::store::browser_drafts::BrowserDraftBody::Record(state) = &saved.body else { panic!() };
-        assert_eq!(state.fields[0].text, "unsaved value");
-        assert!(!host.channel_switching);
         assert!(host.send.same_worker(&sender));
         assert!(host.send.send(Request::RecoveryStatus).is_ok());
         assert_eq!(host.browser.as_ref().unwrap().entity_id(), browser.entity_id());
@@ -403,6 +499,7 @@ pub(super) fn creation_authority(browser: &mut Browser) {
         permissions: Acl::default(),
         created_clock: 1,
         name_clock: 1,
+        trash_since_ms: None,
     });
 }
 
@@ -436,7 +533,6 @@ pub(super) fn summary(entry: &VolumeEntry) -> EntrySummary {
         kind: match entry.info.kind {
             EntryKind::Directory {} => crate::store::EntryType::Directory,
             EntryKind::KvDb {} => crate::store::EntryType::KvDb,
-            EntryKind::ObjectDb { .. } => crate::store::EntryType::ObjectDb,
             EntryKind::Blob { .. } => crate::store::EntryType::Blob,
         },
         protocol: entry.info.protocol,
@@ -554,17 +650,16 @@ fn creating_an_entry_selects_its_committed_id_and_names_that_same_entry(
             ))
         );
         while requests.try_recv().is_ok() {}
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
-        browser.create_append_log_in(None, cx);
+        browser.create_kv_in(None, cx);
         browser.import_file_in(None, cx);
         browser.import_selected(volume(1).id, None, "readme.txt", "/tmp/readme.txt".into());
         assert!(requests.is_empty(), "read-only actions cannot submit mutations");
         assert!(!browser.files.dialog);
         assert!(browser.files.pending.is_none());
-        assert!(browser.creating_entry.is_none());
+        assert!(browser.creating_name.is_none());
         let mut admitted = browser.volume_details.take().unwrap();
         browser.set_account(browser.volume.owner, None);
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
+        browser.create_kv_in(None, cx);
         assert!(requests.is_empty(), "even an owner waits for admitted volume metadata");
         browser.set_account(reader, None);
         admitted.permissions = acl(Permission::Write);
@@ -572,8 +667,8 @@ fn creating_an_entry_selects_its_committed_id_and_names_that_same_entry(
         browser.permissions = EntryAcl::Inherit;
         browser.fixture_catalog(EntryPage { entries: vec![], next: None });
         while requests.try_recv().is_ok() {}
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
+        browser.create_kv_in(None, cx);
+        browser.create_kv_in(None, cx);
         assert!(matches!(requests.try_recv().unwrap(), Message::Request(QueuedRequest {
             request: Request::CreateDatabase { volume: got, name, .. }, ..
         }) if got == volume(1).id && name == "Untitled"));
@@ -584,7 +679,7 @@ fn creating_an_entry_selects_its_committed_id_and_names_that_same_entry(
         assert_eq!(browser.selected, Some(committed.id));
         assert_eq!(browser.renaming.as_ref().unwrap().entry, committed.id);
         let editor = browser.renaming.as_ref().unwrap().editor.entity_id();
-        assert!(browser.creating_entry.is_none());
+        assert!(browser.creating_name.is_none());
         assert!(browser.receive_directory(
             volume(1).id,
             DirectoryTarget::Entry(committed.id),
@@ -625,10 +720,10 @@ fn creating_an_entry_selects_its_committed_id_and_names_that_same_entry(
             Request::RemoveEntry { session: None, volume: volume(1).id, entry: entry(5).id };
         browser.files.pending = files::Pending::for_request(&deleting);
         assert!(browser.entry_is_hidden(entry(5).id));
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
+        browser.create_kv_in(None, cx);
         assert!(requests.try_recv().is_err(), "a pending deletion still owns the name");
         browser.failed(Failure::for_request(&deleting).unwrap(), "Deletion failed", cx);
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
+        browser.create_kv_in(None, cx);
         let Message::Request(queued) = requests.try_recv().unwrap() else { panic!("create") };
         assert!(
             matches!(&queued.request, Request::CreateDatabase { name, .. } if name == "Untitled 2")
@@ -668,69 +763,6 @@ fn creation_collision(request: &Request) -> Failure {
 }
 
 #[gpui::test]
-fn append_log_creation_matches_its_protocol_and_releases_only_its_own_action(
-    cx: &mut gpui::TestAppContext,
-) {
-    // One pending creation owns the completion, including the BlobLog database protocol.
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        creation_authority(browser);
-        let mut occupied = summary(&entry(5));
-        occupied.name = "Untitled".into();
-        browser.fixture_catalog(EntryPage { entries: vec![occupied], next: None });
-        while requests.try_recv().is_ok() {}
-        browser.create_append_log_in(None, cx);
-        browser.create_append_log_in(None, cx);
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
-        let request = Request::BloblogCreate {
-            session: None,
-            volume: volume(1).id,
-            name: "Untitled 2".into(),
-        };
-        assert!(matches!(requests.try_recv().unwrap(), Message::Request(QueuedRequest {
-            request: Request::BloblogCreate { volume: got, name, .. }, ..
-        }) if got == volume(1).id && name == "Untitled 2"));
-        assert!(requests.try_recv().is_err());
-        let mut committed = entry(9);
-        committed.info.name = "Untitled 2".into();
-        browser.receive(Reply::VolumeEntry { volume: volume(1).id, entry: committed.clone() }, cx);
-        assert!(browser.selected.is_none(), "an ordinary KV store is not the requested log");
-        browser.failed(
-            Failure::for_request(&Request::CreateDatabase {
-                session: None,
-                volume: volume(1).id,
-                name: "Untitled 2".into(),
-                kind: Box::new(EntryKind::KvDb {}),
-            })
-            .unwrap(),
-            "Unrelated creation failed",
-            cx,
-        );
-        assert!(browser.creating_entry.is_some());
-        // The text alone does not authorize replay after an uncertain exchange.
-        browser.failed(Failure::for_request(&request).unwrap(), "entry name already exists", cx);
-        assert!(browser.creating_entry.is_none());
-        assert!(requests.try_recv().is_err());
-        browser.create_append_log_in(None, cx);
-        assert!(matches!(
-            requests.try_recv().unwrap(),
-            Message::Request(QueuedRequest { request: Request::BloblogCreate { .. }, .. })
-        ));
-        committed.info.protocol = Some(DatabaseProtocol::BlobLog);
-        browser.receive(Reply::VolumeEntry { volume: volume(1).id, entry: committed.clone() }, cx);
-        assert_eq!(browser.selected, Some(committed.id));
-        assert!(browser.creating_entry.is_none());
-        let editor = browser.renaming.as_ref().unwrap().editor.entity_id();
-        assert_eq!(browser.renaming.as_ref().unwrap().entry, committed.id);
-        while requests.try_recv().is_ok() {}
-        browser.receive(Reply::VolumeEntry { volume: volume(1).id, entry: committed }, cx);
-        assert_eq!(browser.renaming.as_ref().unwrap().editor.entity_id(), editor);
-        assert!(requests.try_recv().is_err(), "a late completion cannot repeat selection");
-    });
-}
-
-#[gpui::test]
 fn default_creation_retries_stop_at_the_bound_and_after_losing_authority(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -739,27 +771,32 @@ fn default_creation_retries_stop_at_the_bound_and_after_losing_authority(
     browser.update(cx, |browser, cx| {
         creation_authority(browser);
         while requests.try_recv().is_ok() {}
-        browser.create_append_log_in(None, cx);
-        let Message::Request(queued) = requests.try_recv().unwrap() else { panic!("create log") };
+        browser.create_kv_in(None, cx);
+        let Message::Request(queued) = requests.try_recv().unwrap() else { panic!("create store") };
         browser.failed(creation_collision(&queued.request), "entry name already exists", cx);
         assert!(matches!(requests.try_recv().unwrap(), Message::Request(QueuedRequest {
-            request: Request::BloblogCreate { name, .. }, ..
+            request: Request::CreateDatabase { name, .. }, ..
         }) if name == "Untitled 2"));
         assert!(browser.error.is_empty());
 
         let last = format!("Untitled {}", crate::store::volume_index::namespace::MAX_ENTRIES + 1);
         browser.creating_name = Some(last.clone());
-        let request = Request::BloblogCreate { session: None, volume: volume(1).id, name: last };
+        let request = Request::CreateDatabase {
+            session: None,
+            volume: volume(1).id,
+            name: last,
+            kind: Box::new(EntryKind::KvDb {}),
+        };
         browser.failed(creation_collision(&request), "entry name already exists", cx);
-        assert!(browser.creating_entry.is_none());
+        assert!(browser.creating_name.is_none());
         assert!(requests.try_recv().is_err());
         assert!(browser.error.contains("available entry name"));
 
-        browser.create_append_log_in(None, cx);
-        let Message::Request(queued) = requests.try_recv().unwrap() else { panic!("create log") };
+        browser.create_kv_in(None, cx);
+        let Message::Request(queued) = requests.try_recv().unwrap() else { panic!("create store") };
         browser.volume_details = None;
         browser.failed(creation_collision(&queued.request), "entry name already exists", cx);
-        assert!(browser.creating_entry.is_none());
+        assert!(browser.creating_name.is_none());
         assert!(requests.try_recv().is_err());
         assert_eq!(browser.error, "entry name already exists");
     });
@@ -851,7 +888,7 @@ fn created_entry_completion_retains_prior_edits_and_focuses_the_new_item(
         browser.fixture_catalog(EntryPage { entries: vec![summary(&previous.entry)], next: None });
         let original_page = browser.catalog.columns[0].page.clone();
         while requests.try_recv().is_ok() {}
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
+        browser.create_kv_in(None, cx);
         assert!(matches!(requests.try_recv().unwrap(), Message::Request(QueuedRequest {
             request: Request::CreateDatabase { volume: got, name, .. }, ..
         }) if got == volume(1).id && name == "Untitled"));
@@ -872,7 +909,7 @@ fn created_entry_completion_retains_prior_edits_and_focuses_the_new_item(
         assert!(browser.details.is_none());
         assert_eq!(retained_permissions(volume(1).id, Some(previous.entry.id), cx).active, draft);
         assert_eq!(browser.catalog.columns[0].page, original_page);
-        assert!(browser.creating_entry.is_none());
+        assert!(browser.creating_name.is_none());
         let rename = browser.renaming.as_ref().unwrap();
         assert_eq!(rename.entry, entry(9).id);
         assert_eq!(rename.editor.read(cx).text(), "Untitled");
@@ -894,7 +931,7 @@ fn failed_entry_creation_and_rename_release_only_the_matching_action(
     let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
     browser.update(cx, |browser, cx| {
         creation_authority(browser);
-        browser.create_entry_in(None, EntryKind::KvDb {}, cx);
+        browser.create_kv_in(None, cx);
         let create = Request::CreateDatabase {
             session: None,
             volume: volume(1).id,
@@ -902,7 +939,7 @@ fn failed_entry_creation_and_rename_release_only_the_matching_action(
             kind: Box::new(EntryKind::KvDb {}),
         };
         browser.failed(Failure::for_request(&create).unwrap(), "Creation failed", cx);
-        assert!(browser.creating_entry.is_none());
+        assert!(browser.creating_name.is_none());
         browser.start_rename(entry(1).id, "Untitled", cx);
         browser.renaming.as_ref().unwrap().editor.update(cx, |editor, cx| {
             editor.acknowledge(None, "Notes", cx);
@@ -991,111 +1028,6 @@ fn permission_presets_replace_the_complete_flag_set_and_wait_for_explicit_save(
         );
         assert!(acl.validate().is_ok());
         assert!(requests.try_recv().is_err(), "Full access remains a draft");
-    });
-}
-
-#[gpui::test]
-fn object_database_row_stays_selected_until_choosing_a_type(cx: &mut gpui::TestAppContext) {
-    // Re-selecting the parent must leave it available for a subsequent rename click.
-    let (send, _requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        browser.select(entry(1).id, cx);
-        browser
-            .receive(Reply::EntryDetails { volume: volume(1).id, details: object_details() }, cx);
-        assert!(browser.overview);
-        browser.select_type(Id::from_bytes([2; 16]), cx);
-        assert!(!browser.overview);
-        browser.select(entry(1).id, cx);
-        browser
-            .receive(Reply::EntryDetails { volume: volume(1).id, details: object_details() }, cx);
-        assert!(browser.overview);
-        assert_eq!(browser.selected, Some(entry(1).id));
-    });
-}
-
-#[gpui::test]
-fn external_deletion_keeps_record_recovery_when_returning_to_the_volume(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    let id = browser.update(cx, |browser, cx| {
-        browser.select(entry(1).id, cx);
-        browser
-            .receive(Reply::EntryDetails { volume: volume(1).id, details: object_details() }, cx);
-        browser.select_record(Id::from_bytes([4; 16]), cx);
-        let database = browser.database_address().unwrap();
-        browser
-            .receive(Reply::Object(ObjectResult { database, object: record(4, "saved", 1) }), cx);
-        let field = Id::from_bytes([3; 16]);
-        let editor = browser.field_editor(field, "saved", cx);
-        editor.update(cx, |editor, cx| editor.acknowledge(None, "draft", cx));
-        browser.field_changed(field, "draft", 1, cx);
-        assert!(browser.retain_local_drafts(cx));
-        browser.records.draft_id.unwrap()
-    });
-    cx.run_until_parked();
-    browser.update(cx, |browser, cx| {
-        let mut retired = (**browser.details.as_ref().unwrap()).clone();
-        retired.entry.deleted = true;
-        browser.fixture_receive_root_page(
-            volume(1).id,
-            None,
-            EntryPage { entries: vec![summary(&retired.entry)], next: None },
-            cx,
-        );
-        assert!(!browser.details.as_ref().unwrap().writable);
-        browser.receive(Reply::EntryDetails { volume: volume(1).id, details: retired }, cx);
-        while requests.try_recv().is_ok() {}
-        assert!(browser.show_volume(cx));
-        assert!(browser.selected.is_none());
-        assert!(browser.records.object.is_none());
-        let saved = browser.local_draft_snapshot(id, cx).unwrap();
-        let crate::store::browser_drafts::BrowserDraftBody::Record(state) = &saved.body else {
-            panic!()
-        };
-        assert_eq!(saved.volume, volume(1).id);
-        assert_eq!(saved.entry, Some(entry(1).id));
-        assert_eq!(state.fields[0].text, "draft");
-        assert!(
-            !browser.restore_record_draft(id, cx),
-            "local recovery grants no access to a deleted source"
-        );
-        assert!(requests.try_recv().is_err(), "returning to the volume does not read deleted data");
-    });
-}
-
-#[gpui::test]
-fn catalog_deletion_disables_a_draft_and_later_read_denial_still_retires_content(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, _requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        value_fixture(browser, cx, ValueType::Text, false, Some(vec![Value::Text("saved".into())]));
-        let field = Id::from_bytes([3; 16]);
-        let editor = browser.field_editor(field, "draft", cx);
-        browser.field_changed(field, "draft", 1, cx);
-        let mut row = summary(&browser.details.as_ref().unwrap().entry);
-        row.deleted = true;
-        browser.fixture_receive_root_page(
-            volume(1).id,
-            None,
-            EntryPage { entries: vec![row], next: None },
-            cx,
-        );
-        let current = browser.details.as_ref().unwrap();
-        assert!(current.entry.deleted);
-        assert!(!current.writable && !current.appendable && !current.manage_permissions);
-        assert_eq!(browser.records.drafts[&field].editor.entity_id(), editor.entity_id());
-        let mut denied = (**current).clone();
-        denied.retained_readable = false;
-        browser.receive(Reply::EntryDetails { volume: volume(1).id, details: denied }, cx);
-        assert!(browser.records.drafts.is_empty());
-        assert!(browser.records.object.is_none());
-        assert!(browser.details.is_none());
-        assert!(browser.selected.is_none());
     });
 }
 
@@ -1563,7 +1495,6 @@ fn identical_details_keep_the_scene_and_authority_changes_still_notify(
 pub(super) fn details(byte: u8, permissions: EntryAcl) -> EntryDetails {
     EntryDetails {
         file_availability: Default::default(),
-        schema_pending: false,
         entry: entry(byte),
         permissions,
         retained_permissions: None,
@@ -1575,68 +1506,8 @@ pub(super) fn details(byte: u8, permissions: EntryAcl) -> EntryDetails {
         recoverable: false,
         writable: false,
         appendable: false,
+        kv_read_only: false,
         manage_permissions: true,
-    }
-}
-
-pub(super) fn object_details() -> EntryDetails {
-    let mut details = details(1, EntryAcl::Inherit);
-    details.writable = true;
-    details.entry.info.kind = EntryKind::ObjectDb {
-        schema: Schema {
-            types: BTreeMap::from([(
-                Id::from_bytes([2; 16]),
-                TypeDeclaration {
-                    name: "Note".into(),
-                    deprecated: false,
-                    fields: BTreeMap::from([(
-                        Id::from_bytes([3; 16]),
-                        FieldDeclaration {
-                            name: "Title".into(),
-                            value_type: ValueType::Text,
-                            repeated: false,
-                            deprecated: false,
-                        },
-                    )]),
-                },
-            )]),
-        },
-    };
-    details
-}
-
-pub(super) fn record(byte: u8, title: &str, clock: u64) -> ObjectFields {
-    ObjectFields {
-        object_id: Id::from_bytes([byte; 16]),
-        type_id: Id::from_bytes([2; 16]),
-        fields: BTreeMap::from([(
-            Id::from_bytes([3; 16]),
-            FieldCell {
-                stamp: EditStamp { clock, device_id: Id::from_bytes([1; 16]) },
-                values: Some(vec![Value::Text(title.into())]),
-            },
-        )]),
-    }
-}
-
-fn record_receipt(
-    browser: &mut Browser,
-    queued: QueuedRequest,
-    result: Result<Reply, &str>,
-    cx: &mut Context<Browser>,
-) {
-    let failure = Failure::for_request(&queued.request);
-    let mut response = crate::desktop::worker_response::WorkerResponse::new(
-        result.as_ref().map(|_| ()).map_err(|error| (*error).to_owned()),
-    );
-    response.credit = queued.credit;
-    let error = result.as_ref().err().copied();
-    response.browser_reply = result.ok();
-    crate::desktop::draft_publications::receive(&response, cx);
-    if let Some(reply) = response.browser_reply.take() {
-        browser.receive(reply, cx);
-    } else {
-        browser.failed(failure.unwrap(), error.unwrap(), cx);
     }
 }
 
@@ -2012,196 +1883,6 @@ fn file_operations_follow_their_full_address_and_release_failed_actions(
     });
 }
 
-// Queue creation while an older read remains in flight. Only its creation reply
-// selects the new record; the copied fields keep stable reference identities.
-#[gpui::test]
-fn delayed_reads_cannot_acknowledge_record_creation(cx: &mut gpui::TestAppContext) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        browser.select(entry(1).id, cx);
-        browser
-            .receive(Reply::EntryDetails { volume: volume(1).id, details: object_details() }, cx);
-        let database = browser.database_address().unwrap();
-        while requests.try_recv().is_ok() {}
-        browser.create_record(
-            BTreeMap::from([(Id::from_bytes([3; 16]), Some(vec![Value::Text("Copy".into())]))]),
-            cx,
-        );
-        assert!(matches!(requests.try_recv().unwrap(), Message::Request(QueuedRequest {
-            request: Request::CreateObject { fields, .. }, ..
-        }) if fields[&Id::from_bytes([3;16])] == Some(vec![Value::Text("Copy".into())])));
-        browser.receive(
-            Reply::Object(ObjectResult { database, object: record(4, "Delayed read", 1) }),
-            cx,
-        );
-        assert!(browser.records.creating);
-        assert!(browser.records.selected.is_none());
-        browser.receive(
-            Reply::ObjectCreated(ObjectResult { database, object: record(5, "Copy", 2) }),
-            cx,
-        );
-        assert!(!browser.records.creating);
-        assert_eq!(browser.records.selected, Some(Id::from_bytes([5; 16])));
-        assert_eq!(browser.records.object.as_ref().unwrap().object_id, Id::from_bytes([5; 16]));
-    });
-}
-
-// Correlate content to the entire current selection, then prove revocation
-// drops previously readable records and prevents another content request.
-#[gpui::test]
-fn record_pages_and_fields_follow_selection_and_current_read_permission(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        browser.select(entry(1).id, cx);
-        browser
-            .receive(Reply::EntryDetails { volume: volume(1).id, details: object_details() }, cx);
-        let database = browser.database_address().unwrap();
-        let page = |database, type_id, after| {
-            Reply::Objects(ObjectPageResult {
-                database,
-                type_id,
-                after,
-                page: crate::store::ObjectPage { objects: vec![record(4, "Saved", 1)], next: None },
-            })
-        };
-        browser.receive(page(database, Id::from_bytes([5; 16]), None), cx);
-        assert!(browser.records.page.is_none());
-        browser.receive(page(database, Id::from_bytes([2; 16]), Some(Id::from_bytes([4; 16]))), cx);
-        assert!(browser.records.page.is_none());
-        browser.receive(page(database, Id::from_bytes([2; 16]), None), cx);
-        assert_eq!(browser.records.page.as_ref().unwrap().objects.len(), 1);
-        browser.select_record(Id::from_bytes([4; 16]), cx);
-        browser
-            .receive(Reply::Object(ObjectResult { database, object: record(5, "Wrong", 1) }), cx);
-        assert!(browser.records.object.is_none());
-        browser
-            .receive(Reply::Object(ObjectResult { database, object: record(4, "Saved", 1) }), cx);
-        assert!(browser.records.object.is_some());
-        while requests.try_recv().is_ok() {}
-        let mut denied = object_details();
-        denied.readable = false;
-        browser.receive(Reply::EntryDetails { volume: volume(1).id, details: denied }, cx);
-        assert!(browser.records.page.is_none());
-        assert!(browser.records.object.is_none());
-        assert!(browser.records.drafts.is_empty());
-        assert!(requests.try_recv().is_err());
-        browser
-            .receive(Reply::Object(ObjectResult { database, object: record(4, "Delayed", 2) }), cx);
-        assert!(browser.records.object.is_none());
-    });
-}
-
-// Replication and a save acknowledgment retain text entered after submission.
-// Saving is an explicit patch of one field, never a whole-object replacement.
-#[gpui::test]
-fn field_drafts_survive_replication_and_inflight_save(cx: &mut gpui::TestAppContext) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        browser.select(entry(1).id, cx);
-        browser
-            .receive(Reply::EntryDetails { volume: volume(1).id, details: object_details() }, cx);
-        let database = browser.database_address().unwrap();
-        browser.select_record(Id::from_bytes([4; 16]), cx);
-        browser
-            .receive(Reply::Object(ObjectResult { database, object: record(4, "Saved", 1) }), cx);
-        let field = Id::from_bytes([3; 16]);
-        let editor = browser.field_editor(field, "Saved", cx);
-        editor.update(cx, |editor, cx| {
-            editor.clear(cx);
-            editor.acknowledge(None, "Draft", cx);
-        });
-        browser.field_changed(field, "Draft", 1, cx);
-        browser
-            .receive(Reply::Object(ObjectResult { database, object: record(4, "Remote", 2) }), cx);
-        assert!(browser.records.drafts[&field].dirty);
-        assert!(browser.records.changed_during_edit);
-        while requests.try_recv().is_ok() {}
-        browser.save_field(field, Some(vec![Value::Text("Draft".into())]), cx);
-        let Message::Request(queued) = requests.try_recv().unwrap() else { panic!() };
-        assert!(matches!(&queued.request, Request::EditObject { fields, .. }
-            if fields.len() == 1 && fields.contains_key(&field)));
-        editor.update(cx, |editor, cx| editor.acknowledge(None, "Later draft", cx));
-        browser.field_changed(field, "Later draft", 2, cx);
-        record_receipt(browser, queued,
-            Ok(Reply::Object(ObjectResult { database, object: record(4, "Draft", 3) })), cx);
-        assert!(browser.records.drafts[&field].dirty);
-        assert!(browser.records.drafts[&field].submitted.is_none());
-        assert_eq!(browser.records.drafts[&field].revision, 2);
-        browser.save_field(field, Some(vec![Value::Text("Later draft".into())]), cx);
-        assert!(browser.records.drafts[&field].submitted.is_some());
-        let Message::Request(queued) = requests.try_recv().unwrap() else { panic!() };
-        assert!(matches!(&queued.request, Request::EditObject { database: got, object, fields, .. }
-            if *got == database && *object == Id::from_bytes([4; 16])
-                && *fields == BTreeMap::from([(field, Some(vec![Value::Text("Later draft".into())]))])));
-        record_receipt(browser, queued, Err("Permission changed"), cx);
-        assert!(browser.records.drafts[&field].submitted.is_none());
-        assert!(browser.records.drafts[&field].dirty);
-        assert_eq!(browser.error, "Permission changed");
-    });
-}
-
-// Exercise actual platform text input and editor revisions, then deliver the
-// remote and save snapshots while a newer local draft remains unsaved.
-#[gpui::test]
-fn platform_input_retains_the_newer_draft_after_a_save_reply(cx: &mut gpui::TestAppContext) {
-    let (send, _requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    let field = Id::from_bytes([3; 16]);
-    let (database, editor) = browser.update(cx, |browser, cx| {
-        browser.select(entry(1).id, cx);
-        browser
-            .receive(Reply::EntryDetails { volume: volume(1).id, details: object_details() }, cx);
-        let database = browser.database_address().unwrap();
-        browser.select_record(Id::from_bytes([4; 16]), cx);
-        browser
-            .receive(Reply::Object(ObjectResult { database, object: record(4, "Saved", 1) }), cx);
-        (database, browser.field_editor(field, "Saved", cx))
-    });
-    let window = cx.add_empty_window();
-    window.update(|window, cx| {
-        editor.update(cx, |editor, cx| {
-            gpui::EntityInputHandler::replace_text_in_range(
-                editor,
-                Some(0..5),
-                "Draft",
-                window,
-                cx,
-            );
-        })
-    });
-    window.update(|_, cx| {
-        browser.update(cx, |browser, cx| {
-            browser.receive(
-                Reply::Object(ObjectResult { database, object: record(4, "Remote", 2) }),
-                cx,
-            );
-            assert_eq!(editor.read(cx).text(), "Draft");
-            browser.save_field(field, Some(vec![Value::Text("Draft".into())]), cx);
-        })
-    });
-    window.update(|window, cx| {
-        editor.update(cx, |editor, cx| {
-            gpui::EntityInputHandler::replace_text_in_range(editor, None, " typed", window, cx);
-        })
-    });
-    window.update(|_, cx| {
-        browser.update(cx, |browser, cx| {
-            browser.receive(
-                Reply::Object(ObjectResult { database, object: record(4, "Draft", 3) }),
-                cx,
-            );
-            assert_eq!(editor.read(cx).text(), "Draft typed");
-            assert!(browser.records.drafts[&field].dirty);
-            assert!(browser.records.drafts[&field].submitted.is_none());
-        })
-    });
-}
-
 #[gpui::test]
 fn account_id_editor_keeps_room_for_input_in_the_permission_row(cx: &mut gpui::TestAppContext) {
     cx.text_system()
@@ -2325,439 +2006,6 @@ fn replicated_permissions_and_rename_acknowledgments_preserve_unsaved_permission
         browser.receive(Reply::EntryPermissions { volume: volume(1).id, entry: entry(1).id }, cx);
         assert!(!browser.dirty);
     });
-}
-
-pub(super) fn value_fixture(
-    browser: &mut Browser,
-    cx: &mut Context<Browser>,
-    kind: ValueType,
-    repeated: bool,
-    values: Option<Vec<Value>>,
-) {
-    browser.select(entry(1).id, cx);
-    let mut details = object_details();
-    let EntryKind::ObjectDb { schema } = &mut details.entry.info.kind else { panic!() };
-    let field = schema
-        .types
-        .get_mut(&Id::from_bytes([2; 16]))
-        .unwrap()
-        .fields
-        .get_mut(&Id::from_bytes([3; 16]))
-        .unwrap();
-    field.value_type = kind;
-    field.repeated = repeated;
-    browser.receive(Reply::EntryDetails { volume: volume(1).id, details }, cx);
-    let mut object = record(4, "", 1);
-    object.fields.get_mut(&Id::from_bytes([3; 16])).unwrap().values = values;
-    browser.select_record(object.object_id, cx);
-    browser.receive(
-        Reply::Object(ObjectResult { database: browser.database_address().unwrap(), object }),
-        cx,
-    );
-    browser.begin_values(Id::from_bytes([3; 16]), cx);
-}
-
-#[gpui::test]
-fn file_picker_uses_full_stable_address_and_preserves_draft_after_target_denial(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        value_fixture(browser, cx, ValueType::File, true, Some(vec![]));
-        browser.set_volumes(vec![volume(1), volume(2)]);
-        browser.start_picker();
-        browser.picker_volume(volume(2).id);
-        let mut blob = entry(5);
-        blob.info.name = "renamed/files/report.txt".into();
-        blob.info.kind = EntryKind::Blob {
-            len_bytes: 0,
-            digest: [0; 32],
-            encrypted_key: [1; 32],
-            published_at_micros: 7,
-        };
-        let mut retired = blob.clone();
-        retired.id = entry(6).id;
-        retired.deleted = true;
-        browser.receive(
-            Reply::Entries {
-                volume: volume(2).id,
-                after: None,
-                page: crate::store::volume_index::EntryPage {
-                    entries: vec![summary(&entry(7)), summary(&retired), summary(&blob)],
-                    next: Some(entry(8).id),
-                },
-            },
-            cx,
-        );
-        while requests.try_recv().is_ok() {}
-        browser.picker_entry(blob.id);
-        assert!(matches!(requests.try_recv().unwrap(), Message::Request(QueuedRequest {
-            request: Request::EntryDetails { volume: got, entry: got_entry, .. }, ..
-        }) if got == volume(2).id && got_entry == blob.id));
-        let mut details = details(5, EntryAcl::Inherit);
-        details.entry = blob.clone();
-        browser.receive(Reply::EntryDetails { volume: volume(1).id, details: details.clone() }, cx);
-        assert_eq!(browser.records.values.as_ref().unwrap().values, Some(vec![]));
-        browser.receive(Reply::EntryDetails { volume: volume(2).id, details }, cx);
-        let expected = Some(vec![Value::File { volume_id: volume(2).id, entry_id: blob.id }]);
-        assert_eq!(browser.records.values.as_ref().unwrap().values, expected);
-        browser.start_picker();
-        browser.picker_volume(volume(2).id);
-        let request =
-            Request::Entries { session: None, volume: volume(2).id, after: None, limit: 64 };
-        browser.failed(Failure::for_request(&request).unwrap(), "target read denied", cx);
-        assert_eq!(browser.records.values.as_ref().unwrap().values, expected);
-        assert!(browser.records.values.as_ref().unwrap().dirty);
-        assert_eq!(browser.error, "target read denied");
-    });
-}
-
-#[gpui::test]
-fn repeated_values_acknowledge_only_submitted_snapshot_and_failed_save_retains_changes(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        let field = Id::from_bytes([3;16]);
-        value_fixture(browser, cx, ValueType::Text, true, Some(vec![Value::Text("first".into())]));
-        browser.remove_value(0, cx);
-        browser.records.values.as_ref().unwrap().input.update(cx, |input, cx| input.acknowledge(None, "second", cx));
-        browser.input_value(cx);
-        while requests.try_recv().is_ok() {}
-        browser.save_values(cx);
-        let Message::Request(queued) = requests.try_recv().unwrap() else { panic!() };
-        assert!(matches!(&queued.request, Request::EditObject { fields, .. } if fields.get(&field) == Some(&Some(vec![Value::Text("second".into())]))));
-        record_receipt(browser, queued, Err("write denied"), cx);
-        let editor = browser.records.values.as_ref().unwrap();
-        assert!(editor.dirty && editor.submitted.is_none());
-        assert_eq!(editor.values, Some(vec![Value::Text("second".into())]));
-        browser.save_values(cx);
-        let Message::Request(queued) = requests.try_recv().unwrap() else { panic!() };
-        browser.records.values.as_ref().unwrap().input.update(cx, |input, cx| input.acknowledge(None, "third", cx));
-        browser.input_value(cx);
-        let mut committed = record(4, "", 2);
-        committed.fields.get_mut(&field).unwrap().values = Some(vec![Value::Text("second".into())]);
-        let database = browser.database_address().unwrap();
-        record_receipt(browser, queued, Ok(Reply::Object(ObjectResult {
-            database, object: committed.clone(),
-        })), cx);
-        let editor = browser.records.values.as_ref().unwrap();
-        assert!(editor.dirty && editor.submitted.is_none());
-        assert_eq!(editor.values, Some(vec![Value::Text("second".into()), Value::Text("third".into())]));
-        committed.fields.get_mut(&field).unwrap().values = editor.values.clone();
-        let submitted = editor.values.clone();
-        browser.records.values.as_mut().unwrap().submitted = Some(submitted);
-        browser.acknowledge_values(&committed);
-        assert!(!browser.records.values.as_ref().unwrap().dirty);
-    });
-}
-
-#[gpui::test]
-fn reference_navigation_retains_local_drafts_and_cross_volume_object_identity(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        let ty = Id::from_bytes([2;16]);
-        let value = Value::Reference { volume_id: volume(2).id, database_id: entry(9).id, object_id: Id::from_bytes([8;16]) };
-        value_fixture(browser, cx, ValueType::Reference(ty), false, Some(vec![value.clone()]));
-        browser.set_volumes(vec![volume(1), volume(2)]);
-        browser.clear_values(cx);
-        assert!(browser.retain_local_drafts(cx));
-        let id = browser.records.draft_id.unwrap();
-        let before = browser.local_draft_snapshot(id, cx).unwrap();
-        browser.open_value(&value, ValueType::Reference(ty), cx);
-        let saved = browser.local_draft_snapshot(id, cx).unwrap();
-        assert_eq!(saved.volume, volume(1).id);
-        assert_eq!(saved.entry, Some(entry(1).id));
-        assert_eq!(saved.body, before.body);
-        let crate::store::browser_drafts::BrowserDraftBody::Record(state) = &saved.body else { panic!() };
-        assert_eq!(state.values[0].values, None);
-        assert_eq!(state.values[0].base_values, Some(vec![value.clone()]));
-        assert!(state.values[0].dirty);
-        assert_eq!(browser.volume.id, volume(2).id);
-        assert_eq!(browser.selected, Some(entry(9).id));
-        let mut details = object_details(); details.entry.id = entry(9).id;
-        details.entry.info.name = "another-name".into();
-        browser.receive(Reply::EntryDetails { volume: volume(2).id, details }, cx);
-        assert_eq!(browser.records.selected, Some(Id::from_bytes([8;16])));
-        assert!(std::iter::from_fn(|| requests.try_recv().ok()).any(|message| matches!(message, Message::Request(QueuedRequest {
-            request: Request::ReadObject { database, object, .. }, ..
-        }) if database.volume == volume(2).id && database.entry == entry(9).id && object == Id::from_bytes([8;16]))));
-    });
-}
-
-#[gpui::test]
-fn reference_picker_rejects_wrong_page_type_and_withdrawn_target_read(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        let ty = Id::from_bytes([2; 16]);
-        value_fixture(browser, cx, ValueType::Reference(ty), false, None);
-        browser.set_volumes(vec![volume(1), volume(2)]);
-        browser.start_picker();
-        browser.picker_volume(volume(2).id);
-        let mut target = object_details();
-        target.entry.id = entry(9).id;
-        browser.receive(
-            Reply::Entries {
-                volume: volume(2).id,
-                after: None,
-                page: EntryPage {
-                    entries: vec![summary(&entry(8)), summary(&target.entry)],
-                    next: None,
-                },
-            },
-            cx,
-        );
-        browser.picker_entry(entry(8).id); // A raw kv database is excluded.
-        while requests.try_recv().is_ok() {}
-        browser.picker_entry(entry(9).id);
-        let mut wrong_type = target.clone();
-        wrong_type.entry.info.kind = EntryKind::ObjectDb { schema: Schema::default() };
-        browser.receive(Reply::EntryDetails { volume: volume(2).id, details: wrong_type }, cx);
-        assert!(browser.records.values.as_ref().unwrap().values.is_none());
-        assert!(!std::iter::from_fn(|| requests.try_recv().ok()).any(|message| matches!(
-            message,
-            Message::Request(QueuedRequest { request: Request::Objects { .. }, .. })
-        )));
-        browser.picker_entry(entry(9).id);
-        browser.receive(Reply::EntryDetails { volume: volume(2).id, details: target.clone() }, cx);
-        let database =
-            crate::store::volume_index::EntryAddress { volume: volume(2).id, entry: entry(9).id };
-        let page = |after, type_id| {
-            Reply::Objects(ObjectPageResult {
-                database,
-                type_id,
-                after,
-                page: crate::store::ObjectPage {
-                    objects: vec![record(8, "A readable target", 1)],
-                    next: None,
-                },
-            })
-        };
-        browser.receive(page(Some(Id::from_bytes([7; 16])), ty), cx);
-        browser.picker_object(Id::from_bytes([8; 16]), cx);
-        assert!(browser.records.values.as_ref().unwrap().values.is_none());
-        browser.receive(page(None, Id::from_bytes([99; 16])), cx);
-        browser.picker_object(Id::from_bytes([8; 16]), cx);
-        assert!(browser.records.values.as_ref().unwrap().values.is_none());
-        browser.receive(page(None, ty), cx);
-        let mut wrong_type = target.clone();
-        wrong_type.entry.info.kind = EntryKind::ObjectDb { schema: Schema::default() };
-        browser.receive(Reply::EntryDetails { volume: volume(2).id, details: wrong_type }, cx);
-        browser.picker_object(Id::from_bytes([8; 16]), cx);
-        assert!(browser.records.values.as_ref().unwrap().values.is_none());
-        browser.picker_entry(entry(9).id);
-        browser.receive(Reply::EntryDetails { volume: volume(2).id, details: target.clone() }, cx);
-        browser.receive(page(None, ty), cx);
-        target.readable = false;
-        browser.receive(Reply::EntryDetails { volume: volume(2).id, details: target.clone() }, cx);
-        browser.picker_object(Id::from_bytes([8; 16]), cx);
-        assert!(browser.records.values.as_ref().unwrap().values.is_none());
-        assert!(browser.error.contains("permission"));
-        target.readable = true;
-        browser.receive(Reply::EntryDetails { volume: volume(2).id, details: target }, cx);
-        browser.receive(page(None, ty), cx);
-        browser.picker_object(Id::from_bytes([8; 16]), cx);
-        assert_eq!(
-            browser.records.values.as_ref().unwrap().values,
-            Some(vec![Value::Reference {
-                volume_id: volume(2).id,
-                database_id: entry(9).id,
-                object_id: Id::from_bytes([8; 16])
-            }])
-        );
-    });
-}
-
-#[gpui::test]
-fn value_changes_preserve_long_text_and_clearing_file_field_only_edits_the_reference(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        let text = "A long title 🌊 ".repeat(8);
-        value_fixture(browser, cx, ValueType::Text, true, Some(vec![Value::Text(text.clone())]));
-        browser.change_value(0, cx);
-        assert_eq!(browser.records.values.as_ref().unwrap().input.read(cx).text(), text);
-        browser.input_value(cx);
-        assert_eq!(browser.records.values.as_ref().unwrap().values, Some(vec![Value::Text(text)]));
-        value_fixture(browser, cx, ValueType::File, false,
-            Some(vec![Value::File { volume_id: volume(2).id, entry_id: entry(9).id }]));
-        browser.clear_values(cx);
-        while requests.try_recv().is_ok() {}
-        browser.save_values(cx);
-        let Message::Request(QueuedRequest { request, .. }) = requests.try_recv().unwrap() else { panic!() };
-        assert!(matches!(request, Request::EditObject { fields, .. } if fields.get(&Id::from_bytes([3;16])) == Some(&None)));
-        assert!(requests.try_recv().is_err());
-    });
-}
-
-#[gpui::test]
-fn oversized_value_list_remains_in_original_record_without_a_truncated_draft(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, _requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    browser.update(cx, |browser, cx| {
-        let values = vec![Value::Boolean(true); 129];
-        value_fixture(browser, cx, ValueType::Boolean, true, Some(values.clone()));
-        assert!(browser.records.values.is_none());
-        assert_eq!(
-            browser
-                .records
-                .object
-                .as_ref()
-                .unwrap()
-                .fields
-                .get(&Id::from_bytes([3; 16]))
-                .unwrap()
-                .values,
-            Some(values)
-        );
-        assert!(browser.error.contains("original values are retained"));
-        value_fixture(browser, cx, ValueType::Boolean, true, Some(vec![Value::Boolean(true); 128]));
-        assert_eq!(browser.records.values.as_ref().unwrap().values.as_ref().unwrap().len(), 128);
-    });
-}
-
-#[gpui::test]
-fn unapplied_native_value_input_survives_reference_navigation(cx: &mut gpui::TestAppContext) {
-    let (send, _requests, _) = worker_queue::channel();
-    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
-    let (input, current) = browser.update(cx, |browser, cx| {
-        value_fixture(browser, cx, ValueType::Text, true, None);
-        (
-            browser.records.values.as_ref().unwrap().input.clone(),
-            (**browser.details.as_ref().unwrap()).clone(),
-        )
-    });
-    let window = cx.add_empty_window();
-    window.update(|window, cx| {
-        input.update(cx, |input, cx| {
-            gpui::EntityInputHandler::replace_text_in_range(
-                input,
-                None,
-                "Unapplied draft",
-                window,
-                cx,
-            )
-        });
-    });
-    window.update(|_, cx| {
-        browser.update(cx, |browser, cx| {
-            assert!(browser.records.values.as_ref().unwrap().input_dirty);
-            assert!(browser.has_record_draft());
-            let value = Value::File { volume_id: volume(1).id, entry_id: entry(9).id };
-            browser.open_value(&value, ValueType::File, cx);
-            assert_eq!(browser.selected, Some(entry(9).id));
-            assert_eq!(input.read(cx).text(), "Unapplied draft");
-            let saved = browser
-                .local_draft_summaries(cx)
-                .into_iter()
-                .find(|draft| {
-                    draft.volume == volume(1).id
-                        && draft.entry == Some(entry(1).id)
-                        && matches!(
-                            draft.target,
-                            crate::store::browser_drafts::BrowserDraftTarget::Record { .. }
-                        )
-                })
-                .unwrap();
-            let saved = browser.local_draft_snapshot(saved.id, cx).unwrap();
-            let crate::store::browser_drafts::BrowserDraftBody::Record(state) = &saved.body else {
-                panic!()
-            };
-            assert_eq!(state.values[0].input, "Unapplied draft");
-            assert!(state.values[0].input_dirty);
-            browser.select(entry(1).id, cx);
-            browser.receive(Reply::EntryDetails { volume: volume(1).id, details: current }, cx);
-            browser.select_record(Id::from_bytes([4; 16]), cx);
-            assert_eq!(
-                browser.records.values.as_ref().unwrap().input.read(cx).text(),
-                "Unapplied draft"
-            );
-            browser.input_value(cx);
-            assert!(!browser.records.values.as_ref().unwrap().input_dirty);
-            assert_eq!(
-                browser.records.values.as_ref().unwrap().values,
-                Some(vec![Value::Text("Unapplied draft".into())])
-            );
-        })
-    });
-}
-
-#[test]
-fn record_labels_distinguish_ids_created_in_the_same_second() {
-    // Untitled rows retain the complete canonical ID, including zero bytes.
-    let mut first = record(1, "", 1);
-    let mut second = first.clone();
-    first.object_id = Id::from_bytes([1; 16]);
-    let mut bytes = *first.object_id.as_bytes();
-    bytes[15] = 2;
-    second.object_id = Id::from_bytes(bytes);
-    assert_eq!(records::record_label(&first), first.object_id.to_string());
-    assert_eq!(records::record_label(&second), second.object_id.to_string());
-    assert_ne!(records::record_label(&first), records::record_label(&second));
-    first.object_id = Id::from_bytes([0; 16]);
-    assert_eq!(records::record_label(&first), "1".repeat(16));
-}
-
-#[gpui::test]
-fn colliding_record_hints_and_titles_still_select_the_complete_object_id(
-    cx: &mut gpui::TestAppContext,
-) {
-    // A shared title and canonical prefix must not change the selected identity.
-    let (send, requests, _) = worker_queue::channel();
-    let first = record(4, "Same title", 1);
-    let mut second = first.clone();
-    let mut id = *first.object_id.as_bytes();
-    id[15] = 5;
-    second.object_id = Id::from_bytes(id);
-    let selected = second.object_id;
-    assert_eq!(&first.object_id.to_string()[..6], &selected.to_string()[..6]);
-    let window = cx.add_window(|_, cx| {
-        let mut browser = Browser::new(volume(1), send, cx);
-        let details = object_details();
-        browser.selected = Some(details.entry.id);
-        browser.details = Some(Arc::new(details));
-        browser.overview = false;
-        browser.records.type_id = Some(first.type_id);
-        browser.records.page =
-            Some(Arc::new(crate::store::ObjectPage { objects: vec![first, second], next: None }));
-        browser
-    });
-    cx.run_until_parked();
-    let point = window
-        .update(cx, |_, window, _| {
-            let mut matches: Vec<_> = window
-                .accessibility_nodes_for_test()
-                .filter(|(_, node)| {
-                    node.role() == gpui::accesskit::Role::Button
-                        && node.label() == Some("Same title")
-                })
-                .map(|(_, node)| node.bounds().unwrap())
-                .collect();
-            matches.sort_by(|a, b| a.y0.total_cmp(&b.y0));
-            assert_eq!(matches.len(), 2);
-            gpui::point(px((matches[1].x0 + 16.) as f32), px((matches[1].y0 + 16.) as f32))
-        })
-        .unwrap();
-    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-    visual.simulate_click(point, Default::default());
-    window
-        .update(&mut visual, |browser, _, _| assert_eq!(browser.records.selected, Some(selected)))
-        .unwrap();
-    assert!(std::iter::from_fn(|| requests.try_recv().ok()).any(|message| matches!(message,
-        Message::Request(QueuedRequest { request: Request::ReadObject { object, .. }, .. }) if object == selected
-    )));
 }
 
 #[gpui::test]
@@ -2967,148 +2215,19 @@ fn entry_selection_keeps_rows_contiguous_and_retirement_preserves_focus_modality
 }
 
 #[gpui::test]
-fn browser_scrollbars_share_virtual_list_state_and_keep_columns_independent(
-    cx: &mut gpui::TestAppContext,
-) {
-    let (send, _requests, _) = worker_queue::channel();
-    let window = cx.add_window(|_, cx| Browser::new(volume(1), send, cx));
-    cx.simulate_window_resize(window.into(), gpui::size(px(1280.), px(600.)));
-    let handles = window
-        .update(cx, |browser, window, cx| {
-            browser.fixture_catalog(EntryPage {
-                entries: (1..=32).map(|byte| summary(&entry(byte))).collect(),
-                next: None,
-            });
-            let mut details = object_details();
-            let EntryKind::ObjectDb { schema } = &mut details.entry.info.kind else { panic!() };
-            let declaration = schema.types.get_mut(&Id::from_bytes([2; 16])).unwrap();
-            let mut object = record(4, "", 1);
-            for byte in 3..=6 {
-                let field = Id::from_bytes([byte; 16]);
-                declaration.fields.insert(
-                    field,
-                    FieldDeclaration {
-                        name: format!("Numbers {byte}"),
-                        value_type: ValueType::Integer,
-                        repeated: true,
-                        deprecated: false,
-                    },
-                );
-                object.fields.insert(
-                    field,
-                    FieldCell {
-                        stamp: EditStamp { clock: 1, device_id: volume(1).owner },
-                        values: Some((0..128).map(Value::Integer).collect()),
-                    },
-                );
-            }
-            browser.selected = Some(details.entry.id);
-            browser.details = Some(Arc::new(details));
-            browser.overview = false;
-            browser.records.type_id = Some(object.type_id);
-            browser.records.selected = Some(object.object_id);
-            browser.records.object = Some(Arc::new(object));
-            browser.records.page = Some(Arc::new(crate::store::ObjectPage {
-                objects: (1..=64).map(|byte| record(byte, "A record", 1)).collect(),
-                next: None,
-            }));
-            window.refresh();
-            [
-                browser.scrolling.entries.read(cx).handle(),
-                browser.scrolling.records.read(cx).handle(),
-                browser.scrolling.fields.read(cx).handle(),
-            ]
-        })
-        .unwrap();
-    cx.run_until_parked();
-    for (index, handle) in handles.iter().enumerate() {
-        assert!(
-            handle.max_offset().height > px(0.),
-            "viewport {index} must overflow: {:?}, maximum {:?}",
-            handle.bounds(),
-            handle.max_offset()
-        );
-    }
-    assert!(
-        handles[1].bounds().top() >= handles[0].bounds().bottom(),
-        "records occupy the lower pane below the directory viewport"
-    );
-    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-    for (index, handle) in handles.iter().enumerate() {
-        let position = handle.bounds().center();
-        visual.simulate_event(gpui::ScrollWheelEvent {
-            position,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40.))),
-            ..Default::default()
-        });
-        assert_eq!(handle.offset().y, px(-40.));
-        for other in handles.iter().skip(index + 1) {
-            assert_eq!(other.offset().y, px(0.));
-        }
-    }
-    window
-        .update(&mut visual, |browser, _, _| {
-            assert_eq!(browser.scrolling.list.0.borrow().base_handle.offset().y, px(-40.));
-        })
-        .unwrap();
-
-    // The minimum Shell width leaves 260 points beside its sidebar; retain a usable record editor.
-    visual.simulate_resize(gpui::size(px(260.), px(640.)));
-    visual.run_until_parked();
-    let content = visual.debug_bounds("browser-content").unwrap();
-    assert!(content.size.width >= px(480.));
-    assert!(handles[2].bounds().size.width >= px(243.));
-    let (lower, upper, upper_offset) = window
-        .update(&mut visual, |browser, window, cx| {
-            let lower = browser.scrolling.content_columns.read(cx).handle();
-            let upper = browser.scrolling.columns.read(cx).handle();
-            let upper_offset = upper.offset();
-            assert!(lower.max_offset().width >= px(220.));
-            window.activate_window();
-            browser.controls["record-delete"].update(cx, |control, cx| {
-                assert!(control.focus_without_ring(window, cx));
-            });
-            (lower, upper, upper_offset)
-        })
-        .unwrap();
-    visual.run_until_parked();
-    visual.update(|window, _| {
-        let bounds = window
-            .accessibility_nodes_for_test()
-            .find(|(_, node)| node.label() == Some("Delete record"))
-            .unwrap()
-            .1
-            .bounds()
-            .unwrap();
-        assert!(px(bounds.x0 as f32) >= lower.bounds().left() - px(1.));
-        assert!(
-            px(bounds.x1 as f32) <= lower.bounds().right() + px(1.),
-            "record action {bounds:?} must fit {:?} at {:?}",
-            lower.bounds(),
-            lower.offset()
-        );
-    });
-    assert_eq!(upper.offset(), upper_offset, "record controls pan only the lower viewport");
-}
-
-#[gpui::test]
 fn browser_views_scale_in_empty_editing_permission_and_database_states(
     cx: &mut gpui::TestAppContext,
 ) {
-    // Sweep real browser columns while retaining record drafts and control identities.
+    // Sweep real browser columns while retaining permission drafts and control identities.
     let (send, _requests, _) = worker_queue::channel();
     let window = cx.add_window(|_, cx| Browser::new(volume(1), send, cx));
     crate::desktop::test_support::check_zoom_geometry(window.into(), cx);
-    for state in 0..12 {
+    for state in [0, 1, 2, 7, 8, 9, 10, 11] {
         window
             .update(cx, |browser, window, cx| {
                 browser
                     .fixture_catalog(EntryPage { entries: vec![summary(&entry(1))], next: None });
-                let mut details = if (3..7).contains(&state) {
-                    object_details()
-                } else {
-                    details(1, EntryAcl::Inherit)
-                };
+                let mut details = details(1, EntryAcl::Inherit);
                 if state == 7 {
                     details.entry.info.kind = EntryKind::Directory {};
                 }
@@ -3125,22 +2244,7 @@ fn browser_views_scale_in_empty_editing_permission_and_database_states(
                 browser.selected = Some(details.entry.id);
                 browser.details = Some(Arc::new(details));
                 browser.overview = state == 2 || state >= 7;
-                browser.adding_type = state == 4;
-                browser.adding_field = state == 5;
                 browser.error.clear();
-                if (3..7).contains(&state) {
-                    let object = record(4, "A long saved record title", 1);
-                    browser.records.type_id = Some(object.type_id);
-                    browser.records.selected = Some(object.object_id);
-                    browser.records.object = Some(Arc::new(object));
-                    browser.records.page = Some(Arc::new(crate::store::ObjectPage {
-                        objects: vec![record(4, "Saved", 1)],
-                        next: None,
-                    }));
-                }
-                if state == 6 {
-                    browser.error = "Couldn’t save the field".into();
-                }
                 if state == 10 {
                     browser.refresh_history();
                 }

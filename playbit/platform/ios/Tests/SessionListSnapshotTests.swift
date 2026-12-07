@@ -2,7 +2,8 @@ import Foundation
 
 @main enum SessionListSnapshotTests {
     static func session(_ id: String, _ name: String = "Notes", _ root: String = "1111111111111112") -> [String: Any] {
-        let code = id.hasPrefix("72345678") ? String(id.prefix(22)) : Identifier.encode(Array((Identifier.decode(id, bytes: 32) ?? [UInt8](repeating: 0, count: 32)).suffix(16)))
+        let digits = id.hasPrefix("72345678") ? String(id.prefix(22)) : Identifier.encode(Array((Identifier.decode(id, bytes: 32) ?? [UInt8](repeating: 0, count: 32)).suffix(16)))
+        let code = String(repeating: "1", count: 22 - digits.utf8.count) + digits
         return ["id": id, "reference": code, "app_name": name, "build_state": ["kind": "ready"], "root_volume": root, "resolved_build_id": Identifier.encode([UInt8](repeating: 0xaa, count: 32))]
     }
     static func value(_ sessions: [[String: Any]], _ volumes: [[String: Any]] = []) -> [String: Any] {
@@ -33,9 +34,18 @@ import Foundation
         precondition(shared.rows.map(\.id) == [a, b])
         shared.move(from: -1, to: 0)
         precondition(shared.rows.map(\.id) == [a, b])
-        var malformedReference = session(a)
-        malformedReference["reference"] = Identifier.encode([UInt8](repeating: 1, count: 32))
-        rejected(value([malformedReference]))
+        var referenced = session(a)
+        // The invitation's 128-bit seed is padded to 22 digits, including when its high byte is 1.
+        for code in ["18AQGAut7N92awznwCnjuR", String(repeating: "1", count: 22), "YcVfxkQb6JRzqk5kF2tNLv"] {
+            referenced["reference"] = code
+            let snapshot = try SessionListSnapshot(value([referenced]))
+            precondition(snapshot.rows[0].reference == code)
+        }
+        for invalid in [String(repeating: "1", count: 21), String(repeating: "1", count: 23),
+                        "1" + String(repeating: "0", count: 21), "YcVfxkQb6JRzqk5kF2tNLw"] {
+            referenced["reference"] = invalid
+            rejected(value([referenced]))
+        }
         var changedBuild = session(a)
         changedBuild["resolved_build_id"] = Identifier.encode([UInt8](repeating: 0xbb, count: 32))
         let changedSnapshot = try SessionListSnapshot(value([changedBuild]))
@@ -46,7 +56,7 @@ import Foundation
         changedBuild.removeValue(forKey: "resolved_build_id")
         rejected(value([changedBuild]))
         let roots = [["id": "1111111111111112", "name": "Production"], ["id": "1111111111111113", "name": "Development"]]
-        let distinct = try SessionListSnapshot(value([session(a), session(b, "Notes", "1111111111111113"), session(c, "TODO")], roots))
+        let distinct = try SessionListSnapshot(value([session(a), session(b, "Notes", "1111111111111113"), session(c, "Little List")], roots))
         precondition(distinct.rows.map(\.subtitle) == ["72345678A • Production", "72345678B • Development", nil])
         let missing = try SessionListSnapshot(value([session(a), session(b, "Notes", "1111111111111113")]))
         precondition(missing.rows[1].subtitle == "72345678B • Volume 1111111111111113")

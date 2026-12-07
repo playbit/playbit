@@ -38,8 +38,15 @@ if (typeof document !== "undefined") {
     }
     const preference = document.querySelector<HTMLElement>('#native-preference');
     if (preference) preference.hidden = personal;
+    const uri = nativeInvitation(location.pathname, location.hash, selected);
     const instructions = document.querySelector<HTMLElement>('#install-instructions');
-    if (instructions && selected === 'testing') instructions.textContent += ' In Playbit, choose Testing from Environment before reopening this invitation.';
+    if (instructions && selected === 'testing') {
+        instructions.textContent = 'Unzip the download and put a separate copy in ~/Applications with a new name, such as Playbit Testing.app. '
+            + 'Create ~/.playbit-testing if needed, then open that copy and look for [testing] in sign-in or Env: testing in the account menu. '
+            + 'If that copy opens in Public, quit it. When ~/.playbit-testing is empty or already belongs to Testing, launch once with PLAYBIT_CHANNEL=testing and no PLAYBIT_PROFILE to remember Testing. '
+            + 'If ~/.playbit-testing holds Public data, use PLAYBIT_CHANNEL=testing and the same separate PLAYBIT_PROFILE on every launch.';
+        if (uri) instructions.textContent += ' Copy the link address of “Join in macOS app” and paste it into Join Session in the Testing copy.';
+    }
     if (personal) {
         const intro = document.querySelector<HTMLElement>('.invitation-intro');
         if (intro) intro.textContent = 'Join this session with the experimental web runtime';
@@ -52,7 +59,6 @@ if (typeof document !== "undefined") {
         try { await navigator.clipboard.writeText(text); diagnostics.textContent = 'Copied'; }
         catch { const detail = document.querySelector<HTMLElement>('#environment-details'); if (detail) { detail.textContent = text; detail.hidden = false; } }
     };
-    const uri = nativeInvitation(location.pathname, location.hash, selected);
     if (uri) {
         const link = document.querySelector<HTMLAnchorElement>("#open-installed");
         if (link) { link.href = uri; link.hidden = false; }

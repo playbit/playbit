@@ -6,8 +6,17 @@ use kvdb::{Clock, WriteTxn};
 
 const RECORD: &[u8] = b"account-record/";
 const DIRTY: &[u8] = b"account-dirty/";
+const TRASH_DIRTY: &[u8] = b"account-trash-dirty/";
 const CLOCK: &[u8] = b"account-clock";
 const QUARANTINE: &[u8] = b"account-authority-quarantine";
+
+#[derive(PartialEq, Eq)]
+enum AccountMerge {
+    All,
+    #[cfg(feature = "connected-engine")]
+    RecoveryFences,
+    FencesBeforeWorldRepair,
+}
 
 pub(super) struct CachedCipher {
     account: Id,
@@ -16,6 +25,16 @@ pub(super) struct CachedCipher {
 }
 
 impl Record {
+    fn capability_volume(&self) -> Option<Id> {
+        match self {
+            Self::Volume { volume, .. } | Self::HostedVolume { volume, .. } => Some(volume.id),
+            Self::Invitation { invitation, .. } | Self::HostedInvitation { invitation, .. } => {
+                Some(invitation.session.replica_volume())
+            }
+            _ => None,
+        }
+    }
+
     fn open(cipher: &Cipher, key: &[u8], clock: Clock, ciphertext: &[u8]) -> Result<Option<Self>> {
         let plain = cipher.open(key, clock, ciphertext)?;
         let decoded = crate::store::account::decode_plaintext(&plain)?;
@@ -195,6 +214,10 @@ impl LocalStore {
     /// First creation is distinct from loss of an already initialized file.
     pub fn account_replica(&self) -> Result<Arc<Database>> {
         self.unlocked_account_cipher()?;
+        self.open_account_replica()
+    }
+
+    pub(crate) fn open_account_replica(&self) -> Result<Arc<Database>> {
         let ready = get::<bool>(&self.metadata, b"account-replica-ready")?.unwrap_or(false);
         let hash_key = crate::store::account::hash_key(self.account.id);
         let database = self.cached_db(
@@ -303,9 +326,17 @@ impl LocalStore {
         self.require_account_authority()?;
         let _timing = crate::trace::Span::new("account.receive_delta");
         let cipher = self.unlocked_account_cipher()?;
+        let mut recover_world = false;
         crate::store::account::inspect_delta(bytes, |key, clock, value| {
-            self.validate_account_projection(self.open_account_record(&cipher, key, clock, value)?)
+            let record = self.open_account_record(&cipher, key, clock, value)?;
+            recover_world |= self.inspect_account_projection(record, true)?.is_some();
+            Ok(())
         })?;
+        if recover_world {
+            // Only the network owner can verify the immutable AP World. A
+            // single scoped account gap replays this publication after repair.
+            return Err(Error::LocalContention(Error::WORLD_RECOVERY_REQUIRED));
+        }
         let database = self.account_replica()?;
         {
             let _authority = self.lock_account_authority()?;
@@ -337,6 +368,7 @@ impl LocalStore {
         &self,
         cipher: &Cipher,
         prepared: kvdb::sync::PreparedChanges<J>,
+        mut inspect: impl FnMut(Option<Record>) -> Result<()>,
     ) -> Result<kvdb::sync::PreparedChanges<J>> {
         use kvdb::sync::SyncEntState;
         let mut inspection = prepared.inspect();
@@ -353,12 +385,12 @@ impl LocalStore {
                 }
                 let mut bytes = vec![0; value.len()];
                 value.read_exact_at(0, &mut bytes)?;
-                self.open_account_record(cipher, key, clock, &bytes)
-                    .and_then(|record| self.validate_account_projection(record))
-                    .map_err(|error| {
+                self.open_account_record(cipher, key, clock, &bytes).and_then(&mut inspect).map_err(
+                    |error| {
                         failure = Some(error);
                         kvdb::Error::Protocol
-                    })
+                    },
+                )
             })
             .map_err(|error| failure.take().unwrap_or_else(|| error.into()))?
         {}
@@ -371,11 +403,77 @@ impl LocalStore {
         &self,
         prepared: kvdb::sync::PreparedChanges<J>,
     ) -> Result<bool> {
-        use kvdb::sync::{SyncEntState, SyncResolver};
+        self.merge_account_snapshot_with(prepared, |_| {
+            Err(Error::InvalidInput("recovered volume keys conflict with this device"))
+        })
+    }
+
+    pub(crate) fn merge_account_snapshot_with<J: kvdb::SyncStaging>(
+        &self,
+        prepared: kvdb::sync::PreparedChanges<J>,
+        mut recover: impl FnMut(WorldRecovery) -> Result<()>,
+    ) -> Result<bool> {
         self.require_account_authority()?;
         let cipher = self.unlocked_account_cipher()?;
-        let prepared = self.inspect_account_snapshot(&cipher, prepared)?;
-        let database = self.account_replica()?;
+        // Authenticate the complete journal before network recovery or local
+        // writes. The rare collision revisits the disk journal one record at
+        // a time, with no account writer or profile lock spanning a transfer.
+        let mut check_fences = false;
+        let mut prepared = self.inspect_account_snapshot(&cipher, prepared, |record| {
+            check_fences |= !matches!(self.inspect_account_projection(record, true), Ok(None));
+            Ok(())
+        })?;
+        let mut changed = false;
+        if check_fences {
+            // A fence may be incoming or already in the tree after an interrupted
+            // projection. Validate the full journal against both before committing.
+            prepared =
+                self.merge_account_tree(prepared, &cipher, AccountMerge::FencesBeforeWorldRepair)?;
+            let tree = self.account_replica()?;
+            changed = self.validate_and_project_deletions(&cipher, &tree.begin_read()?, true)?;
+            prepared = self.inspect_account_snapshot(&cipher, prepared, |record| {
+                if let Some(world) = self.inspect_account_projection(record, true)? {
+                    recover(world)?;
+                }
+                Ok(())
+            })?;
+        }
+        self.merge_account_tree(prepared, &cipher, AccountMerge::All)?;
+        Ok(self.reconcile_account_records()? || changed)
+    }
+
+    /// The vault can contain credentials backed up before permanent deletion.
+    /// Authenticate the account tree with the verified recovery key and install
+    /// its terminal fences before making any vault credential available.
+    #[cfg(feature = "connected-engine")]
+    pub(crate) fn recover_account_fences<J: kvdb::SyncStaging>(
+        &self,
+        secret: &[u8; 16],
+        prepared: kvdb::sync::PreparedChanges<J>,
+    ) -> Result<()> {
+        let cipher = self.cipher_for(secret)?;
+        self.require_account_authority()?;
+        // Authenticate and validate every envelope before mutation. The local
+        // compatibility of a capability matters only when admitting it; its
+        // own terminal deletion may be in this same unordered snapshot.
+        let prepared = self.inspect_account_snapshot(&cipher, prepared, |record| {
+            self.validate_recovery_record(record)
+        })?;
+        self.merge_account_tree(prepared, &cipher, AccountMerge::RecoveryFences)?;
+        let database = self.open_account_replica()?;
+        self.validate_and_project_deletions(&cipher, &database.begin_read()?, true)?;
+        Ok(())
+    }
+
+    fn merge_account_tree<J: kvdb::SyncStaging>(
+        &self,
+        mut prepared: kvdb::sync::PreparedChanges<J>,
+        cipher: &Cipher,
+        mode: AccountMerge,
+    ) -> Result<kvdb::sync::PreparedChanges<J>> {
+        use kvdb::sync::{SyncEntState, SyncResolver};
+        self.require_account_authority()?;
+        let database = self.open_account_replica()?;
         let mut validation_error = None;
         let resolver = |entry: &kvdb::sync::SyncDelta<'_>| {
             let (clock, value) = match entry.remote {
@@ -388,15 +486,23 @@ impl LocalStore {
             }
             let mut bytes = vec![0; value.len()];
             value.read_exact_at(0, &mut bytes)?;
-            Record::open(&cipher, entry.key, clock, &bytes)
-                .and_then(|record| self.validate_account_projection(record))
-                .map_err(|error| {
-                    // The kvdb resolver cannot carry store errors. Retain the
-                    // sanitized cause for the caller after the merge rolls back.
-                    validation_error = Some(error);
-                    kvdb::Error::Protocol
-                })?;
-            kvdb::Lww.resolve(entry)
+            let resolution = Record::open(cipher, entry.key, clock, &bytes).and_then(|record| {
+                // Resolve terminal records separately while validating a cold
+                // recovery or a collision against its pending account snapshot.
+                if mode != AccountMerge::All
+                    && !matches!(record, Some(Record::VolumeDeleted { .. }))
+                {
+                    return Ok(kvdb::sync::Resolution::KeepLocal);
+                }
+                self.validate_account_projection(record)?;
+                Ok(kvdb::Lww.resolve(entry)?)
+            });
+            resolution.map_err(|error| {
+                // The kvdb resolver cannot carry store errors. Retain the
+                // sanitized cause for the caller after the merge rolls back.
+                validation_error = Some(error);
+                kvdb::Error::Protocol
+            })
         };
         {
             let _authority = self.lock_account_authority()?;
@@ -404,9 +510,18 @@ impl LocalStore {
             let merged = prepared
                 .merge(&database, resolver, now_unix_secs(), crate::store::MAX_REPLICA_DELTA_BYTES)
                 .map_err(|error| validation_error.unwrap_or_else(|| error.into()))?;
+            if mode == AccountMerge::FencesBeforeWorldRepair {
+                let pending = merged.pending_transaction()?;
+                prepared = self.inspect_account_snapshot(cipher, prepared, |record| {
+                    self.inspect_snapshot_projection(cipher, record, true, |key| {
+                        Ok(pending.has(key)?)
+                    })
+                    .map(|_| ())
+                })?;
+            }
             merged.finish_with_delta()?;
         }
-        self.reconcile_account_records()
+        Ok(prepared)
     }
 
     /// Startup/reconnect/gap recovery only, after authenticating the received
@@ -418,17 +533,7 @@ impl LocalStore {
         let cipher = self.unlocked_account_cipher()?;
         let database = self.account_replica()?;
         let snapshot = database.begin_read()?;
-        // A malformed tail must not expose a successfully decoded prefix.
-        for entry in snapshot.iter() {
-            let (key, _) = entry?;
-            let (clock, value) = snapshot
-                .get_with_clock(&key)?
-                .ok_or(Error::corrupt("account record or clock is missing"))?;
-            self.validate_account_projection(
-                self.open_account_record(&cipher, &key, clock, &value)?,
-            )?;
-        }
-        let mut changed = false;
+        let mut changed = self.validate_and_project_deletions(&cipher, &snapshot, false)?;
         for entry in snapshot.iter() {
             let (key, _) = entry?;
             changed |= self.adopt_account_record(
@@ -440,30 +545,180 @@ impl LocalStore {
         Ok(changed)
     }
 
+    /// A previous client could stage its provisional capability before AP
+    /// provisioning failed. The handoff has already committed a newer profile
+    /// intent. Replace only its proven predecessor in the local account tree,
+    /// keeping the outbox dirty until AP acknowledges publication.
+    fn restage_world_handoff(
+        &self,
+        cipher: &Cipher,
+        opaque: &[u8],
+        clock: Clock,
+        value: &[u8],
+    ) -> Result<bool> {
+        let mut catalog = match Record::open(cipher, opaque, clock, value)? {
+            Some(Record::HostedVolume { volume, credentials, scope }) => {
+                RecoveryCatalog::volume(self.account.id, volume, credentials).with_scope(scope)
+            }
+            Some(Record::HostedInvitation { invitation, scope, .. }) => {
+                let world_key = format!("automatic-world/{}", invitation.session.root_volume);
+                let Some(world) = get(&self.metadata, world_key.as_bytes())? else {
+                    return Ok(false);
+                };
+                RecoveryCatalog::invitation(self.account.id, invitation)?
+                    .with_scope(world)
+                    .with_scope(scope)
+            }
+            _ => return Ok(false),
+        };
+        let replacement = {
+            let _profile = self.lock_profile()?;
+            if !self.correct_superseded_worlds(&mut catalog)? {
+                return Ok(false);
+            }
+            self.validate_incoming_catalog(&catalog)?;
+            let opaque = opaque
+                .try_into()
+                .map_err(|_| Error::corrupt("account record key must be 32 bytes"))?;
+            let snapshot = self.metadata.begin_read()?;
+            let Some(bytes) = snapshot.get(&key(RECORD, opaque))? else { return Ok(false) };
+            PendingAccountRecord::decode(opaque, &bytes)?
+        };
+        if replacement.clock <= clock {
+            return Ok(false);
+        }
+        self.validate_account_projection(self.open_account_record(
+            cipher,
+            opaque,
+            replacement.clock,
+            &replacement.ciphertext,
+        )?)?;
+        Ok(self.stage_account_record(&replacement)?.is_some())
+    }
+
+    fn validate_and_project_deletions(
+        &self,
+        cipher: &Cipher,
+        snapshot: &kvdb::ReadTxn<'_, RedbStorage>,
+        fences_only: bool,
+    ) -> Result<bool> {
+        // A malformed tail must not expose a successfully decoded prefix.
+        let mut has_deletions = false;
+        for entry in snapshot.iter() {
+            let (key, _) = entry?;
+            let (clock, value) = snapshot
+                .get_with_clock(&key)?
+                .ok_or(Error::corrupt("account record or clock is missing"))?;
+            let record = self.open_account_record(cipher, &key, clock, &value)?;
+            has_deletions |= matches!(record, Some(Record::VolumeDeleted { .. }));
+            if fences_only {
+                self.validate_recovery_record(record)?;
+            } else if let Err(error) = self.inspect_snapshot_projection(
+                cipher,
+                record,
+                false,
+                |key| Ok(snapshot.has(key)?),
+            ) && !self.restage_world_handoff(cipher, &key, clock, &value)?
+            {
+                return Err(error);
+            }
+        }
+        if !has_deletions {
+            return Ok(false);
+        }
+        // A snapshot has no delivery order. Fence terminal IDs before projecting
+        // any retained credentials or invitations, even on a fresh installation.
+        let mut changed = false;
+        for entry in snapshot.iter() {
+            let (key, _) = entry?;
+            let id = key.as_ref().try_into().map_err(|_| Error::corrupt("invalid account key"))?;
+            let (clock, bytes) =
+                snapshot.get_with_clock(&key)?.ok_or(Error::NotFound("account record"))?;
+            let value = self.open_account_record(cipher, &key, clock, &bytes)?;
+            if matches!(value, Some(Record::VolumeDeleted { .. })) {
+                changed |= self.project_account_record(id, clock, &bytes, value)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    // Check membership against the same account snapshot as the capability,
+    // even before its profile fence has been projected after a reconnect/crash.
+    fn inspect_snapshot_projection(
+        &self,
+        cipher: &Cipher,
+        record: Option<Record>,
+        recover_worlds: bool,
+        has: impl FnOnce(&[u8]) -> Result<bool>,
+    ) -> Result<Option<WorldRecovery>> {
+        if let Some(id) = record.as_ref().and_then(Record::capability_volume)
+            && has(&cipher.record_key(format!("deleted-volume/{id}").as_bytes())?)?
+        {
+            return self.validate_recovery_record(record).map(|()| None);
+        }
+        self.inspect_account_projection(record, recover_worlds)
+    }
+
+    fn validate_recovery_record(&self, record: Option<Record>) -> Result<()> {
+        match record {
+            Some(
+                Record::Invitation { invitation, .. } | Record::HostedInvitation { invitation, .. },
+            ) => {
+                invitation.verify()?;
+            }
+            Some(Record::VolumeDeleted { withdrawal_owner: Some(owner), .. })
+                if owner != self.account.id =>
+            {
+                return Err(Error::AccessDenied(
+                    "volume withdrawal belongs to a different account",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn validate_account_projection(&self, record: Option<Record>) -> Result<()> {
+        self.inspect_account_projection(record, false).map(|_| ())
+    }
+
+    fn inspect_account_projection(
+        &self,
+        record: Option<Record>,
+        recover_worlds: bool,
+    ) -> Result<Option<WorldRecovery>> {
         let _profile = self.lock_profile()?;
         let Some(record) = record else {
-            return Ok(());
+            return Ok(None);
+        };
+        let inspect = |mut catalog: RecoveryCatalog, hosted: bool| {
+            self.filter_deleted_capabilities(&mut catalog)?;
+            let mut candidate = None;
+            self.validate_catalog_with(&catalog, |_| {
+                if hosted && recover_worlds {
+                    candidate = self.hosted_world_conflict(&catalog)?;
+                }
+                Ok(candidate.is_some())
+            })?;
+            Ok(candidate)
         };
         match record {
             Record::Volume { volume, credentials } => {
                 if self.account_volume_requires_invitation(volume.id)? {
                     return Err(Error::AccessDenied("app scope credentials require an invitation"));
                 }
-                self.validate_incoming_catalog(&RecoveryCatalog::volume(
-                    self.account.id,
-                    volume,
-                    credentials,
-                ))
+                inspect(RecoveryCatalog::volume(self.account.id, volume, credentials), false)
             }
-            Record::Invitation { invitation, .. } => self.validate_incoming_catalog(
-                &RecoveryCatalog::invitation(self.account.id, invitation)?,
+            Record::Invitation { invitation, .. } => {
+                inspect(RecoveryCatalog::invitation(self.account.id, invitation)?, false)
+            }
+            Record::HostedVolume { volume, credentials, scope } => inspect(
+                RecoveryCatalog::volume(self.account.id, volume, credentials).with_scope(scope),
+                true,
             ),
-            Record::HostedVolume { volume, credentials, scope } => self.validate_incoming_catalog(
-                &RecoveryCatalog::volume(self.account.id, volume, credentials).with_scope(scope),
-            ),
-            Record::HostedInvitation { invitation, scope, .. } => self.validate_incoming_catalog(
-                &RecoveryCatalog::invitation(self.account.id, invitation)?.with_scope(scope),
+            Record::HostedInvitation { invitation, scope, .. } => inspect(
+                RecoveryCatalog::invitation(self.account.id, invitation)?.with_scope(scope),
+                true,
             ),
             Record::PersonalVolumes { grants, .. } => {
                 let snapshot = self.metadata.begin_read()?;
@@ -475,12 +730,15 @@ impl LocalStore {
                         return Err(Error::AccessDenied("personal volume owner"));
                     }
                 }
-                Ok(())
+                Ok(None)
+            }
+            record @ Record::VolumeDeleted { .. } => {
+                self.validate_recovery_record(Some(record)).map(|()| None)
             }
             Record::DisplayName { .. }
-            | Record::VolumeDeleted { .. }
+            | Record::VolumeTrash { .. }
             | Record::VolumeVisibility { .. }
-            | Record::AppVisibility { .. } => Ok(()),
+            | Record::AppVisibility { .. } => Ok(None),
         }
     }
 
@@ -587,6 +845,9 @@ impl LocalStore {
         };
         match decoded {
             None => self.adopt_optional_account_record(opaque, clock, ciphertext),
+            Some(Record::VolumeTrash { volume, entered_ms }) => {
+                self.adopt_volume_trash(volume, entered_ms, opaque, clock, ciphertext)
+            }
             Some(Record::VolumeDeleted { volume, withdrawal_owner }) => {
                 self.adopt_account_volume_deletion(volume, withdrawal_owner, finish)
             }
@@ -610,6 +871,53 @@ impl LocalStore {
             }
             Some(record) => self.adopt_account_projection(&record, finish),
         }
+    }
+
+    fn adopt_volume_trash(
+        &self,
+        volume: Id,
+        entered_ms: Option<u64>,
+        opaque: &[u8; 32],
+        clock: Clock,
+        ciphertext: &[u8],
+    ) -> Result<bool> {
+        let _profile = self.lock_profile()?;
+        let marker = format!("trash-volume/{volume}");
+        // An older reader may already have adopted the opaque optional record.
+        // Only repair presentation for the exact version it accepted.
+        let deleted = self.volume_deleted(volume)?;
+        let effective = entered_ms.filter(|_| !deleted);
+        let snapshot = self.metadata.begin_read()?;
+        let stored = snapshot.get(marker.as_bytes())?;
+        let recorded = snapshot.get(&key(RECORD, opaque))?;
+        if let Some(bytes) = recorded {
+            let previous = PendingAccountRecord::parts(opaque, &bytes)?;
+            if previous > (clock, ciphertext)
+                || previous == (clock, ciphertext) && effective.is_some() == stored.is_some()
+            {
+                return Ok(false);
+            }
+        }
+        profile_format::enable_volume_trash(self)?;
+        let mut tx = self.metadata.begin_write(now_unix_secs())?;
+        Self::adopt_account_intent(&mut tx, opaque, clock, ciphertext)?;
+        match effective {
+            Some(entered) => {
+                // A peer's wall clock may lag ours. Observe a full retention
+                // period locally before this device can originate collection.
+                let mark = volume_trash::TrashMark {
+                    entered_ms: entered,
+                    age_from_ms: entered.max(crate::store::now_millis()?.saturating_add(1)),
+                };
+                tx.put(marker.as_bytes(), &mark.encode())?;
+            }
+            None => {
+                tx.del(marker.as_bytes())?;
+            }
+        }
+        tx.commit()?;
+        self.changes.observed_changed(Some(volume));
+        Ok(true)
     }
 
     fn adopt_account_volume_deletion(
@@ -653,6 +961,10 @@ impl LocalStore {
             let _ = self.volume_invitation_policy_events.send(volume);
         }
         self.changes.observed_changed(Some(volume));
+        drop(_profile);
+        drop(_guards);
+        #[cfg(any(feature = "ios", all(target_os = "ios", feature = "file-provider")))]
+        self.reclamation_ready.notify_one();
         Ok(true)
     }
 
@@ -754,6 +1066,7 @@ impl LocalStore {
         bytes.extend_from_slice(ciphertext);
         tx.put(&storage_key, &bytes)?;
         tx.del(&key(DIRTY, opaque))?;
+        tx.del(&key(TRASH_DIRTY, opaque))?;
         let previous =
             tx.get(CLOCK)?
                 .map(|bytes| {
@@ -808,6 +1121,9 @@ impl LocalStore {
         tx: &mut WriteTxn<'_, RedbStorage>,
         record: &Record,
     ) -> Result<bool> {
+        if self.is_incognito() {
+            return Ok(false);
+        }
         let excluded = match record {
             Record::Volume { volume, .. } => {
                 let binding = tx
@@ -820,7 +1136,7 @@ impl LocalStore {
                 }) || self.account_volume_requires_invitation(volume.id)?
                     || volume.owner != self.account.id && self.has_volume_inbox_entry(volume.id)?
             }
-            Record::VolumeDeleted { volume, .. } => {
+            Record::VolumeTrash { volume, .. } | Record::VolumeDeleted { volume, .. } => {
                 // Deletion carries no credentials. Read the retained Shared
                 // identity even after its availability fence has been applied.
                 !self.replication_supported(*volume)?
@@ -864,6 +1180,64 @@ impl LocalStore {
         self.write_account_record_intent(tx, hosted.as_ref().unwrap_or(record))
     }
 
+    /// Prepare the encrypted replacement without staging it in an outbox or
+    /// replica. Only an accepted AP decision may ever enter normal LWW replay.
+    #[cfg(any(feature = "app-host", test))]
+    pub(super) fn prepare_trash_publication(
+        &self,
+        volume: Id,
+        collect: bool,
+        withdrawal_owner: Option<Id>,
+    ) -> Result<super::volume_trash::TrashPublication> {
+        use super::volume_trash::TrashPublication;
+        let cipher = self.unlocked_account_cipher()?;
+        let lifecycle = Record::VolumeTrash { volume, entered_ms: None };
+        let deletion = Record::VolumeDeleted { volume, withdrawal_owner };
+        let lifecycle_key = cipher.record_key(lifecycle.logical_key()?.as_bytes())?;
+        let deletion_key = cipher.record_key(deletion.logical_key()?.as_bytes())?;
+        let snapshot = self.metadata.begin_read()?;
+        let previous = snapshot
+            .get(&key(RECORD, &lifecycle_key))?
+            .map(|bytes| PendingAccountRecord::decode(&lifecycle_key, &bytes))
+            .transpose()?;
+        let dirty = snapshot.has(&key(TRASH_DIRTY, &lifecycle_key))?;
+        let mut plain = if collect { deletion.encode()? } else { lifecycle.encode()? };
+        if let Some(pending) = &previous {
+            let original = cipher.open(&lifecycle_key, pending.clock, &pending.ciphertext)?;
+            let Record::VolumeTrash { volume: id, entered_ms } = Record::decode(&original)? else {
+                return Err(Error::corrupt("invalid trash account record"));
+            };
+            if id != volume || collect && entered_ms.is_none() {
+                return Err(Error::InvalidInput("volume trash changed before collection"));
+            }
+            if !collect && entered_ms.is_none() {
+                // Ask AP to confirm this exact active winner. Reuse its version
+                // so a lost-reply retry cannot advance the clock or fan out.
+                let replacement = pending.clone();
+                return Ok(TrashPublication {
+                    lifecycle_key,
+                    deletion_key,
+                    previous,
+                    dirty,
+                    replacement,
+                });
+            }
+            if !collect {
+                plain = lifecycle.rewrite(&original)?;
+            }
+        } else if collect {
+            return Err(Error::InvalidInput("trash has not reached account synchronization"));
+        }
+        let clock = previous.as_ref().map_or(Clock::ZERO, |p| p.clock).incr(now_unix_secs())?;
+        let target = if collect { deletion_key } else { lifecycle_key };
+        let replacement = PendingAccountRecord {
+            key: target,
+            clock,
+            ciphertext: cipher.seal(&target, clock, &plain)?,
+        };
+        Ok(TrashPublication { lifecycle_key, deletion_key, previous, dirty, replacement })
+    }
+
     fn write_account_record_intent(
         &self,
         tx: &mut WriteTxn<'_, RedbStorage>,
@@ -902,13 +1276,14 @@ impl LocalStore {
                 .transpose()?
                 .unwrap_or(Clock::ZERO);
         let clock = previous.incr(now_unix_secs())?;
+        let prefix = if matches!(record, Record::VolumeTrash { .. }) { TRASH_DIRTY } else { DIRTY };
         let record = PendingAccountRecord {
             key: opaque,
             clock,
             ciphertext: cipher.seal(&opaque, clock, &plain)?,
         };
         tx.put(&storage_key, &record.encode())?;
-        tx.put(&key(DIRTY, &opaque), &clock.as_u64().to_le_bytes())?;
+        tx.put(&key(prefix, &opaque), &clock.as_u64().to_le_bytes())?;
         tx.put(CLOCK, &clock.as_u64().to_le_bytes())?;
         Ok(true)
     }
@@ -919,6 +1294,36 @@ impl LocalStore {
         }
     }
 
+    /// The tombstone must reach the account before a vault omitting that
+    /// volume can win a CAS. Check only its own durable publication marker.
+    #[cfg(feature = "connected-engine")]
+    pub(crate) fn has_pending_backup_deletions(&self) -> Result<bool> {
+        let snapshot = self.metadata.begin_read()?;
+        let prefix = b"deleted-volume/";
+        if !snapshot.next_key(prefix, false)?.is_some_and(|name| name.starts_with(prefix)) {
+            return Ok(false);
+        }
+        if !snapshot.has(b"account-seeded")? {
+            // An existing profile can have deleted volumes before unlocking
+            // its account. Bootstrap seeds those tombstones for publication.
+            return Ok(true);
+        }
+        if !snapshot.next_key(DIRTY, false)?.is_some_and(|name| name.starts_with(DIRTY)) {
+            return Ok(false);
+        }
+        let cipher = self.unlocked_account_cipher()?;
+        for entry in snapshot.iter_from(prefix) {
+            let (name, _) = entry?;
+            if !name.starts_with(prefix) {
+                break;
+            }
+            if snapshot.has(&key(DIRTY, &cipher.record_key(&name)?))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Read a single pending value, independent of the number of retained
     /// records. The read snapshot sees its marker, clock and ciphertext together.
     pub fn pending_account_record(
@@ -926,29 +1331,50 @@ impl LocalStore {
         after: Option<[u8; 32]>,
     ) -> Result<Option<PendingAccountRecord>> {
         let snapshot = self.metadata.begin_read()?;
-        let start = after.as_ref().map(|opaque| key(DIRTY, opaque));
-        let mut entries = snapshot.iter_from(start.as_deref().unwrap_or(DIRTY));
-        let mut next = entries.next().transpose()?;
-        if next.as_ref().is_some_and(|(name, _)| start.as_deref() == Some(name.as_ref())) {
-            next = entries.next().transpose()?;
-        }
-        let Some((marker, clock)) = next else {
+        let ordinary = Self::next_dirty_marker(&snapshot, DIRTY, after)?;
+        let trash = Self::next_dirty_marker(&snapshot, TRASH_DIRTY, after)?;
+        let Some((opaque, clock)) = ordinary.into_iter().chain(trash).min() else {
             return Ok(None);
         };
-        let Some(opaque) = marker.strip_prefix(DIRTY) else {
-            return Ok(None);
-        };
-        let opaque: [u8; 32] = opaque
-            .try_into()
-            .map_err(|_| Error::corrupt("dirty account record key must be 32 bytes"))?;
         let bytes = snapshot
             .get(&key(RECORD, &opaque))?
             .ok_or(Error::corrupt("dirty account record is missing"))?;
         let record = PendingAccountRecord::decode(&opaque, &bytes)?;
-        if clock.as_ref() != record.clock.as_u64().to_le_bytes() {
+        if clock != record.clock.as_u64().to_le_bytes() {
             return Err(Error::corrupt("dirty account marker clock differs from its record"));
         }
         Ok(Some(record))
+    }
+
+    // Both namespaces are sorted by the same opaque key. Merging their heads
+    // preserves the publisher's cursor with two bounded seeks.
+    fn next_dirty_marker(
+        snapshot: &kvdb::ReadTxn<'_, RedbStorage>,
+        prefix: &[u8],
+        after: Option<[u8; 32]>,
+    ) -> Result<Option<([u8; 32], [u8; 8])>> {
+        let mut start = Vec::from(prefix);
+        if let Some(opaque) = after {
+            start.extend_from_slice(&opaque);
+            start.push(0);
+        }
+        let mut entries = snapshot.iter_from(&start);
+        let Some((name, clock)) = entries.next().transpose()? else { return Ok(None) };
+        let Some(opaque) = name.strip_prefix(prefix) else { return Ok(None) };
+        Ok(Some((
+            opaque.try_into().map_err(|_| Error::corrupt("invalid dirty account key"))?,
+            clock.as_ref().try_into().map_err(|_| Error::corrupt("invalid dirty account clock"))?,
+        )))
+    }
+
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    pub(crate) fn has_pending_non_trash_account_record(&self) -> Result<bool> {
+        Ok(Self::next_dirty_marker(&self.metadata.begin_read()?, DIRTY, None)?.is_some())
+    }
+
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    pub(crate) fn has_pending_trash_account_record(&self) -> Result<bool> {
+        Ok(Self::next_dirty_marker(&self.metadata.begin_read()?, TRASH_DIRTY, None)?.is_some())
     }
 
     /// The caller supplies the exact record whose remote publication completed.
@@ -960,7 +1386,9 @@ impl LocalStore {
             bytes.get(..8) == Some(record.clock.as_u64().to_le_bytes().as_slice())
                 && bytes.get(8..) == Some(record.ciphertext.as_slice())
         });
-        if !matching || !tx.del(&key(DIRTY, &record.key))? {
+        if !matching
+            || !(tx.del(&key(DIRTY, &record.key))? || tx.del(&key(TRASH_DIRTY, &record.key))?)
+        {
             return Ok(false);
         }
         tx.commit()?;
@@ -983,6 +1411,7 @@ impl LocalStore {
             self.metadata.begin_read()?
         };
         self.seed_volume_records(&source)?;
+        self.seed_trash_records(&source)?;
         for prefix in ["session/", "session-mounts/"] {
             for entry in source.iter_from(prefix.as_bytes()) {
                 let (name, bytes) = entry?;
@@ -1034,6 +1463,33 @@ impl LocalStore {
         }
         let _profile = self.lock_profile()?;
         put(&self.metadata, b"account-seeded", &true)
+    }
+
+    fn seed_trash_records(&self, source: &kvdb::ReadTxn<'_, RedbStorage>) -> Result<()> {
+        for row in source.iter_from(b"trash-volume/") {
+            let (name, _) = row?;
+            let Some(id) = name.strip_prefix(b"trash-volume/") else { break };
+            let volume = Id::parse(
+                std::str::from_utf8(id).map_err(|_| Error::corrupt("invalid trash volume ID"))?,
+            )?;
+            let _profile = self.lock_profile()?;
+            let Some(mark) = self.trash_mark(volume)? else { continue };
+            if self.volume_deleted(volume)? {
+                continue;
+            }
+            let record = Record::VolumeTrash { volume, entered_ms: Some(mark.entered_ms) };
+            let opaque =
+                self.unlocked_account_cipher()?.record_key(record.logical_key()?.as_bytes())?;
+            let mut tx = self.metadata.begin_write(now_unix_secs())?;
+            if !tx.has(&key(RECORD, &opaque))? {
+                let changed = self.queue_account_record(&mut tx, &record)?;
+                tx.commit()?;
+                if changed {
+                    self.changes.trash_changed();
+                }
+            }
+        }
+        Ok(())
     }
 
     fn seed_volume_records(&self, source: &kvdb::ReadTxn<'_, RedbStorage>) -> Result<()> {
@@ -1408,6 +1864,30 @@ mod tests {
             },
             Clock::from_u64(100),
         );
+        let delta = record_delta(&target, std::slice::from_ref(&deletion));
+        target.receive_account_delta(&delta).unwrap();
+        let backings = target.path.join(crate::paths::VOLUMES).join(retired.id.to_string());
+        assert!(!backings.exists());
+        assert_eq!(target.next_volume_reclamation(None).unwrap(), Some(retired.id));
+        assert!(target.reclaim_volume_backings(retired.id).unwrap());
+        // A deterministic root may be opened for the first time on this
+        // device after collection, before it ever received the descriptor.
+        let declaration = RootInitialization {
+            permissions: Acl::default(),
+            databases: vec![],
+            blobs: vec![crate::store::InitialBlob {
+                id: crate::store::EntryId::generate().unwrap(),
+                name: "seed".into(),
+                bytes: b"late seed".to_vec(),
+            }],
+        };
+        assert!(matches!(
+            target.initialize_root(retired.id, "Retired", true, &declaration),
+            Err(Error::NotFound(_))
+        ));
+        assert!(!target.blob_path(blake3::hash(b"late seed").as_bytes(), false).exists());
+        // Replaying the same terminal record and older credentials cannot
+        // recreate backing files or enqueue another local erasure.
         for record in [&deletion, &old, &invitation, &unrelated] {
             let delta = record_delta(&target, std::slice::from_ref(record));
             target.receive_account_delta(&delta).unwrap();
@@ -1417,6 +1897,8 @@ mod tests {
         assert!(target.sessions().unwrap().is_empty());
         assert_eq!(target.volume(current.id).unwrap(), current);
         assert!(target.pending_account_record(None).unwrap().is_none());
+        assert_eq!(target.next_volume_reclamation(None).unwrap(), None);
+        assert!(!backings.exists());
     }
 
     #[test]
@@ -1889,6 +2371,145 @@ mod tests {
             );
             assert_eq!(&retained[40..], unknown.ciphertext);
         }
+    }
+
+    #[test]
+    fn an_authenticated_world_collision_requests_an_owner_capture_before_adoption() {
+        for fence_staged_before_crash in [false, true] {
+            reconnect_conflicting_world(fence_staged_before_crash);
+        }
+    }
+
+    fn reconnect_conflicting_world(fence_staged_before_crash: bool) {
+        use crate::package::{AppIdentity, AutomaticVolumeRole};
+        let directory = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(directory.path()).unwrap();
+        unlock(&store, true);
+        let app = AppIdentity { publisher: store.account.id, app_id: "list".into() };
+        let id = app.volume_id(AutomaticVolumeRole::Root, None, None, None).unwrap();
+        let build = crate::identifier::encode(&[1; 32]);
+        let declaration =
+            RootInitialization { permissions: Acl::default(), databases: vec![], blobs: vec![] };
+        let scope = AppScope::World {
+            app: app.clone(),
+            build: build.clone(),
+            initialization: declaration.fingerprint().unwrap(),
+        };
+        let binding = automatic::AutomaticBinding {
+            app,
+            role: AutomaticVolumeRole::Root,
+            session: None,
+            build,
+        };
+        let volume = store.initialize_automatic(id, &binding, &declaration).unwrap();
+        let local = store.credentials(id).unwrap();
+        let candidate = Credentials { database_key: [3; 32], blob_key: [4; 32] };
+        let record = sealed(
+            &store,
+            Record::HostedVolume { volume, scope, credentials: candidate.clone() },
+            Clock::from_u64(101),
+        );
+        assert!(matches!(
+            store.receive_account_delta(&record_delta(&store, std::slice::from_ref(&record))),
+            Err(Error::LocalContention(Error::WORLD_RECOVERY_REQUIRED))
+        ));
+        let mut captures = 0;
+        let mut denied = |world: WorldRecovery| {
+            captures += 1;
+            assert!(world.volume.id == id && world.credentials == candidate);
+            Err(Error::AccessDenied("owner capture rejected"))
+        };
+        let mut invalid =
+            sealed(&store, Record::DisplayName { name: "Other".into() }, Clock::from_u64(102));
+        invalid.ciphertext[0] ^= 1;
+        let deletion = sealed(
+            &store,
+            Record::VolumeDeleted { volume: id, withdrawal_owner: None },
+            Clock::from_u64(103),
+        );
+        assert!(
+            store
+                .merge_account_snapshot_with(
+                    account_snapshot(&store, &[record.clone(), deletion.clone(), invalid]),
+                    &mut denied
+                )
+                .is_err()
+        );
+        assert!(!store.volume_deleted(id).unwrap());
+        assert!(matches!(
+            store.merge_account_snapshot_with(
+                account_snapshot(&store, std::slice::from_ref(&record)),
+                &mut denied
+            ),
+            Err(Error::AccessDenied("owner capture rejected"))
+        ));
+        assert_eq!(captures, 1, "a malformed snapshot must not start owner recovery");
+        assert!(store.credentials(id).unwrap() == local);
+
+        // A valid, independently conflicting capability elsewhere in the same
+        // snapshot also aborts before an irreversible fence or a World capture.
+        let other = store.create_volume("Still here", true).unwrap();
+        let unrelated = sealed(
+            &store,
+            Record::Volume { volume: other.clone(), credentials: candidate.clone() },
+            Clock::from_u64(104),
+        );
+        assert!(
+            store
+                .merge_account_snapshot(account_snapshot(
+                    &store,
+                    &[record.clone(), deletion.clone(), unrelated]
+                ))
+                .is_err()
+        );
+        assert!(!store.volume_deleted(id).unwrap());
+
+        let wrong_owner = sealed(
+            &store,
+            Record::VolumeDeleted {
+                volume: other.id,
+                withdrawal_owner: Some(Id::generate().unwrap()),
+            },
+            Clock::from_u64(105),
+        );
+        let database = store.account_replica().unwrap();
+        let before = database.begin_read().unwrap().root_hash().unwrap();
+        assert!(
+            store
+                .merge_account_snapshot(account_snapshot(
+                    &store,
+                    &[record.clone(), deletion.clone(), wrong_owner]
+                ))
+                .is_err()
+        );
+        assert_eq!(database.begin_read().unwrap().root_hash().unwrap(), before);
+        assert!(!store.volume_deleted(id).unwrap());
+
+        if fence_staged_before_crash {
+            // The remote tree now agrees on the deletion; only the stale World
+            // and the unrelated new capability appear in the next journal.
+            assert!(store.stage_account_record(&deletion).unwrap().is_some());
+            assert!(!store.volume_deleted(id).unwrap());
+        }
+        let fresh = Volume {
+            id: Id::generate().unwrap(),
+            name: "From the snapshot".into(),
+            ..other.clone()
+        };
+        let capability = sealed(
+            &store,
+            Record::Volume { volume: fresh.clone(), credentials: candidate },
+            Clock::from_u64(106),
+        );
+        assert!(store.volume(fresh.id).is_err());
+        assert!(
+            store
+                .merge_account_snapshot(account_snapshot(&store, &[record, deletion, capability]))
+                .unwrap()
+        );
+        assert!(store.volume_deleted(id).unwrap());
+        assert!(store.volume(other.id).is_ok());
+        assert_eq!(store.volume(fresh.id).unwrap(), fresh);
     }
 
     #[test]
@@ -2685,7 +3306,9 @@ mod tests {
                     2
                 }
                 Record::DisplayName { .. } => panic!("this fixture has no display name"),
-                Record::AppVisibility { .. } | Record::VolumeVisibility { .. } => {
+                Record::AppVisibility { .. }
+                | Record::VolumeVisibility { .. }
+                | Record::VolumeTrash { .. } => {
                     panic!("this fixture has no listing decisions")
                 }
                 Record::VolumeDeleted { .. } => panic!("this fixture has no deleted volume"),

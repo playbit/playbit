@@ -14,7 +14,7 @@ impl Shell {
         host_text::element(value.into(), id, false, false)
     }
 
-    fn application_text_id(
+    pub(super) fn application_text_id(
         &mut self,
         key: &str,
         cx: &mut Context<Self>,
@@ -24,7 +24,7 @@ impl Shell {
         text_editor::accessibility_text_ids(entity.entity_id()).0
     }
 
-    fn application_row(
+    pub(super) fn application_row(
         &mut self,
         column: usize,
         row: Row,

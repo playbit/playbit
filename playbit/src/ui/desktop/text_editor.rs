@@ -568,6 +568,7 @@ pub struct TextEditor {
     buffer: Buffer,
     enabled: bool,
     read_only: bool,
+    external_undo: bool,
     selectable_id: bool,
     message_scroll: Option<gpui::ScrollHandle>,
     max_bytes: Option<usize>,
@@ -631,6 +632,7 @@ impl TextEditor {
             buffer: Buffer::from(text),
             enabled: true,
             read_only: false,
+            external_undo: false,
             selectable_id: false,
             message_scroll: None,
             max_bytes: None,
@@ -700,6 +702,13 @@ impl TextEditor {
         self.literal = true;
         self
     }
+
+    /// Let the enclosing editor handle Undo and Redo for the whole document.
+    pub fn external_undo(mut self) -> Self {
+        self.external_undo = true;
+        self
+    }
+
     fn display_text(&self) -> String {
         if self.masked {
             "*".repeat(self.buffer.as_str().len())
@@ -1918,24 +1927,27 @@ impl Render for TextEditor {
                     }))
                     .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
                     .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
-                    .on_action(cx.listener(|this, _: &Undo, _, cx| {
-                        if this.read_only {
-                            return;
-                        }
-                        if this.buffer.undo() {
-                            this.refresh_hex_format();
-                            this.did_change(cx);
-                        }
-                    }))
-                    .on_action(cx.listener(|this, _: &Redo, _, cx| {
-                        if this.read_only {
-                            return;
-                        }
-                        if this.buffer.redo() {
-                            this.refresh_hex_format();
-                            this.did_change(cx);
-                        }
-                    }))
+                    .when(!self.external_undo, |field| {
+                        field
+                            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                                if this.read_only {
+                                    return;
+                                }
+                                if this.buffer.undo() {
+                                    this.refresh_hex_format();
+                                    this.did_change(cx);
+                                }
+                            }))
+                            .on_action(cx.listener(|this, _: &Redo, _, cx| {
+                                if this.read_only {
+                                    return;
+                                }
+                                if this.buffer.redo() {
+                                    this.refresh_hex_format();
+                                    this.did_change(cx);
+                                }
+                            }))
+                    })
                     .on_action(
                         cx.listener(|this, _: &InsertNewline, _, cx| this.insert_newline(cx)),
                     )

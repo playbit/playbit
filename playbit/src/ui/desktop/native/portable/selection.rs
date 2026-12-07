@@ -110,35 +110,15 @@ pub(super) fn create(connected: &Connected, package: &Package) -> Result<Session
 #[allow(clippy::unwrap_used, reason = "Tests assert durable fixture operations.")]
 mod tests {
     use super::*;
-    use crate::store::{
-        EntryId, InitialDatabase, InitialDatabaseKind, InitialObject, RootInitialization,
-        object_contract::{Schema, TypeDeclaration},
-    };
-    use std::collections::BTreeMap;
+    use crate::store::{EntryId, InitialDatabase, InitialDatabaseKind, RootInitialization};
 
-    fn declaration(type_id: Id) -> RootInitialization {
+    fn declaration() -> RootInitialization {
         RootInitialization {
             permissions: Default::default(),
             databases: vec![InitialDatabase {
                 id: EntryId::from_bytes([5; 15]).expect("valid fixture entry ID"),
                 name: "records".into(),
-                kind: InitialDatabaseKind::ObjectDb {
-                    schema: Schema {
-                        types: BTreeMap::from([(
-                            type_id,
-                            TypeDeclaration {
-                                name: "Item".into(),
-                                deprecated: false,
-                                fields: BTreeMap::new(),
-                            },
-                        )]),
-                    },
-                    objects: vec![InitialObject {
-                        id: Id::from_bytes([8; 16]),
-                        type_id,
-                        fields: BTreeMap::new(),
-                    }],
-                },
+                kind: InitialDatabaseKind::KvDb {},
             }],
             blobs: vec![],
         }
@@ -148,8 +128,7 @@ mod tests {
     fn interrupted_creation_reuses_the_session_and_preserves_edits() {
         let directory = tempfile::tempdir().unwrap();
         let owner = Connected::open(directory.path(), || {}).unwrap();
-        let type_id = Id::from_bytes([7; 16]);
-        let declaration = declaration(type_id);
+        let declaration = declaration();
         let initializers = crate::package::VolumeInitializers::single(
             crate::package::AutomaticVolumeRole::Session,
             declaration.clone(),
@@ -186,7 +165,7 @@ mod tests {
             volume: shared.id,
             entry: declaration.databases[0].id,
         };
-        owner.services.store.create_object(&access, database, type_id).unwrap();
+        owner.services.store.kv_put(&access, database, b"key", b"edited").unwrap();
         // Power loss after local creation but before selection publication.
         intent.write(directory.path()).unwrap();
         drop(owner);
@@ -198,14 +177,8 @@ mod tests {
         assert_eq!(reopened, session);
         assert_eq!(owner.services.store.sessions().unwrap().len(), 1);
         assert_eq!(
-            owner
-                .services
-                .store
-                .query_objects(&access, database, type_id, None, 64)
-                .unwrap()
-                .objects
-                .len(),
-            2
+            owner.services.store.kv_read(&access, database, b"key", 0, 10, None).unwrap().bytes,
+            b"edited"
         );
         let opened = owner.join_native(&code, &package).unwrap();
         assert_eq!(opened, session);
@@ -225,7 +198,30 @@ mod tests {
         assert!(read(directory.path()).unwrap().unwrap().resume(&owner, &wrong).is_err());
         assert!(owner.join_native(&code, &wrong).is_err());
         assert_eq!(fs::read(directory.path().join("native-session.json")).unwrap(), retained);
-        assert_eq!(owner.services.store.sessions().unwrap(), vec![session]);
+        assert_eq!(owner.services.store.sessions().unwrap(), vec![session.clone()]);
+
+        // The resumed native binding keeps its own sync demand after account
+        // removal. A second window on the same binding owns an independent turn.
+        owner.services.store.remove_app(&session.app, true, false).unwrap();
+        let resumed = read(directory.path()).unwrap().unwrap().resume(&owner, &package).unwrap();
+        let first = owner.retain_native_session(&resumed.id);
+        let second = owner.retain_native_session(&resumed.id);
+        drop(first);
+        assert!(
+            owner
+                .services
+                .store
+                .session_sync_requested(&resumed, &owner.active_session_ids())
+                .unwrap()
+        );
+        drop(second);
+        assert!(
+            !owner
+                .services
+                .store
+                .session_sync_requested(&resumed, &owner.active_session_ids())
+                .unwrap()
+        );
     }
     #[test]
     fn malformed_selection_never_becomes_a_new_session() {

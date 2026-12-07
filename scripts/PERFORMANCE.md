@@ -124,8 +124,8 @@ against 20µs p99. It excludes shaping, guest execution, IPC and presentation.
 The accompanying regression checks that the property update preserves the draft,
 selection and pending revision. Also exercise a real source update in the packaged
 app: keep its window open, change the placeholder, complete any required access
-review, and check the visible text and accessibility description. Verify stored
-TODOs, an unsubmitted draft and selection separately; the setter test cannot prove
+review, and check the visible text and accessibility description. Verify saved
+notes, an unsubmitted draft and selection separately; the setter test cannot prove
 that a replacement VM preserves transient guest state.
 
 For Mac session artwork, run these sequentially on the reference device:
@@ -144,70 +144,9 @@ qualification. Enable the running profile with `pb trace start` and compare
 and CPU scene completion. The one-job loader does not poll; cache hits add no
 decode. Check real SVG/PNG colors, selected/unselected rows, missing/unsupported
 artwork, accessibility and keyboard activation, and an icon-changing session
-update. Run actual TODO input during loading and report how many timed inputs
+update. Edit Shared Note during loading and report how many timed inputs
 overlap decoding; an idle cache or a screenshot cannot establish that gate.
 
-Build optimized artifacts with `sh playbit/platform/macos/package.sh release` and the
-real fixture with `cargo rustc --locked -p todo --lib --crate-type cdylib --release --target wasm32-unknown-unknown`.
-Run sequentially on an otherwise quiescent reference machine:
-
-```sh
-python3 scripts/benchmark-local.py --app target/release/Playbit.app --rows 32 --samples 1000
-python3 scripts/benchmark-local.py --app target/release/Playbit.app --rows 32 --samples 1000
-```
-
-Repeat for 1 and 64 rows and with `--sessions 4`. Each run creates a private
-temporary profile, verifies outbound IP is denied, uses the packaged engine
-and CLI, and prints its evidence path. It retains raw samples and failures.
-Never point this fixture at an existing account profile. The current fixture
-setup follows the current CLI contract and must change with that contract.
-
-Add `--idle-seconds 300` to observe a five-minute quiet interval after fixture
-setup. The native C17 counter helper measures CPU, wakeups, RSS, footprint and
-disk I/O before/after the interval and workload. It converts Mach CPU ticks to
-nanoseconds and checks that conversion against the process CPU clock before
-each run, following Apple's [resource-counter measurement](https://github.com/apple-oss-distributions/xnu/blob/main/tests/recount/recount_perf_tests.c).
-Peak footprint covers process lifetime, including setup; endpoint RSS snapshots
-are not peak RSS. Neither counter reports allocation count. Keep those limits
-visible when assessing the resource gate. Completed batches and native failures
-retain their raw samples. Interrupting a helper before it reports loses that
-batch's in-memory samples; an uncertain accepted input is never replayed.
-
-The Rust driver runs a complete batch against one known GUI instance. Each
-sample starts immediately before its binary input exchange, records the input
-acknowledgment, and ends after binary frame reads and native scene decoding
-observe the changed, enabled checkbox. A bounded 1 ms read-observation interval
-remains part of this diagnostic. Python starts each batch and exports its
-results afterward; JSON encoding, helper stdio and Python scheduling are outside
-every sample. Neither boundary establishes physical input, scene adoption or
-display presentation. Each GUI instance uses an independent root and retains its
-known instance/generation; uncertain mutations and launches are never replayed.
-
-```mermaid
-sequenceDiagram
-    participant Python as Python coordinator
-    participant Rust as Rust measurement driver
-    participant Owner as Known app owner
-    Python->>Rust: Batch configuration (outside timing)
-    loop Each input, entirely in Rust
-        Rust->>Owner: Binary input (start clock)
-        Owner-->>Rust: Accepted (ACK clock)
-        Rust->>Owner: Bounded binary frame observations
-        Owner-->>Rust: Published scene
-        Rust->>Rust: Decode changed, enabled checkbox (end clock)
-    end
-    Rust-->>Python: Completed samples and any failure, after timing
-```
-
-Every observed toggle is checked against the actual decoder and durable Objects
-query. Engine readiness is measured separately from app startup. Native resource
-counters retain engine and GUI lifetime peak footprint; allocation counts and
-continuous peak RSS remain unqualified.
-
-Tracing is an independent event recording facility. Start recording one running
-instance with `pb trace start INSTANCE`, inspect it with `pb trace tail INSTANCE`
-and stop with `pb trace stop INSTANCE`. Omitting the instance selects the profile.
-Recording off/on comparisons must use matching optimized artifacts and workloads.
 The [trace architecture](../playbit/trace/README.md) documents bounded transport,
 loss and retention. A tail does not certify causal coverage or UI latency. The
 former viewer, capture certifier and their qualification scripts are removed.
@@ -249,7 +188,7 @@ and hosted failures separately from local results.
 
 Run `PLAYBIT_QUALIFY_PERF=1 cargo test --locked --release -p playbit volume_label_transaction_workload -- --nocapture`.
 This measures complete local durable renames, with no network or GUI: six
-1,000-operation cohorts, 32/256-byte Unicode names, 32 TODO rows and 1/32/256 grants.
+1,000-operation cohorts, 32/256-byte Unicode names, 32 KV records and 1/32/256 grants.
 Reports p50/p99/max and metadata size; enforces the 2ms p99 allocation only in
 qualification mode. Ordinary CI runs eight operations per cohort as a regression
 check; its timing output does not qualify reference hardware. Debug builds are
@@ -263,18 +202,6 @@ name is projected into that existing catalog with a durable repair marker;
 both profile commits are included in the rename benchmark above. Startup fault
 tests cover interruption on either side of the DB1 commit and the 256-marker cap.
 
-Run `python3 scripts/benchmark-local.py --app target/release/Playbit.app --sessions 4 --rows 32 --samples 1000 --renames`
-with an optimized TODO artifact already built. Four independent guest instances
-each receive 1,000 checkbox inputs while 1,000 256-byte Unicode renames affect the
-first root. Raw samples and binary hashes stay in an external temporary directory.
-The checker requires overlapping producers, correct returned names and unchanged
-row identities/data. Input ACK measures the known GUI control exchange; committed
-scene observation separately includes binary reads, 1 ms observation intervals,
-and native decoding within the Rust batch. JSON and Python are outside timing.
-Neither qualifies physical
-presentation or cross-process per-input commit trace correlation. Inspect `renames`,
-`all_producers_overlap_ms`, resource snapshots and the trace alongside input
-results. Run the same command without `--renames` as the concurrent-input baseline.
 AP provisioning carries immutable identity and database credentials only; its
 retry must not depend on a mutable name. Private held-AP tests verify that rename
 and input return before remote storage is released and queued publication succeeds.

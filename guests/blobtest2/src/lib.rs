@@ -62,9 +62,6 @@ impl App {
         match event.kind {
             EventKind::Started => self.open(context)?,
             EventKind::DataChanged => self.refresh = true,
-            EventKind::ObjectCreationReady => {
-                // let result = context.poll_create_object(event.operation().map_err(describe)?);
-            }
             EventKind::DataReady => {
                 let operation = event.operation().map_err(describe)?;
                 if self.resolving == Some(operation) {
@@ -136,10 +133,6 @@ impl App {
                             self.try_write(context);
                         }
                     }
-                } else if let Err(error) = context.take_edit_object(operation) {
-                    self.refresh = true;
-                    context.log("take_edit_object error");
-                    return Err(describe(error));
                 }
             }
             EventKind::Click if event.target == Control::Read as u32 => {

@@ -23,6 +23,48 @@ fn invalid(message: &'static str) -> io::Error {
 /// Registration is attempted only on bootstrap/external reconnect work. A
 /// full listen backlog cannot leave its one temporary thread blocked in connect.
 pub fn connect(path: &std::path::Path) -> io::Result<UnixStream> {
+    with_socket_path(path, connect_path)
+}
+
+pub fn bind(path: &std::path::Path) -> io::Result<std::os::unix::net::UnixListener> {
+    with_socket_path(path, |path| std::os::unix::net::UnixListener::bind(path))
+}
+
+fn with_socket_path<T: Send>(
+    path: &std::path::Path,
+    open: impl FnOnce(&std::path::Path) -> io::Result<T> + Send,
+) -> io::Result<T> {
+    // Darwin bounds socket addresses to 103 path bytes. A temporary run path
+    // can exceed that even when the owning profile's engine socket fits.
+    #[cfg(target_os = "macos")]
+    if path.as_os_str().len() >= 104 {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        // Use a short-lived thread so its working directory cannot affect any
+        // concurrent file access or replace a caller's thread-local directory.
+        return std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("trace-endpoint".into())
+                .stack_size(128 * 1024)
+                .spawn_scoped(scope, move || {
+                    unsafe extern "C" {
+                        fn pthread_fchdir_np(fd: libc::c_int) -> libc::c_int;
+                    }
+                    let directory = std::fs::File::open(parent)?;
+                    // SAFETY: the directory is open on this thread through the one socket call.
+                    if unsafe { pthread_fchdir_np(directory.as_raw_fd()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    open(std::path::Path::new(name))
+                })?
+                .join()
+                .map_err(|_| io::Error::other("Trace endpoint worker panicked"))?
+        });
+    }
+    open(path)
+}
+
+fn connect_path(path: &std::path::Path) -> io::Result<UnixStream> {
     use std::os::unix::ffi::OsStrExt;
     let path = path.as_os_str().as_bytes();
     // SAFETY: initialized sockaddr with a checked, NUL-terminated local path.

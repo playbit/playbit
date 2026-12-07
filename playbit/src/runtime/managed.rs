@@ -241,10 +241,6 @@ impl ManagedGuest {
         self.active.notify_data(generation, token)
     }
 
-    pub fn notify_creation(&mut self, generation: u64, token: u64) -> Result<(), HostError> {
-        self.active.notify_creation(generation, token)
-    }
-
     pub fn notify_file_copy(&mut self, generation: u64, token: u64) -> Result<(), HostError> {
         self.active.notify_file_copy(generation, token)
     }

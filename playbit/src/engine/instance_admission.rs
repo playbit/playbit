@@ -5,10 +5,24 @@ use super::{
     reply::Reply,
     session_instance::{Admission, SessionInstance, State},
 };
-use crate::store::{Access, Id};
+use crate::store::{Access, Id, LocalStore};
 use std::os::unix::net::UnixStream;
 
 impl Engine {
+    pub(super) fn instance_services(&self, binding: &SessionInstance) -> Result<&super::Services> {
+        if self.session_instances.is_private(binding.id) {
+            return self
+                .incognito
+                .services(&binding.session)
+                .ok_or_else(|| "Incognito run ended".into());
+        }
+        Ok(&self.services)
+    }
+    pub(super) fn instance_store(&self, instance: Id) -> Result<&std::sync::Arc<LocalStore>> {
+        let binding = self.session_instances.descriptor_ref(instance)?;
+        Ok(&self.instance_services(binding)?.store)
+    }
+
     pub(super) fn dispatch_instance(
         &mut self,
         request: Request,
@@ -40,6 +54,9 @@ impl Engine {
             }
             Request::InstanceChannelsAck { context, delivery } => {
                 let instance = self.session_instances.authorize(context, peer)?;
+                if self.session_instances.is_private(instance.id) {
+                    return Err("Incognito runs have no published session channels".into());
+                }
                 {
                     self.network.blobs.channel_consumed(
                         *instance.id.as_bytes(),
@@ -53,7 +70,9 @@ impl Engine {
             Request::InstanceChannelsClose { context } => {
                 let instance = self.session_instances.authorize(context, peer)?;
                 self.service_executor.cancel_channels(context.into());
-                self.network.blobs.retire_channels(*instance.id.as_bytes());
+                if !self.session_instances.is_private(instance.id) {
+                    self.network.blobs.retire_channels(*instance.id.as_bytes());
+                }
                 Reply::Instance(instance)
             }
             Request::InstanceConfigurations { session } => {
@@ -67,6 +86,9 @@ impl Engine {
             ),
             Request::InstanceMounts { instance, expected, mounts } => {
                 let binding = self.session_instances.descriptor(instance)?;
+                if self.session_instances.is_private(instance) {
+                    return Err("Incognito runs do not expose host folders".into());
+                }
                 if binding.account != self.services.store.account().id {
                     return Err("Folder configuration belongs to another account".into());
                 }
@@ -183,8 +205,8 @@ impl Engine {
                     return Err("The engine changed before Show; no action was repeated".into());
                 }
                 let presentation = self.session_instances.begin_show(instance, owner_generation)?;
-                let session = self.session_instances.descriptor(instance)?.session;
-                self.services.store.record_session_use(&session)?;
+                let binding = self.session_instances.descriptor(instance)?;
+                self.instance_services(&binding)?.store.record_session_use(&binding.session)?;
                 self.state_changed();
                 Reply::InstanceShowing { instance, owner_generation, presentation }
             }
@@ -196,6 +218,9 @@ impl Engine {
             }
             Request::InstanceCompiled { context, wasm, compatibility } => {
                 self.session_instances.authorize(*context, peer)?;
+                if self.session_instances.is_private(context.instance) {
+                    return Err("Incognito compilation belongs to its run".into());
+                }
                 Reply::CompiledModule(self.runtime.compiled_descriptor(wasm, compatibility))
             }
             Request::InstanceClaim { instance } => {
@@ -229,7 +254,9 @@ impl Engine {
                 // extra-volume ceiling. Reconstruction never adds a grant.
                 let (session, volumes, session_reference) = self.launch_context(&binding, true)?;
                 self.service_executor.cancel_channels(prior.into());
-                self.network.blobs.retire_channels(*prior.instance.as_bytes());
+                if !self.session_instances.is_private(prior.instance) {
+                    self.network.blobs.retire_channels(*prior.instance.as_bytes());
+                }
                 if self.service_executor.context_pending(prior)
                     || self
                         .file_service
@@ -286,7 +313,7 @@ impl Engine {
         if !self.session_instances.owns_context(context) {
             return Err("Session-instance context has lost ownership".into());
         }
-        self.instance_context(&self.session_instances.descriptor(context.instance)?)
+        self.instance_context(self.session_instances.descriptor_ref(context.instance)?)
             .map(|(_, volumes)| volumes)
     }
     /// Classify only an already detected stop. Ordinary notifications reuse
@@ -299,7 +326,8 @@ impl Engine {
         if self.session_instances.owns_context(context)
             && let Ok(binding) = self.session_instances.descriptor(context.instance)
             && binding.account == self.services.store.account().id
-            && let Ok(session) = self.services.store.session(&binding.session)
+            && let Ok(services) = self.instance_services(&binding)
+            && let Ok(session) = services.store.session(&binding.session)
             && session.root_volume == binding.root
             && session.resolved_build_id != binding.build
         {
@@ -332,7 +360,7 @@ impl Engine {
     ) -> Result<(
         crate::store::Session,
         Vec<crate::runtime::host::AvailableVolume>,
-        crate::store::SessionReference,
+        Option<crate::store::SessionReference>,
     )> {
         let (session, volumes) = self.instance_context(binding)?;
         if reconstructing {
@@ -340,8 +368,11 @@ impl Engine {
         } else {
             self.check_app_launch(&session.app)?;
         }
-        let reference =
-            crate::store::SessionReference::retained(&self.services.store, &session.id)?;
+        let reference = if self.session_instances.is_private(binding.id) {
+            None
+        } else {
+            Some(crate::store::SessionReference::retained(&self.services.store, &session.id)?)
+        };
         Ok((session, volumes, reference))
     }
     fn instance_context(
@@ -353,17 +384,15 @@ impl Engine {
                 "Session-instance account binding changed; reconstruct it explicitly".into()
             );
         }
-        let session = self.services.store.session(&binding.session)?;
+        let store = &self.instance_services(binding)?.store;
+        let session = store.session(&binding.session)?;
         if session.root_volume != binding.root {
             return Err("Session-instance volume binding changed; reconstruct it explicitly".into());
         }
-        self.check_instance_build(&session, &binding.build)?;
-        let grants = super::session_context::selected_grants(
-            &self.services.store,
-            &session,
-            &binding.extra_volumes,
-        )?;
-        let mut volumes = super::session_context::volumes(&self.services.store, &session, &grants)?;
+        Self::check_build(store, &session, &binding.build)?;
+        let grants =
+            super::session_context::selected_grants(store, &session, &binding.extra_volumes)?;
+        let mut volumes = super::session_context::volumes(store, &session, &grants)?;
         volumes.push(super::session_context::bundle_volume(*binding.id.as_bytes()));
         super::host_mount::validate(&binding.host_mounts)?;
         volumes.extend(binding.host_mounts.iter().map(|mount| {
@@ -387,16 +416,19 @@ impl Engine {
         session: &crate::store::Session,
         build: &str,
     ) -> Result<()> {
+        Self::check_build(&self.services.store, session, build)
+    }
+    fn check_build(store: &LocalStore, session: &crate::store::Session, build: &str) -> Result<()> {
         if session.resolved_build_id != build {
             return Err("This session instance belongs to an earlier build; \
                 reconstruct it explicitly before running more turns"
                 .into());
         }
-        if let Some(reason) = self.services.store.session_denial(&session.id)? {
+        if let Some(reason) = store.session_denial(&session.id)? {
             return Err(reason.into());
         }
-        let access = Access::session_version(self.services.store.account().id, &session.id, build);
-        self.services.store.admit_binding(&access, session.root_volume)?;
+        let access = Access::session_version(store.account().id, &session.id, build);
+        store.admit_binding(&access, session.root_volume)?;
         Ok(())
     }
 }

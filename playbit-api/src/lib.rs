@@ -10,6 +10,9 @@ pub mod ui;
 
 pub mod context;
 
+#[cfg(feature = "docdb")]
+pub mod shared_doc;
+
 #[cfg(any(feature = "guest", test))]
 mod app;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "guest", test)))]

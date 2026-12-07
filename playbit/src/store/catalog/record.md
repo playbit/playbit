@@ -39,7 +39,7 @@ Lengths include the child's wire-kind byte and exclude the containing length or
 tag. Zero-length children reject. Maps use strictly increasing binary ID order;
 structs use strictly increasing field identities (the low 14 tag bits). Duplicates
 reject. Sequences keep their order. Readers also check causal context order,
-schema identity, authorization and value cardinality.
+authorization and the identity bindings in historical schema records.
 
 An optional value is null or its ordinary value representation. Current source
 structs require every declared field, including explicit nulls for absent options.
@@ -90,16 +90,11 @@ reuse a removed tag or discriminant. Each row has its own type's tags.
 | Schema | 1 types. |
 | TypeDeclaration | 1 name; 2 deprecated; 3 fields. |
 | FieldDeclaration | 1 name; 2 value_type; 3 repeated; 4 deprecated. |
-| EditStamp | 1 clock; 2 device_id. |
-| FieldCell | 1 stamp; 2 values. |
-| ObjectFields | 1 object_id; 2 type_id; 3 fields. |
 | Namespace Origin | 1 installation; 2 label. |
 | Namespace Birth | 1 creation_context; 2 parent; 3 automatic; 4 deletions; 5 departures; 6 observed. |
 | Namespace CreationContext | 1 observed. |
 | EntryInfo | 1 namespace; 2 origin; 3 initial_permissions; 4 created_revision; 5 name; 6 kind; 7 protocol. |
 | EntryRevision | 1 revision; 2 creation; 3 origin_clock; 4 origin; 5 observed; 6 change. |
-| Object Creation | 1 creator; 2 stamp; 3 record. |
-| Object Field | 1 creation; 2 cell. |
 | Schema Fact | 1 creation; 2 declaration. |
 | Local Location index | 1 parent; 2 name. |
 
@@ -111,14 +106,20 @@ reuse a removed tag or discriminant. Each row has its own type's tags.
 | Subject | 1 Public; 2 Principal with principal in field 1; 3 SessionParticipants with an empty payload. |
 | EntryAcl | 1 Inherit; 2 Replace with ACL in field 1. |
 | ValueType | 1 Text; 2 Boolean; 3 Integer; 4 Float; 5 Bytes; 6 File; 7 Reference with type ID in field 1. |
-| EntryKind | 1 Directory; 2 KvDb; 3 ObjectDb with schema in field 1; 4 Blob with 1 len_bytes, 2 digest, 3 encrypted_key, 4 published_at_micros. |
-| EntryChange | 1 Created with info in field 1; 2 Name with name in field 1; 3 Move with 1 parent, 2 name; 4 Delete; 5 Content with kind in field 1; 6 Schema with declaration in field 1. |
-| Value | 1 Text; 2 Boolean; 3 Integer; 4 Float; 5 Bytes, each in field 1; 6 File with 1 volume_id, 2 entry_id; 7 Reference with 1 volume_id, 2 database_id, 3 object_id. |
+| EntryKind | 1 Directory; 2 KvDb; 3 retired object database with schema in field 1, exposed for read-only KV inspection; 4 Blob with 1 len_bytes, 2 digest, 3 encrypted_key, 4 published_at_micros. |
+| EntryChange | 1 Created with info in field 1; 2 Name with name in field 1; 3 Move with 1 parent, 2 name; 4 Delete; 5 Content with kind in field 1; 6 retired schema history with declaration in field 1. |
 | Schema Declaration | 1 Type with name in field 1; 2 Field with 1 name, 2 value_type, 3 repeated; 3 Deprecated. |
 
-Unit variants have an empty struct payload. An empty sequence and null are
-different: `FieldCell.values = None` is a tombstone, while `Some([])` is an empty
-repeated value.
+Unit variants have an empty struct payload. Current clients create ordinary KV
+entries with tag 2. They open a tag-3 entry for read-only raw KV inspection at
+its original entry ID, enforcing its original permissions. Replication checks
+the released object record shapes, writer provenance, immutable creation, and
+field bindings before committing. Append permits a complete object birth and
+its exact replay. The creation record, history, schema facts and backing records
+keep their original bytes and clocks.
+Recovery and duplication preserve the effective schema in a new tag-3 birth
+and retain the backing's object records and clocks. Entry recovery and copies
+use a fresh entry ID. Volume duplication keeps the entry ID in the new volume.
 
 ## Hashes and edits
 
@@ -128,7 +129,6 @@ intact; explicit development transitions, whole-profile checks and supported
 migrations follow their own contracts.
 
 Entry creation hashes bind the entry hash domain, entry ID, origin clock and
-original bytes. Object creation hashes bind their domain, origin clock and
 original bytes. Domains are unchanged; unknown optional fields also affect these
 hashes. Never normalize a creation or hash only its known fields. Validate the
 original framing and known rules, without requiring a match to re-encoded known
@@ -150,9 +150,7 @@ flowchart LR
 Writers compare original bytes with old and new known fields, keeping unknown
 fields at every level. A changed sequence, map or variant with unknown data needs
 proof of which old and new items match; otherwise refuse. Unchanged containers keep
-exact bytes. Object edits write separate field facts, leaving creation unchanged.
-Unknown fields also survive an initial cell's first overlay. Abort the transaction
-on any edit error; never commit a partial edit. Remote validation and conflict
+exact bytes. Abort the transaction on any edit error. Remote validation and conflict
 handling still check authority and dependencies.
 
 [record/tests.rs](record/tests.rs) uses fixed samples and invalid inputs, beyond

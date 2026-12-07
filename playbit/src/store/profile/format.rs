@@ -9,8 +9,11 @@ pub const BASELINE: &[u8] =
 pub const LOCAL_APP_SCOPES: &str = "local-app-scopes.v1";
 pub const HOSTED_APP_SCOPES: &str = "hosted-app-scopes.v1";
 pub const WORLD_PROJECTION: &str = "world-projection.v1";
+pub const WORLD_RECOVERY: &str = "world-credential-recovery.v1";
+pub const BLOBLOG_OUTBOX: &str = "bloblog-outbox.v1";
 pub const APP_LOCAL_ERASURE: &str = "app-local-erasure.v1";
 pub const SHARED_SESSION: &str = "shared-session.v1";
+pub const VOLUME_TRASH: &str = "volume-trash.v1";
 pub const VOLUME_INVITATIONS: &str = "volume-invitations.v1";
 pub const UPDATE_REQUIRED: &str = "This profile requires a different version of Playbit. Its saved data has been kept. Open it with a compatible version or choose a new empty profile.";
 
@@ -65,8 +68,11 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
             HOSTED_APP_SCOPES,
             SHARED_SESSION,
             WORLD_PROJECTION,
+            WORLD_RECOVERY,
             APP_LOCAL_ERASURE,
+            BLOBLOG_OUTBOX,
             VOLUME_INVITATIONS,
+            VOLUME_TRASH,
         ],
     )
 }

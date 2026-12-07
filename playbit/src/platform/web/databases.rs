@@ -328,8 +328,8 @@ impl Host {
         }
         drop(snapshot);
         let backing = self.entry_database(&volume, seed.id)?;
-        if !seed.prepared_objects(&backing, self.account).map_err(store_error)? {
-            seed.write_objects(&backing, self.account, unsafe { now() } as u64)
+        if !seed.backing_prepared(&backing, self.account).map_err(store_error)? {
+            seed.prepare_backing(&backing, self.account, unsafe { now() } as u64)
                 .map_err(store_error)?;
         }
         let mut tx = volume.index.begin_write(unsafe { now() } as u64).map_err(map_error)?;

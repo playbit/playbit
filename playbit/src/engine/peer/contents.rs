@@ -9,8 +9,7 @@ const TRANSFER_DEADLINE: Duration = Duration::from_secs(60);
 // After receiving the body, leave room to return the outcome before the relay goes idle.
 const OWNER_ADMISSION: Duration = Duration::from_secs(IDLE.as_secs() / 2);
 
-pub(in crate::engine) fn pull_file(
-    runtime: &Handle,
+pub(in crate::engine) async fn pull_file(
     connection: &ApConnection,
     store: &LocalStore,
     version: &BlobVersion,
@@ -18,22 +17,13 @@ pub(in crate::engine) fn pull_file(
     let volume = version.address.volume;
     let database = DatabaseId::Entry(version.address.entry);
     let key = volume_key(store, volume, database)?;
-    let (mut stream, mut cipher, _) = begin_request(
-        runtime,
-        connection,
-        store,
-        None,
-        volume,
-        database,
-        SyncDirection::Pull,
-        key,
-    )?;
-    runtime.block_on(async {
-        send(&mut stream, &mut cipher, PULL_FILE, &serde_json::to_vec(version)?).await?;
-        let file = receive_file(store, version, &mut stream, &mut cipher, || Ok(())).await?;
-        stream.finish()?;
-        Ok(file)
-    })
+    let (mut stream, mut cipher, _) =
+        begin_request_async(connection, store, None, volume, database, SyncDirection::Pull, key)
+            .await?;
+    send(&mut stream, &mut cipher, PULL_FILE, &serde_json::to_vec(version)?).await?;
+    let file = receive_file(store, version, &mut stream, &mut cipher, || Ok(())).await?;
+    stream.finish()?;
+    Ok(file)
 }
 
 /// Deliver one pending immutable body. Only the owner's encrypted receipt for

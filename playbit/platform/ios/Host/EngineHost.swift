@@ -427,7 +427,7 @@ final class EngineHost {
             if row.build_message.bytes != nil { session["build_message"] = try text(row.build_message, limit: 8192) }
             if row.reference.bytes != nil {
                 let reference = try text(row.reference, limit: 22)
-                guard Identifier.valid(reference) else { throw invalid() }
+                guard Identifier.validSessionCode(reference) else { throw invalid() }
                 session["reference"] = reference
             }
             sessions.append(session)

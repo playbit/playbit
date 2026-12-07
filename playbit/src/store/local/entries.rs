@@ -29,7 +29,7 @@ impl LocalStore {
         snapshot.authorize_namespace(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), entry.id, Permission::Read)?,
             entry.id,
             Permission::Read,
         )?;
@@ -62,9 +62,7 @@ impl LocalStore {
         self.authorize(access, &policy, Permission::Read)?;
         let db = self.db(volume, crate::store::DatabaseId::Index)?;
         let snapshot = IndexSnapshot::new(db.begin_read()?);
-        // Namespace projection is pinned with the bounded summary page. No
-        // additive schema is materialized; current permissions and consent
-        // remain locked through capture.
+        // Permissions and consent remain locked through capture of the pinned namespace page.
         snapshot.page(after, limit)
     }
 
@@ -106,7 +104,7 @@ impl LocalStore {
         snapshot.authorize(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), entry, Permission::Read)?,
             entry,
             Permission::Read,
         )?;
@@ -128,13 +126,33 @@ impl LocalStore {
             Err(error) => return Err(error),
         };
         let personal_grant = self.admit_access(access, &policy)?;
-        let can_mutate = personal_grant.as_ref().is_none_or(|grant| grant.write);
         let db = self.db(volume, crate::store::DatabaseId::Index)?;
         let snapshot = IndexSnapshot::new(db.begin_read()?);
-        let mut record = snapshot.entry(entry)?;
+        let details = self.snapshot_entry_details(
+            access,
+            &policy,
+            entry,
+            &snapshot,
+            current,
+            personal_grant.as_ref(),
+        )?;
+        self.admit_entry_details(access, &policy, details)
+    }
+
+    fn snapshot_entry_details(
+        &self,
+        access: &Access,
+        policy: &MetadataPolicy,
+        entry: EntryId,
+        snapshot: &IndexSnapshot<'_, RedbStorage>,
+        current: bool,
+        personal_grant: Option<&PersonalVolumeGrant>,
+    ) -> Result<EntryDetails> {
+        let can_mutate = personal_grant.is_none_or(|grant| grant.write);
+        let (mut record, kv_read_only) = snapshot.entry_and_legacy_object(entry)?;
         let directly_retired = record.deleted;
         let catalog_directory = matches!(record.info.kind, EntryKind::Directory {})
-            && granted(self.authorize(access, &policy, Permission::Read))?;
+            && granted(self.authorize(access, policy, Permission::Read))?;
         if catalog_directory {
             snapshot.project_directory_details(&mut record)?;
         }
@@ -142,6 +160,9 @@ impl LocalStore {
         let principal = self.data_actor(access, volume)?;
         let permits = |permission| {
             if !current {
+                return Ok(false);
+            }
+            if !granted(self.incognito_permission(access, volume.id, Some(entry), permission))? {
                 return Ok(false);
             }
             let admitted = if catalog_directory {
@@ -155,17 +176,21 @@ impl LocalStore {
         let manage_permissions = personal_grant.is_none()
             && (access.account == volume.owner || permits(Permission::ManagePermissions)?);
         let retained_readable = current
+            && granted(self.incognito_permission(
+                access,
+                volume.id,
+                Some(entry),
+                Permission::Read,
+            ))?
             && granted(snapshot.authorize_retained_read(volume, defaults, principal, entry))?;
         let backing_ready = snapshot.backing_ready(entry)?;
-        let schema_pending = snapshot.schema_pending(entry)?;
         let recoverable = (directly_retired && record.deleted && retained_readable && can_mutate)
-            && (matches!(record.info.kind, EntryKind::Blob { .. })
-                || (backing_ready && !schema_pending))
-            && granted(self.authorize_entry_creation(access, &policy))?
+            && (matches!(record.info.kind, EntryKind::Blob { .. }) || backing_ready)
+            && granted(self.authorize_entry_creation(access, policy))?
             && (matches!(acl, EntryAcl::Inherit) || access.account == volume.owner);
         let retained_permissions =
             self.configured_permissions(access, volume.id, entry, &acl, manage_permissions)?;
-        let details = EntryDetails {
+        Ok(EntryDetails {
             file_availability: Default::default(),
             entry: record,
             retained_permissions,
@@ -173,15 +198,14 @@ impl LocalStore {
             created_clock: snapshot.created_clock(entry)?,
             default_permissions: policy.default_permissions().clone(),
             backing_ready,
-            schema_pending,
             readable: permits(Permission::Read)?,
             retained_readable,
             recoverable,
             writable: can_mutate && permits(Permission::Write)?,
             appendable: can_mutate && permits(Permission::Append)?,
+            kv_read_only,
             manage_permissions,
-        };
-        self.admit_entry_details(access, &policy, details)
+        })
     }
 
     fn admit_entry_details(
@@ -383,7 +407,7 @@ impl LocalStore {
                 &snapshot,
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), entry, Permission::Write)?,
                 entry,
                 Permission::Write,
             )?;
@@ -437,7 +461,7 @@ impl LocalStore {
         IndexSnapshot::cached(&db, &self.file_namespace_cache)?.authorize_namespace(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), entry, Permission::Write)?,
             entry,
             Permission::Write,
         )?;
@@ -512,7 +536,7 @@ impl LocalStore {
             &snapshot,
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), entry, Permission::Write)?,
             entry,
             Permission::Write,
         )?;
@@ -568,7 +592,12 @@ impl LocalStore {
                 snapshot.authorize(
                     policy.volume(),
                     policy.default_permissions(),
-                    self.data_actor(access, policy.volume())?,
+                    self.entry_actor(
+                        access,
+                        policy.volume(),
+                        entry,
+                        Permission::ManagePermissions,
+                    )?,
                     entry,
                     Permission::ManagePermissions,
                 )?;

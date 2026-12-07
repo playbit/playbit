@@ -25,7 +25,7 @@ pub const MAX_ARCHIVE: usize = MAX_MESSAGE - PREFIX_LEN;
 pub const MAX_SCRATCH: usize = 64 * 1024;
 const MAX_DEPTH: usize = 32;
 /// Framing revision. BUILD_ID automatically tracks source and dependency changes.
-pub const ABI: u32 = 2;
+pub const ABI: u32 = 3;
 include!(concat!(env!("OUT_DIR"), "/ipc_identity.rs"));
 pub const PREFIX: [u8; PREFIX_LEN] = {
     let mut bytes = [0; PREFIX_LEN];
@@ -505,16 +505,16 @@ mod message_tests {
     }
 
     #[test]
-    fn root_schema_and_initial_objects_round_trip_without_json_on_the_wire() {
+    fn root_declarations_round_trip_without_json_on_the_wire() {
         let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../guests/todo/playbit-volumes.json"
+            "/../guests/scorekeeper/playbit-volumes.json"
         )))
         .unwrap()
         .for_role(crate::package::AutomaticVolumeRole::Session);
         let request = Request::InitializeRoot {
             volume: Id::from_bytes([42; 16]),
-            name: "TODO".into(),
+            name: "Scorekeeper".into(),
             declaration: Box::new(declaration),
         };
         let bytes = encode(&request, MAX_ARCHIVE).unwrap();

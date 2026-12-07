@@ -203,7 +203,8 @@ func pb_ios_trace_end(_ stage: UInt32, _ source: UInt64) {}
         }
     }
     static func main() {
-        let referenceCode = Identifier.encode([UInt8](repeating: 5, count: 16))
+        // Rust encodes the invitation seed [1, 0, …, 0] as 22 digits, including the padding.
+        let referenceCode = "18AQGAut7N92awznwCnjuR"
         let copiedStatus = Array(referenceCode.utf8).withUnsafeBufferPointer { reference in
             Array("YcVfxkQb6JRzqk5kF2tNLv".utf8).withUnsafeBufferPointer { account in
                 Array("é\0🔑".utf8).withUnsafeBufferPointer { bytes in

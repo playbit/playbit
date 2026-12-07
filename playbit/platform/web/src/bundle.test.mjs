@@ -5,8 +5,6 @@ import { bootstrap, createHost } from '../tests/host-fixture.mjs';
 import { files } from '../tests/file-metadata-fixture.mjs';
 import { encodeId } from './identifier.ts';
 import { ABI as L } from './guest-layout.ts';
-import { GuestWork } from './guest-work.ts';
-import { guestOperations } from './guest-operations.ts';
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 function bundle(extras = []) {
     const contents = new Map([
@@ -65,9 +63,9 @@ test('structural bundle discovery retains its backing until rejection or explici
     assert(maximumRead <= 65536);
 });
 
-test('signed TODO preparation requires Shared in the retained session before replacing its build', async () => {
+test('signed Shared Note preparation requires Shared in the retained session before replacing its build', async () => {
     const web = new URL('../../../../target/web/', import.meta.url);
-    const bytes = await readFile(new URL('todo.pbapp', web));
+    const bytes = await readFile(new URL('shared-note.pbapp', web));
     const evidence = JSON.parse(await readFile(new URL('example-publisher.json', web)));
     const profile = bootstrap(encodeId(new Uint8Array(16).fill(0x51)));
     let target, now = Math.floor(Date.now() / 1000);
@@ -108,7 +106,6 @@ test('signed TODO preparation requires Shared in the retained session before rep
 
 test('capability discovery does not authenticate a structurally admitted package', async () => {
     // Supported callbacks do not substitute for publisher authentication.
-    // The existing profile root still executes schema Begin/Take normally.
     let target, bytes;
     target = await createHost(bootstrap(encodeId(new Uint8Array(16).fill(0x42))), undefined, () => 1000, imports => ({
         ...imports, bundle_length: () => bytes.length,
@@ -133,8 +130,7 @@ test('capability discovery does not authenticate a structurally admitted package
         'ui.input.v1', 'ui.window.size-constraints.v1', 'ui.window.style.v1', 'display-names.v1'];
     for (const feature of features) assert(names.includes(feature), feature);
     assert.equal(names.length, installed.size + features.length);
-    for (const name of ['object.schema.read.begin', 'object.schema.read.take', 'object.schema.establish.begin',
-        'kv.keys.begin', 'kv.read.begin', 'kv.put.begin', 'kv.delete.begin', 'entry.resolve.begin', 'session.read', 'session.channel', 'clock.read', 'wake.after']) {
+    for (const name of ['kv.keys.begin', 'kv.read.begin', 'kv.put.begin', 'kv.delete.begin', 'entry.resolve.begin', 'session.read', 'session.channel', 'clock.read', 'wake.after']) {
         assert(names.includes(name), name);
     }
     // A package lists the capabilities it uses. The host advertises more names
@@ -145,25 +141,6 @@ test('capability discovery does not authenticate a structurally admitted package
     assert(length > 0, `package validation returned ${length}`);
     assert.deepEqual(JSON.parse(decoder.decode(new Uint8Array(host.memory.buffer, host.pb_output(), length))).unsupported_host_features, []);
     assert.equal(host.pb_package_adopt(1), -7, 'known capabilities grant no publisher authority');
-    const memory = new WebAssembly.Memory({ initial: 1 }), data = new DataView(memory.buffer), events = [];
-    const work = new GuestWork(events, () => host);
-    const operations = guestOperations({ memory: () => memory, host: () => host, events, work, log() {}, submit() {} });
-    new Uint8Array(memory.buffer, 8, 32).set(target.handle()); operations.refreshVolumes();
-    work.beginTurn(); const operation = operations.pb_schema_read_begin(8); assert(operation > 0n); work.endTurn();
-    await operations.data.wait();
-    data.setUint32(128, L.schemaSchema.size, true);
-    for (const [offset, pointer, capacity, layout] of [[8, 1024, 16, L.schemaType], [24, 4096, 32, L.schemaField], [40, 8192, 4096, null]]) {
-        data.setUint32(128 + offset, pointer, true); data.setUint32(132 + offset, capacity, true);
-        if (layout) {
-            data.setUint32(140 + offset, layout.size, true);
-            for (let index = 0; index < capacity; index++) data.setUint32(pointer + index * layout.size, layout.size, true);
-        }
-    }
-    work.beginTurn(); while (events.length) work.poll();
-    assert.equal(operations.pb_schema_read_take(operation >> 32n, Number(operation & 0xffffffffn), 128), 0);
-    work.endTurn();
-    assert.equal(data.getUint32(128 + L.schemaSchema.offsets.types_count, true), 1);
-    assert.equal(data.getUint32(128 + L.schemaSchema.offsets.fields_count, true), 2);
 });
 
 for (const required of [null, 'future.operation', 'trace.record', 'file.copy.begin', 'ui.canvas.pixels.v1', 'audio.open.begin', 'sound.open.pcm']) test(`structural inspection reports required features without granting unsigned execution (${required})`, async () => {

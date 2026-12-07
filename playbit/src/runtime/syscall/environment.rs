@@ -101,7 +101,7 @@ pub(in crate::runtime) fn host_limit(state: &State, kind: u32) -> HostResult<i32
     if kind == playbit_api::abi::environment::HostLimit::ViewBytes as u32 {
         return Ok(state.view_bytes_limit as i32);
     }
-    state.query_limits.get(kind)
+    Err(super::HostError::Unsupported)
 }
 
 #[cfg(test)]

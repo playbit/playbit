@@ -173,7 +173,7 @@ process = ["file-provider", "app-host", "artwork", "dep:notify", "dep:semver", "
 native-ui = ["dep:icu_collator", "dep:unicode-segmentation"]
 # Existing Mac renderer and event-driven caret activity; no engine or VM.
 desktop-ui = ["native-ui", "native-audio", "dep:image", "dep:moxcms", "dep:gpui", "dep:objc", "dep:cocoa", "dep:block", "dep:raw-window-handle", "dep:async-channel", "dep:log"]
-desktop = ["process", "native-runtime", "desktop-ui", "artwork", "presentation", "dep:ureq", "dep:zip", "dep:log"]
+desktop = ["process", "native-runtime", "desktop-ui", "artwork", "presentation", "dep:ureq", "dep:zip", "dep:log", "dep:tempfile", "dep:icu_normalizer", "dep:unicode-ident"]
 file-provider = ["connected-engine"]
 ios = ["file-provider", "app-host", "native-ui", "native-audio", "artwork"]
 # Artwork is useful to packaging without selecting an app executor or iOS ABI.
@@ -241,6 +241,11 @@ log = { version = "0.4", optional = true }
 # Removal requires replacing the local codec and archive derives on shared wire types.
 rkyv = { version = "=0.8.18", default-features = false, features = ["std", "bytecheck", "little_endian", "aligned", "pointer_width_32"], optional = true }
 raw-window-handle = { version = "0.6", optional = true }
+# Stage schema editor writes alongside the destination for atomic replacement.
+tempfile = { version = "3", optional = true }
+# The schema editor matches rustc's XID and NFC rules using already-locked tables.
+icu_normalizer = { version = "=2.3.0", optional = true }
+unicode-ident = { version = "1", optional = true }
 # Package file admission uses O_NOFOLLOW even without an app executor.
 libc = "0.2"
 polling = { version = "3.11", optional = true }
@@ -287,8 +292,6 @@ objc = { version = "0.2.7", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 
 [dev-dependencies]
-# Use the real app crate; scripts/prepare-apps.sh generates its metadata with pb.
-todo = { path = "../guests/todo", features = ["fixture-root"] }
 playbit-test-fixtures = { path = "test-fixtures", features = ["wasm"] }
 playbit-api = { path = "../playbit-api", features = ["guest"] }
 playbit = { path = ".", default-features = false, features = ["test-support", "process", "ios"] }

@@ -281,12 +281,28 @@ fn projected_world_reopens_without_keys_and_accepts_a_later_credentialed_invite(
 
     let guest = LocalStore::open(guest_dir.path()).unwrap();
     assert!(matches!(guest.check_world_admission(&room), Err(Error::AccessDenied(_))));
+    // App data and the sidebar agree even with only a retained invitation.
+    let app_world = || guest.app_volumes(&room.app).unwrap().remove(0);
+    assert_eq!(app_world().state, AutomaticVolumeState::Unavailable);
+    assert!(matches!(guest.open_app_volume(&room.app, Role::Root), Err(Error::AccessDenied(_))));
     guest.set_world_denied(&room, false).unwrap();
     guest.check_world_admission(&room).unwrap();
+    assert_eq!(app_world().state, AutomaticVolumeState::Ready);
+    assert_eq!(guest.open_app_volume(&room.app, Role::Root).unwrap(), world);
+    #[cfg(feature = "app-host")]
+    {
+        let ordinary = guest.create_volume("World", false).unwrap();
+        let volumes = [world.clone(), ordinary];
+        let sessions = guest.retained_sessions().unwrap();
+        assert_eq!(guest.automatic_volume_ids(&volumes, &sessions).unwrap(), [world.id]);
+    }
     let root_session = owner
         .create_session(&room.app, room.selector.clone(), &room.resolved_build_id, world.id)
         .unwrap();
     import(&guest, &root_session);
+    guest.set_world_denied(&room, true).unwrap();
+    assert_eq!(app_world().state, AutomaticVolumeState::Ready);
+
     #[cfg(feature = "connected-engine")]
     assert_eq!(
         guest.world_replica_route(world.id, Some(&root_session)).unwrap(),
@@ -922,7 +938,12 @@ fn deferred_scopes_stay_local_while_supported_shared_recovers() {
         assert!(!explicit_root.personal);
         let mut expected = vec![user.id, session.shared_volume.unwrap()];
         expected.sort_unstable();
-        assert_eq!(store.automatic_volume_ids(&store.volumes().unwrap()).unwrap(), expected);
+        assert_eq!(
+            store
+                .automatic_volume_ids(&store.volumes().unwrap(), std::slice::from_ref(&session))
+                .unwrap(),
+            expected
+        );
     }
 
     store.select_personal_volumes(&session.id, Vec::new()).unwrap();
@@ -1386,6 +1407,43 @@ fn app_removal_resumes_private_erasure_and_preserves_other_blob_references() {
     let fresh = store.open_automatic_volume(&session.id, Role::LocalSession).unwrap();
     assert_eq!(fresh.id, local.id);
     assert!(store.resolve_entry(&owner, fresh.id, "only").is_err());
+}
+
+#[test]
+fn erasing_a_local_volume_cancels_its_trash_episode_before_reinstall() {
+    let (directory, store, package) = fixture();
+    let app = package.identity().unwrap();
+    let local = store.open_app_volume(app, Role::Local).unwrap().id;
+    store.trash_volume_at(local, 100).unwrap();
+    let (volume, entered) = store.next_trashed_volume(None).unwrap().unwrap();
+    assert_eq!(volume, local);
+    // Removing only the app keeps both the data and its original trash episode.
+    store.remove_app(app, true, false).unwrap();
+    assert_eq!(store.trash_since(local).unwrap(), Some(entered));
+    store.remember_imported_app(&package).unwrap();
+    let user = store.open_app_volume(app, Role::User).unwrap().id;
+    store.trash_volume_at(user, 200).unwrap();
+
+    let held = store.db(local, DatabaseId::Index).unwrap();
+    assert!(matches!(store.remove_app(app, true, true).unwrap(),
+        AppRemovalResult::Removed { erased_volumes, cleanup_error: Some(_) }
+        if erased_volumes == [local]));
+    drop(held);
+    drop(store);
+    let store = LocalStore::open(directory.path()).unwrap();
+    assert!(store.has_pending_app_data_removal().unwrap());
+    assert_eq!(store.trash_since(local).unwrap(), None);
+    assert_eq!(store.trash_since(user).unwrap(), Some(200));
+    store.remove_app(app, true, true).unwrap();
+    assert!(!store.has_pending_app_data_removal().unwrap());
+    store.remember_imported_app(&package).unwrap();
+    let fresh = store.open_app_volume(app, Role::Local).unwrap().id;
+    assert_eq!(fresh, local);
+    let owner = Access::owner(store.account.id);
+    let file = store.create_blob(&owner, fresh, "after reinstall", b"new contents").unwrap();
+    let overdue = entered + crate::store::VOLUME_TRASH_MINIMUM_MILLIS;
+    store.change_volume_trash(volume, Some((entered, overdue))).unwrap();
+    assert_eq!(store.read_blob_entry(&owner, fresh, file.id).unwrap(), b"new contents");
 }
 
 #[test]

@@ -45,9 +45,7 @@ resource namespace.
 ## Operation modules
 
 `syscall/` owns typed operation semantics: `control.rs`, `environment.rs`,
-`object_ops.rs`, `file_ops.rs`, `handles.rs` and `authenticated_field.rs` perform
-capability checks, input/result validation and state transitions. `data_validation.rs`
-shares schema, projection, field/value and aggregate payload limits. `events.rs`
+`file_ops.rs`, `handles.rs` and `pending_data.rs` check capabilities, validate inputs and results, and manage operation state. `events.rs`
 owns queue admission, peek and consumption; `files.rs` validates scene-bound file
 authority. These modules depend on neither Wasmtime nor an encoded request envelope.
 

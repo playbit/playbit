@@ -1,70 +1,26 @@
 #![allow(clippy::unwrap_used, reason = "Tests assert successful fixture operations.")]
 use super::*;
-use crate::runtime::host::{DataCall, DataResult};
 use crate::runtime::{
     TEST_FUEL,
-    syscall::{
-        AvailableVolume, Event, FieldChange, GuestContext, Host, Id, Identity, Opcode, Value,
-        VolumeRights,
-    },
+    syscall::{AvailableVolume, Event, GuestContext, Host, Identity, Opcode, VolumeRights},
     wasm::{ExecutionBackend, Runtime},
 };
 use playbit_api::abi::syscall::EventKind;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use wasmtime::{Instance, Store};
 
 #[derive(Default)]
 struct Effects {
     calls: usize,
-    changes: Vec<FieldChange>,
-    admitted: Vec<Arc<DataCall>>,
-    results: BTreeMap<u64, HostResult<Arc<DataResult>>>,
 }
 struct RecordingHost(Arc<Mutex<Effects>>);
 impl Host for RecordingHost {
+    fn begin_data(&mut self, _: u64, _: Arc<crate::runtime::host::DataCall>) -> HostResult<u64> {
+        self.0.lock().unwrap().calls += 1;
+        Err(HostError::Unsupported)
+    }
     fn supported_operations(&self) -> &[Opcode] {
-        &[
-            Opcode::ObjectCreateBegin,
-            Opcode::ObjectCreatePoll,
-            Opcode::ObjectEditBegin,
-            Opcode::ObjectEditTake,
-        ]
-    }
-    fn begin_data(&mut self, _: u64, call: Arc<DataCall>) -> HostResult<u64> {
-        let mut effects = self.0.lock().unwrap();
-        effects.admitted.push(call);
-        Ok(effects.admitted.len() as u64)
-    }
-    fn peek_data(&mut self, token: u64) -> HostResult<Arc<DataResult>> {
-        self.0.lock().unwrap().results.get(&token).cloned().unwrap_or(Err(HostError::WouldBlock))
-    }
-    fn release_data(&mut self, token: u64) {
-        self.0.lock().unwrap().results.remove(&token);
-    }
-    fn create_object(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        ty: Id,
-        changes: &[FieldChange],
-    ) -> HostResult<Id> {
-        assert_eq!(volume.volume_id, [6; 16]);
-        assert_eq!(ty, [8; 16]);
-        self.edit_fields(volume, [9; 16], changes)?;
-        Ok([9; 16])
-    }
-    fn edit_fields(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        object: Id,
-        changes: &[FieldChange],
-    ) -> HostResult<()> {
-        assert_eq!(volume.volume_id, [6; 16]);
-        assert_eq!(object, [9; 16]);
-        let mut effects = self.0.lock().unwrap();
-        effects.calls += 1;
-        effects.changes = changes.to_vec();
-        Ok(())
+        &[]
     }
 }
 pub(super) fn entry_pointers(
@@ -162,14 +118,7 @@ const MODULE: &str = r#"(module
     (import "playbit" "pb_syscall" (func $dispatch_identity (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_wake (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_defer (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
-    (import "playbit" "pb_syscall" (func $dispatch_create (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
-    (import "playbit" "pb_syscall" (func $dispatch_edit (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
 
-    ;; Test guests retain a handle returned in the scalar result for later exports.
-    (func $save_handle (param $output i32) (param $result i64) (result i32)
-        (if (result i32) (i64.lt_s (local.get $result) (i64.const 0))
-            (then (i32.wrap_i64 (local.get $result)))
-            (else (i64.store (local.get $output) (local.get $result)) (i32.const 0))))
     (func $platform  (result i32)
         (i32.wrap_i64 (call $dispatch_platform (i32.const 12)
             (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
@@ -191,16 +140,6 @@ const MODULE: &str = r#"(module
     (func $defer (param i64) (result i32)
         (i32.wrap_i64 (call $dispatch_defer (i32.const 9)
             (local.get 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
-    (func $create_begin (param i32 i32 i32 i32 i32) (result i32)
-        (call $save_handle (i32.wrap_i64 (i64.extend_i32_u (local.get 4))) (call $dispatch_create (i32.const 276)
-            (i64.extend_i32_u (local.get 0)) (i64.extend_i32_u (local.get 1))
-            (i64.extend_i32_u (local.get 2)) (i64.extend_i32_u (local.get 3))
-            (i64.const 40) (i64.const 0))))
-    (func $edit_begin (param i32 i32 i32 i32 i32) (result i32)
-        (call $save_handle (i32.wrap_i64 (i64.extend_i32_u (local.get 4))) (call $dispatch_edit (i32.const 306)
-            (i64.extend_i32_u (local.get 0)) (i64.extend_i32_u (local.get 1))
-            (i64.extend_i32_u (local.get 2)) (i64.extend_i32_u (local.get 3))
-            (i64.const 40) (i64.const 0))))
     (memory (export "memory") 1 256)
     (func (export "platform") (result i32) call $platform)
     (func (export "pb_main"))
@@ -210,13 +149,9 @@ const MODULE: &str = r#"(module
     (func (export "identity") (param i32) (result i32) local.get 0 call $identity)
     (func (export "wake") (param i32) (result i32) local.get 0 call $wake)
     (func (export "defer") (param i64) (result i32) local.get 0 call $defer)
-    (func (export "create_begin") (param i32 i32 i32 i32 i32) (result i32)
-        local.get 0 local.get 1 local.get 2 local.get 3 local.get 4 call $create_begin)
-    (func (export "edit_begin") (param i32 i32 i32 i32 i32) (result i32)
-        local.get 0 local.get 1 local.get 2 local.get 3 local.get 4 call $edit_begin)
     (func (export "invoke") (param i32 i64 i64 i64 i64 i64 i64) (result i64)
         local.get 0 local.get 1 local.get 2 local.get 3 local.get 4 local.get 5 local.get 6
-        call $dispatch_create))"#;
+        call $dispatch_log))"#;
 
 fn fixture(backend: ExecutionBackend) -> (Store<WasmState>, Instance, Arc<Mutex<Effects>>) {
     let runtime =
@@ -412,20 +347,6 @@ fn audio_dispatch_owns_resources_and_controls_independent_instances_on_both_back
 fn word(memory: &mut [u8], offset: usize, value: u32) {
     memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn field(memory: &mut [u8]) {
-    memory[32..48].fill(8); // Type ID.
-    word(memory, 64, 40);
-    memory[72..88].fill(7); // Field ID.
-    word(memory, 88, 128);
-    word(memory, 92, 1);
-    word(memory, 96, 80);
-    word(memory, 100, 1);
-    word(memory, 128, 80);
-    word(memory, 136, 1); // Text.
-    word(memory, 140, 3);
-    word(memory, 200, 256);
-    memory[256..259].copy_from_slice(b"abc");
-}
 pub(super) fn backends() -> &'static [ExecutionBackend] {
     if cfg!(target_os = "ios") {
         &[ExecutionBackend::Pulley]
@@ -490,95 +411,6 @@ fn named_control_imports_preserve_outputs_events_and_scoped_identity() {
         assert!(store.data().app.events.is_empty());
         assert_eq!(&memory.data(&store)[128..133], b"hello");
         assert_eq!(event.call(&mut store, (32, 128, 5)).unwrap(), -6);
-    }
-}
-
-fn complete(effects: &Arc<Mutex<Effects>>) {
-    let (token, call) = {
-        let records = effects.lock().unwrap();
-        (records.admitted.len() as u64, records.admitted.last().unwrap().clone())
-    };
-    let result = call.as_ref().clone().execute(&mut RecordingHost(effects.clone())).map(Arc::new);
-    assert!(effects.lock().unwrap().results.insert(token, result).is_none());
-}
-fn take(store: &mut Store<WasmState>, instance: Instance, offset: usize, create: bool) -> i64 {
-    let memory = instance.get_memory(&mut *store, "memory").unwrap();
-    let handle = u64::from_le_bytes(memory.data(&*store)[offset..offset + 8].try_into().unwrap());
-    let opcode = if create { Opcode::ObjectCreatePoll } else { Opcode::ObjectEditTake };
-    instance
-        .get_typed_func::<(u32, u64, u64, u64, u64, u64, u64), i64>(&mut *store, "invoke")
-        .unwrap()
-        .call(store, (opcode as u32, handle, if create { 544 } else { 0 }, 0, 0, 0, 0))
-        .unwrap()
-}
-#[test]
-fn nested_creation_and_edit_validate_before_async_admission_on_both_backends() {
-    for &backend in backends() {
-        let (mut store, instance, effects) = fixture(backend);
-        let memory = instance.get_memory(&mut store, "memory").unwrap();
-        field(memory.data_mut(&mut store));
-        let volume = store.data().app.volume_handle([6; 16]).unwrap();
-        let (_entry, _stale_entry) = super::tests::entry_pointers(&mut store, &instance, volume);
-        let create = instance
-            .get_typed_func::<(u32, u32, u32, u32, u32), i32>(&mut store, "create_begin")
-            .unwrap();
-
-        word(memory.data_mut(&mut store), 200, 65535);
-        assert_eq!(create.call(&mut store, (_entry, 32, 64, 1, 512)).unwrap(), -3);
-        assert!(effects.lock().unwrap().admitted.is_empty());
-        word(memory.data_mut(&mut store), 200, 256);
-        assert_eq!(create.call(&mut store, (_entry, 32, 64, 1, 512)).unwrap(), 0);
-        memory.data_mut(&mut store)[256..259].copy_from_slice(b"new");
-        assert_eq!(take(&mut store, instance, 512, true), -6);
-        assert_eq!(effects.lock().unwrap().calls, 0);
-        complete(&effects);
-        assert_eq!(take(&mut store, instance, 512, true), 0);
-        assert_eq!(take(&mut store, instance, 512, true), -8);
-        assert_eq!(&memory.data(&store)[544..560], &[9; 16]);
-        assert_eq!(
-            effects.lock().unwrap().changes[0].values,
-            Some(vec![Value::Text("abc".into())])
-        );
-        let edit = instance
-            .get_typed_func::<(u32, u32, u32, u32, u32), i32>(&mut store, "edit_begin")
-            .unwrap();
-        assert_eq!(edit.call(&mut store, (_entry, 544, 64, 1, 528)).unwrap(), 0);
-        memory.data_mut(&mut store)[256..259].copy_from_slice(b"bad");
-        assert_eq!(take(&mut store, instance, 528, false), -6);
-        assert_eq!(effects.lock().unwrap().calls, 1);
-        complete(&effects);
-        assert_eq!(take(&mut store, instance, 528, false), 0);
-        assert_eq!(take(&mut store, instance, 528, false), -8);
-        assert_eq!(effects.lock().unwrap().calls, 2);
-        assert_eq!(
-            effects.lock().unwrap().changes[0].values,
-            Some(vec![Value::Text("new".into())])
-        );
-    }
-}
-
-#[test]
-fn stale_denied_unsupported_and_exhausted_calls_never_reach_the_host() {
-    for &backend in backends() {
-        let (mut store, instance, effects) = fixture(backend);
-        let memory = instance.get_memory(&mut store, "memory").unwrap();
-        field(memory.data_mut(&mut store));
-        let volume = store.data().app.volume_handle([6; 16]).unwrap();
-        let (_entry, _stale_entry) = super::tests::entry_pointers(&mut store, &instance, volume);
-        let create = instance
-            .get_typed_func::<(u32, u32, u32, u32, u32), i32>(&mut store, "create_begin")
-            .unwrap();
-        assert_eq!(create.call(&mut store, (_stale_entry, 32, 64, 1, 512)).unwrap(), -8);
-        super::tests::set_rights(&mut store, VolumeRights::READ);
-        assert_eq!(create.call(&mut store, (_entry, 32, 64, 1, 512)).unwrap(), -2);
-        store.data_mut().app.supported.remove(&Opcode::ObjectCreateBegin);
-        assert_eq!(create.call(&mut store, (_entry, 32, 64, 1, 512)).unwrap(), -7);
-        store.data_mut().app.supported.insert(Opcode::ObjectCreateBegin);
-        store.set_fuel(1000).unwrap();
-        let status = create.call(&mut store, (_entry, 32, 64, 1, 512));
-        assert!(matches!(status, Ok(-9)) || status.is_err());
-        assert_eq!(effects.lock().unwrap().calls, 0);
-        assert_eq!(&memory.data(&store)[512..528], &[0; 16]);
     }
 }
 
@@ -686,28 +518,7 @@ fn clock_reads_preserve_raw_timestamps_and_host_call_fuel_without_memory() {
             }
             let effects = effects.lock().unwrap();
             assert_eq!(effects.calls, 0);
-            assert!(effects.changes.is_empty() && effects.admitted.is_empty());
         }
-    }
-}
-
-#[test]
-fn nested_input_fuel_exhaustion_prevents_creation_after_outer_admission() {
-    for &backend in backends() {
-        let (mut store, instance, effects) = fixture(backend);
-        let memory = instance.get_memory(&mut store, "memory").unwrap();
-        field(memory.data_mut(&mut store));
-        word(memory.data_mut(&mut store), 140, 4096);
-        let volume = store.data().app.volume_handle([6; 16]).unwrap();
-        let (_entry, _stale_entry) = super::tests::entry_pointers(&mut store, &instance, volume);
-        let create = instance
-            .get_typed_func::<(u32, u32, u32, u32, u32), i32>(&mut store, "create_begin")
-            .unwrap();
-        store.set_fuel(1100).unwrap(); // Outer records fit, the 4-KiB nested payload does not.
-        let result = create.call(&mut store, (_entry, 32, 64, 1, 8192));
-        assert!(matches!(result, Ok(-9)) || result.is_err());
-        assert_eq!(effects.lock().unwrap().calls, 0);
-        assert_eq!(&memory.data(&store)[8192..8208], &[0; 16]);
     }
 }
 
@@ -733,112 +544,6 @@ fn qualification_linker_rejects_shared_64bit_and_imported_memory() {
         let mut linker = Linker::new(&runtime.engine);
         define(&mut linker).unwrap();
         assert!(linker.instantiate_pre(&module).is_err());
-    }
-}
-
-#[test]
-#[ignore = "operator-only optimized CPU timing, excludes compilation, storage and rendering"]
-fn async_creation_controlled_memory_cpu_timing() {
-    for &backend in backends() {
-        let (mut store, instance, effects) = fixture(backend);
-        let memory = instance.get_memory(&mut store, "memory").unwrap();
-        field(memory.data_mut(&mut store));
-        word(memory.data_mut(&mut store), 140, 4096);
-        memory.data_mut(&mut store)[256..4352].fill(b'x');
-        let volume = store.data().app.volume_handle([6; 16]).unwrap();
-        let (_entry, _stale_entry) = super::tests::entry_pointers(&mut store, &instance, volume);
-        let create = instance
-            .get_typed_func::<(u32, u32, u32, u32, u32), i32>(&mut store, "create_begin")
-            .unwrap();
-        let mut samples = Vec::with_capacity(1000);
-        for index in 0..1100 {
-            store.set_fuel(TEST_FUEL).unwrap();
-            let start = std::time::Instant::now();
-            assert_eq!(create.call(&mut store, (_entry, 32, 64, 1, 8192)).unwrap(), 0);
-            complete(&effects);
-            assert_eq!(take(&mut store, instance, 8192, true), 0);
-            let elapsed = start.elapsed().as_nanos();
-            if index >= 100 {
-                samples.push(elapsed);
-            }
-        }
-        assert_eq!(effects.lock().unwrap().calls, 1100);
-        samples.sort_unstable();
-        println!(
-            "{backend:?}: 1000 4-KiB creates, ns p50={} p95={} p99={} max={}",
-            samples[499], samples[949], samples[989], samples[999]
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires independent wasm32 C/Rust compilers; use build-wasm-probe.sh"]
-fn compiler_mutations_use_separate_begin_and_take_exports() {
-    for language in ["c", "rust"] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../target/wasm-lowering/memory-{language}.wasm"));
-        compiled_memory_guest(language, &std::fs::read(path).unwrap());
-    }
-}
-
-#[test]
-fn frozen_v1_rc2_memory_guest_runs_on_current_runtime() {
-    // Execute retained compiler output against today's runtime, without rebuilding it.
-    for (language, bytes) in super::frozen_guest_tests::MEMORY {
-        compiled_memory_guest(language, bytes);
-    }
-}
-
-fn compiled_memory_guest(language: &str, bytes: &[u8]) {
-    for &backend in backends() {
-        let runtime =
-            Runtime::with_backend_and_fuel_limit(backend, std::num::NonZeroU64::new(TEST_FUEL))
-                .unwrap();
-        let module = runtime.compile_app(bytes).unwrap();
-        let mut linker = Linker::new(&runtime.engine);
-        define(&mut linker).unwrap();
-        let effects = Arc::new(Mutex::new(Effects::default()));
-        let state =
-            WasmState::new(context(), Box::new(RecordingHost(effects.clone())), runtime.fuel_limit)
-                .unwrap();
-        let volume = state.app.volume_handle([6; 16]).unwrap();
-        let volume = playbit_api::abi::dispatch::pack_handle(volume.generation, volume.slot);
-        let mut store = Store::new(&runtime.engine, state);
-        store.set_fuel(TEST_FUEL).unwrap();
-        let instance = linker.instantiate(&mut store, &module).unwrap();
-        let expected =
-            crate::runtime::syscall::environment::host_platform(&store.data().app).unwrap();
-        let begin = instance
-            .get_typed_func::<(u64, i32, u32), u64>(&mut store, "probe_memory_begin")
-            .unwrap();
-        let take = instance
-            .get_typed_func::<(u32, u32, u32), i32>(&mut store, "probe_memory_take")
-            .unwrap();
-        for edit in 0..2 {
-            let operation = begin.call(&mut store, (volume, expected, edit)).unwrap();
-            assert_ne!(operation, 0, "{language}/{backend:?}");
-            assert_eq!(
-                take.call(&mut store, ((operation >> 32) as u32, operation as u32, edit)).unwrap(),
-                -6
-            );
-            assert_eq!(effects.lock().unwrap().calls, edit as usize);
-            complete(&effects);
-            assert_eq!(
-                take.call(&mut store, ((operation >> 32) as u32, operation as u32, edit)).unwrap(),
-                0,
-                "{language}/{backend:?}"
-            );
-            assert_eq!(
-                take.call(&mut store, ((operation >> 32) as u32, operation as u32, edit)).unwrap(),
-                -8
-            );
-        }
-        let effects = effects.lock().unwrap();
-        assert_eq!(effects.calls, 2);
-        assert_eq!(
-            effects.changes,
-            [FieldChange { field_id: [7; 16], values: Some(vec![Value::Boolean(true)]) }]
-        );
     }
 }
 
@@ -911,9 +616,6 @@ fn host_limits_are_scalar_and_instance_scoped_on_both_wasm_backends() {
         fn supported_operations(&self) -> &[Opcode] {
             &[]
         }
-        fn query_limits(&self) -> crate::runtime::host::QueryLimits {
-            crate::runtime::host::QueryLimits { records: 8, value_bytes: 8192 }
-        }
     }
     for &backend in backends() {
         let runtime =
@@ -946,9 +648,7 @@ fn host_limits_are_scalar_and_instance_scoped_on_both_wasm_backends() {
         store.set_fuel(TEST_FUEL).unwrap();
         let instance = linker.instantiate(&mut store, &module).unwrap();
         let limit = instance.get_typed_func::<u64, i64>(&mut store, "limit").unwrap();
-        for (kind, expected) in
-            [(1, 8), (2, 8192), (3, 22), (0, -7), (u32::MAX as u64, -7), (1u64 << 32, -3)]
-        {
+        for (kind, expected) in [(3, 22), (0, -7), (u32::MAX as u64, -7), (1u64 << 32, -3)] {
             assert_eq!(limit.call(&mut store, kind).unwrap(), expected);
         }
         let mut encoder_state = playbit_api::context::ContextState::default();

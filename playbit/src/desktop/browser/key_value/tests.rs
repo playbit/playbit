@@ -395,6 +395,33 @@ fn restored_kv_drafts_require_current_read_and_keep_current_write_limits(
 }
 
 #[gpui::test]
+fn former_object_database_contents_are_read_only_with_write_grants(cx: &mut gpui::TestAppContext) {
+    let (send, requests, _) = worker_queue::channel();
+    let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
+    browser.update(cx, |browser, cx| {
+        let read = open_value(browser, &requests, cx);
+        let chunk = Chunk {
+            root: Root { level: 0, digest: [3; 32] },
+            offset: 0,
+            total_bytes: 1,
+            bytes: b"x".to_vec(),
+        };
+        browser.receive_kv(reply(read, Ok(R::KvRead(chunk))), cx);
+        assert!(browser.kv_can_add(cx));
+        assert!(browser.kv_can_edit(cx));
+        assert!(browser.kv_can_delete(cx));
+
+        Arc::make_mut(browser.details.as_mut().unwrap()).kv_read_only = true;
+        assert!(browser.kv.pending.is_none());
+        assert_eq!(browser.kv.value.read(cx).text(), "x");
+        assert!(!browser.kv_can_add(cx));
+        assert!(!browser.kv_can_edit(cx));
+        assert!(!browser.kv_can_delete(cx));
+        assert!(!browser.kv_can_rename(cx));
+    });
+}
+
+#[gpui::test]
 fn a_put_completed_offscreen_preserves_the_newer_raw_local_row(cx: &mut gpui::TestAppContext) {
     let (send, requests, _) = worker_queue::channel();
     let browser = cx.new(|cx| Browser::new(volume(1), send, cx));
@@ -963,7 +990,7 @@ fn key_list_scrolls_only_when_rows_overflow_at_each_zoom(cx: &mut gpui::TestAppC
             let handle = window
                 .update(&mut visual, |browser, window, cx| {
                     assert!(browser.kv.creating, "the Entry inspector stays open");
-                    let handle = browser.scrolling.records.read(cx).handle();
+                    let handle = browser.scrolling.keys.read(cx).handle();
                     assert_key_list_scroll(&handle, window, count + 1, scale as f32 / 10_000.);
                     handle
                 })

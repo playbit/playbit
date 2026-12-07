@@ -1,0 +1,19 @@
+app_id = "trace-fixture"
+name = "Trace Fixture"
+build_cmd = "cargo build"
+
+[release]
+build_cmd = "cargo build --release"
+
+[trace]
+version = 1
+
+[[trace.names]]
+name = "app.turn"
+kind = "span"
+description = "Run a guest turn"
+
+[[trace.names]]
+name = "app.input"
+kind = "mark"
+description = "Receive an input"

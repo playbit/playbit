@@ -1,5 +1,5 @@
 //! The app's inspector and publication history share the upper columns with session navigation.
-use super::{inspector::initial, scrolling::vertical_viewport, *};
+use super::{details::LocalAction, inspector::initial, scrolling::vertical_viewport, *};
 use crate::ui::desktop::zoom::{factor, length as ui};
 
 const ARTWORK_POINTS: f32 = 64.;
@@ -11,14 +11,34 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let heading = self.application_heading(
-            "application-overview-heading",
-            "App",
-            None,
-            None,
-            window.is_window_active(),
-            cx,
-        );
+        let heading = self
+            .application_heading(
+                "application-overview-heading",
+                "App",
+                None,
+                None,
+                window.is_window_active(),
+                cx,
+            )
+            .when(self.applications.details.has_source, |heading| {
+                let identity = app.identity.clone();
+                let build = app.build.clone();
+                let button = self.host_callback(
+                    "application-show-source",
+                    "Show Source in Finder",
+                    self.applications.details.local_read.is_some(),
+                    move |host, cx| {
+                        host.refresh_local_app_details(
+                            &identity,
+                            &build,
+                            Some(LocalAction::RevealSource),
+                            cx,
+                        );
+                    },
+                    cx,
+                );
+                heading.child(div().flex().items_center().occlude().child(button))
+            });
         let publisher = self.app_publisher_name(&app.identity, &app.build);
         let publisher_cell =
             div().flex().items_center().gap(ui(6.)).child(initial(&publisher, false)).child(
@@ -82,6 +102,25 @@ impl Shell {
                     )
                     .child(value.flex_1().min_w_0()),
             );
+        }
+        if self.applications.details.has_schema {
+            let identity = app.identity.clone();
+            let build = app.build.clone();
+            let button = self.host_callback(
+                "application-open-schema",
+                "Open Schema Editor",
+                self.applications.details.local_read.is_some(),
+                move |host, cx| {
+                    host.refresh_local_app_details(
+                        &identity,
+                        &build,
+                        Some(LocalAction::OpenSchema),
+                        cx,
+                    );
+                },
+                cx,
+            );
+            body = body.child(div().flex().child(button));
         }
         div()
             .flex_1()

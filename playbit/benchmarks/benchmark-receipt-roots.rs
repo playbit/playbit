@@ -5,13 +5,11 @@
     reason = "Tests and diagnostic fixtures assert successful operations."
 )]
 use playbit::store::{
-    Access, DatabaseId, DatabasePolicy, Id, LocalStore, MetadataPolicy, OutboundSnapshot,
-    ReplicaReader, ReplicaRoot, Result,
-    object_contract::{Schema, TypeDeclaration},
-    outbound_replica, projection_root,
+    Access, DatabaseId, DatabasePolicy, LocalStore, MetadataPolicy, OutboundSnapshot,
+    ReplicaReader, ReplicaRoot, Result, outbound_replica, projection_root,
 };
 use serde_json::json;
-use std::{collections::BTreeMap, time::Instant};
+use std::time::Instant;
 
 fn measure(
     count: usize,
@@ -44,25 +42,18 @@ fn main() -> Result<()> {
     let directory = tempfile::tempdir().expect("fixture directory");
     let store = LocalStore::open(directory.path())?;
     let access = Access::owner(store.account().id);
-    let type_id = Id::from_bytes([1; 16]);
-    let schema = Schema {
-        types: BTreeMap::from([(
-            type_id,
-            TypeDeclaration { name: "Fixture".into(), deprecated: false, fields: BTreeMap::new() },
-        )]),
-    };
-    for objects in [32, 500] {
+    for keys in [32u32, 500] {
         let volume = store.create_volume("Receipt fixture", true)?;
         let entry = store.create_database(
             &access,
             volume.id,
             "data",
-            playbit::store::volume_index::EntryKind::ObjectDb { schema: schema.clone() },
+            playbit::store::volume_index::EntryKind::KvDb {},
         )?;
         let address =
             playbit::store::volume_index::EntryAddress { volume: volume.id, entry: entry.id };
-        for _ in 0..objects {
-            store.create_object_with_fields(&access, address, type_id, &BTreeMap::new())?;
+        for key in 0..keys {
+            store.kv_put(&access, address, &key.to_be_bytes(), b"value")?;
         }
         // One setup transaction; subsequent measurements are read-only. Database
         // 2 has no per-entry destination filtering. Synthetic padding exercises
@@ -138,7 +129,7 @@ fn main() -> Result<()> {
             })?;
             println!(
                 "{}",
-                json!({"objects": objects, "database": database,
+                json!({"keys": keys, "database": database,
                 "revocation_padding_records": 10000, "padding_key_bytes": 16,
                 "padding_value_bytes": 400, "root": expected,
                 "admitted_snapshot_root": admitted, "outbound_snapshot_capture": capture,

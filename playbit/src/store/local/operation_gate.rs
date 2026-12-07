@@ -95,6 +95,10 @@ impl OperationGate {
         self.publication_pending.store(pending, Ordering::Release);
     }
 
+    pub(super) fn publication_fenced(&self) -> bool {
+        self.publication_pending.load(Ordering::Acquire)
+    }
+
     fn lock_checked(&self, publication: bool) -> Result<OperationGuard<'_>> {
         let admission = self.admit()?;
         let locked = {

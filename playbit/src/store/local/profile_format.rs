@@ -82,6 +82,10 @@ pub(super) fn enable_shared_sessions(store: &LocalStore) -> Result<()> {
     enable_app_scopes(store, profile::format::SHARED_SESSION)
 }
 
+pub(super) fn enable_volume_trash(store: &LocalStore) -> Result<()> {
+    enable_app_scopes(store, profile::format::VOLUME_TRASH)
+}
+
 pub(super) fn enable_volume_invitations(store: &LocalStore) -> Result<()> {
     enable_app_scopes(store, profile::format::VOLUME_INVITATIONS)
 }
@@ -91,7 +95,37 @@ pub(super) fn enable_world_projection(store: &LocalStore) -> Result<()> {
     enable_app_scopes(store, profile::format::WORLD_PROJECTION)
 }
 
+#[cfg(any(feature = "connected-engine", test))]
+pub(super) fn enable_world_recovery(
+    store: &LocalStore,
+    install: &mut kvdb::WriteTxn<'_, RedbStorage>,
+) -> Result<()> {
+    stage_requirement(store, install, profile::format::WORLD_RECOVERY)
+}
+
+pub(super) fn stage_requirement(
+    store: &LocalStore,
+    install: &mut kvdb::WriteTxn<'_, RedbStorage>,
+    feature: &str,
+) -> Result<()> {
+    if let Some(descriptor) = publish_requirement(store, feature)? {
+        install.put(profile::format::KEY, &descriptor)?;
+    }
+    Ok(())
+}
+
 fn enable_app_scopes(store: &LocalStore, feature: &str) -> Result<()> {
+    if let Some(descriptor) = publish_requirement(store, feature)? {
+        let mut tx = store.metadata.begin_write(now_unix_secs())?;
+        tx.put(profile::format::KEY, &descriptor)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// The profile guard serializes promotion from the last committed descriptor.
+/// Return the inner descriptor the caller must commit after outer publication.
+pub(super) fn publish_requirement(store: &LocalStore, feature: &str) -> Result<Option<Vec<u8>>> {
     use kvdb::storage::ValueRead;
     let header = read_header(&store.path, false)?.ok_or_else(profile::format::unsupported)?;
     let descriptor = {
@@ -108,19 +142,14 @@ fn enable_app_scopes(store: &LocalStore, feature: &str) -> Result<()> {
     let next_header = profile::format::promote_app_scopes(&header, feature)?;
     let next_descriptor = profile::format::promote_app_scopes(&descriptor, feature)?;
     if header == next_header && descriptor == next_descriptor {
-        return Ok(());
+        return Ok(None);
     }
     // Even an already-renamed header is republished after an interrupted
     // directory sync, before completing a still-baseline database descriptor.
     publish_header(&store.path, &next_header)?;
     #[cfg(test)]
     fault(Boundary::MetadataCommit)?;
-    if descriptor != next_descriptor {
-        let mut tx = store.metadata.begin_write(now_unix_secs())?;
-        tx.put(profile::format::KEY, &next_descriptor)?;
-        tx.commit()?;
-    }
-    Ok(())
+    Ok((descriptor != next_descriptor).then_some(next_descriptor))
 }
 
 #[cfg(test)]

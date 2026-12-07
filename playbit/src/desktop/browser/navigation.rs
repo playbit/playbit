@@ -9,10 +9,8 @@ pub(in crate::desktop) enum ListNavigation {
 
 enum Target {
     Entry(EntryId),
-    Type(Id),
     Key(Vec<u8>),
     LocalDraft(Id),
-    Record(Id),
 }
 
 struct Row {
@@ -60,16 +58,7 @@ impl Browser {
                 if (target != index || !rows[target].selected)
                     && self.select_navigation_target(&rows[target].target, cx)
                 {
-                    self.focus_navigation_row(
-                        &rows[target],
-                        if key == "down" {
-                            gpui::ScrollStrategy::Bottom
-                        } else {
-                            gpui::ScrollStrategy::Top
-                        },
-                        window,
-                        cx,
-                    );
+                    self.focus_navigation_row(&rows[target], window, cx);
                 }
             }
             "left" if column == 0 => return self.select_volume_for_navigation(cx),
@@ -78,7 +67,7 @@ impl Browser {
                 if let Some(row) = rows.iter().find(|row| row.selected).or_else(|| rows.first())
                     && self.select_navigation_target(&row.target, cx)
                 {
-                    self.focus_navigation_row(row, gpui::ScrollStrategy::Top, window, cx);
+                    self.focus_navigation_row(row, window, cx);
                 }
             }
             "left" => {
@@ -107,7 +96,7 @@ impl Browser {
         if !row.selected && !self.select_navigation_target(&row.target, cx) {
             return false;
         }
-        let focused = self.focus_navigation_row(row, gpui::ScrollStrategy::Top, window, cx);
+        let focused = self.focus_navigation_row(row, window, cx);
         if focused && row.selected {
             self.scrolling.reveal_entry = None;
         }
@@ -117,21 +106,9 @@ impl Browser {
     fn focus_navigation_row(
         &mut self,
         row: &Row,
-        strategy: gpui::ScrollStrategy,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Target::Record(id) = &row.target
-            && let Some(index) = self
-                .records
-                .page
-                .as_ref()
-                .and_then(|page| page.objects.iter().position(|object| object.object_id == *id))
-        {
-            // Virtualized rows cannot consume their own reveal request until mounted.
-            self.scrolling.list.scroll_to_item(index, strategy);
-            cx.notify();
-        }
         let control = if let Target::Entry(id) = row.target {
             let Some(entry) = self.catalog_entry(id).cloned() else { return false };
             if let Some((parent, index)) = self.catalog.columns.iter().find_map(|column| {
@@ -182,10 +159,7 @@ impl Browser {
                 return Some(index);
             }
         }
-        if key.starts_with("schema-type-")
-            || key.starts_with("kv-key-")
-            || key.starts_with("record-")
-        {
+        if key.starts_with("kv-key-") || key.starts_with("kv-draft-") {
             Some(self.catalog.columns.len())
         } else {
             None
@@ -223,22 +197,7 @@ impl Browser {
     }
 
     fn content_navigation_rows(&self, cx: &App) -> Vec<Row> {
-        if self.overview {
-            let Some(details) = &self.details else { return Vec::new() };
-            let EntryKind::ObjectDb { schema } = &details.entry.info.kind else {
-                return Vec::new();
-            };
-            return schema
-                .types
-                .keys()
-                .skip(self.schema_offset)
-                .take(32)
-                .filter_map(|id| {
-                    self.navigation_row(&format!("schema-type-{id}"), Target::Type(*id), cx)
-                })
-                .collect();
-        }
-        if self.kv_address().is_some() {
+        if !self.overview && self.kv_address().is_some() {
             return self
                 .kv_navigation_keys()
                 .into_iter()
@@ -252,29 +211,12 @@ impl Browser {
                 }))
                 .collect();
         }
-        if self.database_address().is_none() || self.records.type_id.is_none() {
-            return Vec::new();
-        }
-        self.records
-            .page
-            .iter()
-            .flat_map(|page| &page.objects)
-            .filter_map(|object| {
-                let id = object.object_id;
-                self.navigation_row(&format!("record-{id}"), Target::Record(id), cx)
-            })
-            .collect()
+        Vec::new()
     }
 
     fn select_navigation_target(&mut self, target: &Target, cx: &mut Context<Self>) -> bool {
         let already_selected = match target {
-            Target::Entry(id) => {
-                self.selected == Some(*id)
-                    && self.records.type_id.is_none()
-                    && !self.kv_editor_open()
-            }
-            Target::Type(id) => self.records.type_id == Some(*id) && !self.overview,
-            Target::Record(id) => self.records.selected == Some(*id),
+            Target::Entry(id) => self.selected == Some(*id) && !self.kv_editor_open(),
             Target::Key(_) | Target::LocalDraft(_) => false,
         };
         if already_selected {
@@ -288,15 +230,6 @@ impl Browser {
                 self.select(*id, cx);
                 self.selected == Some(*id)
             }
-            Target::Type(id) if self.database_address().is_some() => {
-                self.select_type(*id, cx);
-                self.records.type_id == Some(*id)
-            }
-            Target::Record(id) if self.database_address().is_some() => {
-                self.select_record(*id, cx);
-                self.records.selected == Some(*id)
-            }
-            _ => false,
         };
         if opened {
             self.did_interact();

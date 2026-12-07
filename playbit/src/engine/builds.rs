@@ -324,7 +324,7 @@ impl Builds {
 
 /// Establish issuer trust through this authenticated connection before the
 /// independently verified receipt reaches the existing metadata worker.
-async fn refresh_downloaded_publisher(
+pub(super) async fn refresh_downloaded_publisher(
     connection: &ApConnection,
     store: Arc<LocalStore>,
     path: PathBuf,

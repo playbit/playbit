@@ -36,7 +36,7 @@ impl Remote {
             store,
             session,
             address.volume,
-            Some(address.entry),
+            || store.prepare_received_entry(address),
             |database, target, request| {
                 self.pull_entry(store, session, address, database, target, request)
             },

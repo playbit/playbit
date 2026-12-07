@@ -1,6 +1,6 @@
 //! Ordinary replication addresses reserved controls or one stable named backing.
 use super::*;
-use crate::store::{DatabaseId, object_database, volume_index};
+use crate::store::{DatabaseId, track_legacy_object, volume_index};
 use std::cell::RefCell;
 
 pub struct ReplicationDatabasePage {
@@ -39,11 +39,7 @@ fn observe_source(
         }
         touched.insert(id);
     } else if let Some(object) = policy.validate_source(delta, writer.map(|(id, _)| id))? {
-        let mut touched = objects.borrow_mut();
-        if touched.len() == 64 && !touched.contains(&object) {
-            return Err(Error::LimitExceeded);
-        }
-        touched.insert(object);
+        track_legacy_object(&mut objects.borrow_mut(), object)?;
     }
     Ok(())
 }
@@ -112,20 +108,6 @@ fn repair_delta_indexes<'db, R: kvdb::Resolver>(
     }
 }
 
-fn validate_pending(
-    tx: &kvdb::WriteTxn<'_, RedbStorage>,
-    database: DatabaseId,
-    objects: &BTreeSet<Id>,
-) -> Result<()> {
-    match database {
-        DatabaseId::Index => {
-            MetadataPolicy::validate_pending(tx, MetadataPolicy::MAX_MATERIALIZED_BYTES)
-        }
-        DatabaseId::Entry(_) => object_database::validate_pending(tx, objects),
-        DatabaseId::Revocations => Ok(()),
-    }
-}
-
 fn append_relayer(policy: &DatabasePolicy, principal: DataActor) -> Result<bool> {
     match policy.authorize(principal, Permission::Write) {
         Ok(()) => Ok(false),
@@ -137,20 +119,16 @@ fn append_relayer(policy: &DatabasePolicy, principal: DataActor) -> Result<bool>
     }
 }
 
-fn validate_replica(tx: &kvdb::WriteTxn<'_, RedbStorage>, policy: &DatabasePolicy) -> Result<()> {
+fn validate_replica(
+    tx: &kvdb::WriteTxn<'_, RedbStorage>,
+    policy: &DatabasePolicy,
+    objects: Option<&BTreeSet<Id>>,
+) -> Result<()> {
     match policy.database {
         DatabaseId::Index => {
             MetadataPolicy::validate_pending(tx, MetadataPolicy::MAX_MATERIALIZED_BYTES)
         }
-        DatabaseId::Entry(_)
-            if matches!(
-                policy.entry.as_ref().map(|entry| entry.kind),
-                Some(crate::store::EntryType::ObjectDb)
-            ) =>
-        {
-            object_database::validate_all(tx)
-        }
-        _ => Ok(()),
+        _ => policy.validate_legacy_objects(tx, objects),
     }
 }
 
@@ -760,8 +738,8 @@ impl LocalStore {
             return Err(Error::NotFound(Error::PENDING_BACKING));
         }
         let snapshot = volume_index::IndexSnapshot::new(index.begin_read()?);
-        // The owner forwards accepted records with their original object editor
-        // and clocks. The grantee may originate only its own admitted writes.
+        // The owner forwards accepted records with their original clocks.
+        // The grantee may originate only its own admitted writes.
         let writer = (writer != policy.volume.volume().owner).then_some((writer, &snapshot));
         Ok(self.apply_received_delta(volume, database, &policy, bytes, None, writer)?.applied > 0)
     }
@@ -794,13 +772,12 @@ impl LocalStore {
         if let Some(error) = sources.rejected.borrow_mut().take() {
             return Err(error);
         }
-        if database == DatabaseId::Index
-            || matches!(
-                policy.entry.as_ref().map(|entry| entry.kind),
-                Some(crate::store::EntryType::ObjectDb)
-            )
-        {
-            validate_pending(receiver.pending_transaction()?, database, &sources.objects.borrow())?;
+        if database == DatabaseId::Index || policy.is_legacy_object() {
+            validate_replica(
+                receiver.pending_transaction()?,
+                policy,
+                Some(&sources.objects.borrow()),
+            )?;
         }
         let ids: Vec<_> = sources.entries.borrow().iter().copied().collect();
         if let Some((writer, _)) = private_writer {
@@ -1094,7 +1071,7 @@ impl LocalStore {
         let target = self.db(volume, database)?;
         let validate = |tx: &kvdb::WriteTxn<'_, RedbStorage>| {
             rejected.borrow_mut().take().map_or(Ok(()), Err)?;
-            validate_replica(tx, &policy)
+            validate_replica(tx, &policy, None)
         };
         let scratch = self.path.join(crate::paths::STAGING);
         let relay_private =

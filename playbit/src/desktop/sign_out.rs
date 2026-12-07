@@ -53,7 +53,9 @@ impl Shell {
                 let sessions_window = host.read(cx).sessions_window;
                 host.update(cx, |host, cx| host.begin_sign_out(cx));
                 for window in cx.windows() {
-                    if Some(window) != sessions_window.map(Into::into) {
+                    if Some(window) != sessions_window.map(Into::into)
+                        && !schema_editor::is_window(window)
+                    {
                         let _ = window.update(cx, |_, window, _| window.remove_window());
                     }
                 }
@@ -78,8 +80,7 @@ impl Shell {
         let job = cx.background_executor().spawn(async move {
             crate::engine::sign_out::keep_profile(&profile).map_err(|e| e.to_string())?;
             let mut reopen =
-                std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-            crate::engine::profile::configure_relaunch(&mut reopen).map_err(|e| e.to_string())?;
+                crate::engine::profile::gui_relaunch_command().map_err(|e| e.to_string())?;
             reopen.spawn().map_err(|e| e.to_string())?;
             Ok::<(), String>(())
         });

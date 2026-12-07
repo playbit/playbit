@@ -131,7 +131,7 @@ impl LocalStore {
         let entry = snapshot.live_entry(address.entry)?;
         snapshot.namespace_entry(address.entry)?;
         self.authorize_clone_destination(access, address.volume, entry.info.protocol)?;
-        if !snapshot.backing_ready(address.entry)? || snapshot.schema_pending(address.entry)? {
+        if !snapshot.backing_ready(address.entry)? {
             return Err(Error::NotFound("copy source contents are unavailable"));
         }
         if !matches!(entry.info.kind, EntryKind::Blob { .. } | EntryKind::Directory {}) {
@@ -141,7 +141,8 @@ impl LocalStore {
         let gate = self.volume_operation(address.volume)?;
         let epoch = gate.write_epoch.snapshot()?;
         let kind = entry.info.kind.clone();
-        Ok(Source { entry, permissions, kind, gate, epoch, archive: None })
+        let legacy_schema = copy_legacy_schema(snapshot, &entry, false)?;
+        Ok(Source { entry, permissions, kind, legacy_schema, gate, epoch, archive: None })
     }
 
     fn authorize_duplicate_parent(
@@ -158,7 +159,7 @@ impl LocalStore {
             snapshot.authorize_namespace(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), parent, Permission::Write)?,
                 parent,
                 Permission::Write,
             )?;
@@ -272,6 +273,9 @@ fn source_fingerprint(source: &Source) -> Result<[u8; 32]> {
     let mut hash = blake3::Hasher::new();
     serde_json::to_writer(&mut hash, &(&source.entry, &source.permissions))
         .map_err(Error::decode::<VolumeEntry>)?;
+    if let Some(schema) = &source.legacy_schema {
+        hash.update(&crate::store::catalog::record::encode(schema)?);
+    }
     Ok(*hash.finalize().as_bytes())
 }
 

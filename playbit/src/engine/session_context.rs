@@ -64,7 +64,11 @@ fn automatic_volume(
     let rights = automatic_rights(store, session, slot.role, slot.volume, slot.overridden)?;
     Ok(rt::AvailableVolume {
         backing: playbit_api::abi::data::VOLUME_PLAYBIT,
-        source_epoch: [0; 16],
+        source_epoch: if store.is_incognito() && slot.role == Role::Root && !slot.overridden {
+            *store.incognito_world_file_epoch(session)?.as_bytes()
+        } else {
+            [0; 16]
+        },
         id: *slot.volume.as_bytes(),
         name: stored.map_or_else(|| name.to_owned(), |volume| volume.name),
         tags: vec![
@@ -141,18 +145,15 @@ pub(super) fn volumes(
     session: &Session,
     grants: &[PersonalVolumeGrant],
 ) -> Result<Vec<rt::AvailableVolume>> {
-    let local = store.has_automatic_scopes(&session.id)? || session.shared_volume.is_some();
-    let slots = if local { store.automatic_volumes(&session.id)? } else { Vec::new() };
-    let scope_count = if local { slots.len() } else { 1 };
+    let scopes = store.guest_scopes(session)?;
+    let ordinary_root = matches!(scopes, crate::store::GuestScopes::Invited(_));
+    let slots = scopes.addresses();
+    let scope_count = slots.len() + usize::from(ordinary_root);
     if grants.len() > playbit_api::abi::syscall::MAX_VOLUMES - scope_count - 1 {
         return Err("Too many personal volumes for this app".into());
     }
     let mut volumes = Vec::with_capacity(scope_count + grants.len() + 1);
-    if local {
-        for slot in &slots {
-            volumes.push(automatic_volume(store, session, slot)?);
-        }
-    } else {
+    if ordinary_root {
         let id = session.root_volume;
         let volume = store.volume(id)?;
         volumes.push(rt::AvailableVolume {
@@ -165,6 +166,10 @@ pub(super) fn volumes(
             is_root: true,
             role: 0,
         });
+    }
+    for &address in slots {
+        let slot = store.automatic_slot_at(&session.app, Some(session), address)?;
+        volumes.push(automatic_volume(store, session, &slot)?);
     }
     let selections = store.personal_volume_selections(&session.id)?.unwrap_or_default();
     for grant in grants {

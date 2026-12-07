@@ -1,6 +1,6 @@
 //! Bounded committed changes and local application of complete AP deltas.
 use super::*;
-use crate::store::{DatabasePolicy, ReplicaReader, object_database, volume_index};
+use crate::store::{DatabasePolicy, ReplicaReader, track_legacy_object, volume_index};
 use kvdb::sync::{Resolution, Resolver};
 use kvdb::{CommittedDelta, DeltaReceiver};
 use std::collections::BTreeSet;
@@ -80,27 +80,6 @@ impl Changes {
     }
 }
 
-fn validate_pending(
-    tx: &kvdb::WriteTxn<'_, OpfsStorage>,
-    policy: &DatabasePolicy,
-    objects: &BTreeSet<Id>,
-) -> crate::store::Result<()> {
-    match policy.database {
-        DatabaseId::Index => {
-            MetadataPolicy::validate_pending(tx, MetadataPolicy::MAX_MATERIALIZED_BYTES)
-        }
-        DatabaseId::Entry(_)
-            if matches!(
-                policy.entry.as_ref().map(|e| e.kind),
-                Some(crate::store::EntryType::ObjectDb)
-            ) =>
-        {
-            object_database::validate_pending(tx, objects)
-        }
-        _ => Ok(()),
-    }
-}
-
 pub(super) fn validate_snapshot(
     tx: &kvdb::WriteTxn<'_, OpfsStorage>,
     policy: &DatabasePolicy,
@@ -109,15 +88,7 @@ pub(super) fn validate_snapshot(
         DatabaseId::Index => {
             MetadataPolicy::validate_pending(tx, MetadataPolicy::MAX_MATERIALIZED_BYTES)
         }
-        DatabaseId::Entry(_)
-            if matches!(
-                policy.entry.as_ref().map(|e| e.kind),
-                Some(crate::store::EntryType::ObjectDb)
-            ) =>
-        {
-            object_database::validate_all(tx)
-        }
-        _ => Ok(()),
+        _ => policy.validate_legacy_objects(tx, None),
     }
 }
 
@@ -141,12 +112,8 @@ impl LiveFrame<'_> {
                 return Err(crate::store::Error::LimitExceeded);
             }
             ids.insert(id);
-        } else if let Some(id) = self.policy.validate_source(delta, None)? {
-            let mut ids = self.objects.borrow_mut();
-            if ids.len() == 64 && !ids.contains(&id) {
-                return Err(crate::store::Error::LimitExceeded);
-            }
-            ids.insert(id);
+        } else if let Some(object) = self.policy.validate_source(delta, None)? {
+            track_legacy_object(&mut self.objects.borrow_mut(), object)?;
         }
         Ok(())
     }
@@ -324,12 +291,12 @@ impl Host {
         if let Some(error) = rejected.borrow_mut().take() {
             return Err(map_error(error));
         }
-        validate_pending(
-            receiver.pending_transaction().map_err(map_error)?,
-            &policy,
-            &frame.objects.borrow(),
-        )
-        .map_err(map_error)?;
+        let tx = receiver.pending_transaction().map_err(map_error)?;
+        if policy.is_legacy_object() {
+            policy.validate_legacy_objects(tx, Some(&frame.objects.borrow())).map_err(map_error)?;
+        } else {
+            validate_snapshot(tx, &policy).map_err(map_error)?;
+        }
         let ids: Vec<_> = frame.entries.borrow().iter().copied().collect();
         let receiver = if let Some((entry, evidence)) = entry_scope.zip(evidence) {
             receiver

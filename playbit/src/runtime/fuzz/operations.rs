@@ -22,18 +22,8 @@ impl Host for FuzzHost {
     }
     fn supported_operations(&self) -> &[Opcode] {
         &[
-            Opcode::SchemaReadBegin,
-            Opcode::SchemaReadTake,
-            Opcode::SchemaEstablishBegin,
-            Opcode::SchemaEstablishTake,
-            Opcode::ObjectReadBegin,
-            Opcode::ObjectReadTake,
-            Opcode::ObjectEditBegin,
-            Opcode::ObjectEditTake,
-            Opcode::ObjectQueryBegin,
-            Opcode::ObjectQueryTake,
-            Opcode::ObjectCreateBegin,
-            Opcode::ObjectCreatePoll,
+            Opcode::EntryResolveBegin,
+            Opcode::EntryResolveTake,
             Opcode::FileCopyBegin,
             Opcode::FileCopyPoll,
             Opcode::FileReadBegin,
@@ -44,47 +34,11 @@ impl Host for FuzzHost {
             Opcode::FileSelectPoll,
         ]
     }
-    fn schema(&mut self, _: crate::runtime::host::EntryAddress) -> HostResult<Schema> {
-        Ok(Schema::default())
-    }
-    fn establish_schema(
-        &mut self,
-        _: crate::runtime::host::EntryAddress,
-        _: &Schema,
-    ) -> HostResult<()> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-    fn create_object(
-        &mut self,
-        _: crate::runtime::host::EntryAddress,
-        _: Id,
-        _: &[FieldChange],
-    ) -> HostResult<Id> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok([2; 16])
-    }
     fn begin_data(&mut self, _: u64, call: Arc<crate::runtime::host::DataCall>) -> HostResult<u64> {
         use crate::runtime::host::{DataOperation, DataResult};
         // Controlled memory-only completions, without a backend call or I/O.
         let result = match &call.operation {
-            DataOperation::Create { .. } => DataResult::Created([2; 16]),
-            DataOperation::SchemaRead { .. } => DataResult::Schema(Schema::default()),
-            DataOperation::SchemaEstablish { .. } => DataResult::SchemaEstablished,
-            DataOperation::Read { object_id, fields, .. } => DataResult::Object(ObjectRecord {
-                id: *object_id,
-                type_id: [2; 16],
-                fields: fields
-                    .iter()
-                    .map(|id| FieldChange { field_id: *id, values: None })
-                    .collect(),
-            }),
-            DataOperation::Edit { .. } => DataResult::Edited,
-            DataOperation::Query { projection, .. } => DataResult::Page(ObjectPage {
-                objects: vec![],
-                next: None,
-                records: projection.as_ref().map(|_| vec![]),
-            }),
+            DataOperation::ResolveEntry { .. } => DataResult::EntryResolved([2; 15]),
             DataOperation::FileRead { offset, .. } => {
                 DataResult::File(FileChunk { total_bytes: *offset, bytes: vec![] })
             }
@@ -117,45 +71,6 @@ impl Host for FuzzHost {
     }
     fn poll_file_selection(&mut self, _: u64) -> HostResult<Option<FileSelection>> {
         Ok(None)
-    }
-    fn read_object(
-        &mut self,
-        _: crate::runtime::host::EntryAddress,
-        object_id: Id,
-        fields: &[Id],
-    ) -> HostResult<ObjectRecord> {
-        Ok(ObjectRecord {
-            id: object_id,
-            type_id: [2; 16],
-            fields: fields.iter().map(|id| FieldChange { field_id: *id, values: None }).collect(),
-        })
-    }
-    fn read_authenticated_field(
-        &mut self,
-        _: crate::runtime::host::EntryAddress,
-        _: Id,
-        _: Id,
-    ) -> HostResult<Option<AuthenticatedFieldRead>> {
-        Ok(None)
-    }
-    fn edit_fields(
-        &mut self,
-        _: crate::runtime::host::EntryAddress,
-        _: Id,
-        _: &[FieldChange],
-    ) -> HostResult<()> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-    fn query_objects(
-        &mut self,
-        _: crate::runtime::host::EntryAddress,
-        _: Id,
-        _: Option<Id>,
-        _: u32,
-        projection: Option<&[Id]>,
-    ) -> HostResult<ObjectPage> {
-        Ok(ObjectPage { objects: Vec::new(), next: None, records: projection.map(|_| Vec::new()) })
     }
     fn read_file(
         &mut self,
@@ -205,17 +120,13 @@ fn state(calls: Arc<AtomicUsize>) -> State {
     let volume = state.volume_handle([1; 16]).expect("fixture root volume");
     let call = Arc::new(crate::runtime::host::DataCall {
         volume: [1; 16],
-        operation: crate::runtime::host::DataOperation::Create {
-            entry_id: [1; 15],
-            type_id: [2; 16],
-            fields: vec![],
-        },
+        operation: crate::runtime::host::DataOperation::ResolveEntry { name: "data".into() },
     });
     let bytes = call.retained_bytes().expect("bounded fixture");
     state.pending_data_bytes = bytes;
     state.work.active = Some(1);
     for pending in [
-        PendingOperation::Data { token: 1, volume, call, take: Opcode::ObjectCreatePoll, bytes },
+        PendingOperation::Data { token: 1, volume, call, take: Opcode::EntryResolveTake, bytes },
         PendingOperation::FileCopy { token: 2, destination_entry: [2; 15] },
         PendingOperation::FileSelection { token: 3 },
     ] {
@@ -276,8 +187,7 @@ struct Fixture {
 }
 fn output_layout(opcode: Opcode) -> Option<crate::runtime::linear_memory::record::Layout> {
     use crate::runtime::linear_memory::layout::{
-        authenticated as a, data as d, environment as e, files as f, operations as o, pending as p,
-        schema as s,
+        data as d, environment as e, files as f, operations as o, pending as p,
     };
     Some(match opcode {
         Opcode::AvailableVolumes => d::volumes::LAYOUT,
@@ -286,38 +196,26 @@ fn output_layout(opcode: Opcode) -> Option<crate::runtime::linear_memory::record
         Opcode::EventPoll => o::event::LAYOUT,
         Opcode::Identity => o::identity::LAYOUT,
         Opcode::SessionInfo => crate::runtime::linear_memory::layout::session::session_info::LAYOUT,
-        Opcode::ObjectReadTake => d::object::LAYOUT,
-        Opcode::ObjectQueryTake => d::page::LAYOUT,
-        Opcode::SchemaReadTake => s::schema::LAYOUT,
+        Opcode::EntryResolveTake => d::entry_handle::LAYOUT,
         Opcode::FileSelectPoll => p::selection::LAYOUT,
         Opcode::FileStatusTake => f::file_status::LAYOUT,
         Opcode::FileCloseTake => f::file_close_result::LAYOUT,
         Opcode::FileListNextTake => f::file_list_entry::LAYOUT,
-        Opcode::EntryResolveTake => d::entry_handle::LAYOUT,
-        Opcode::ObjectFieldReadAuthenticatedTake => a::field::LAYOUT,
         _ => return None,
     })
 }
 type Group = (usize, crate::runtime::linear_memory::record::Layout, u32);
 fn output_groups(opcode: Opcode) -> &'static [Group] {
-    use crate::runtime::linear_memory::layout::{data as d, environment as e, schema as s};
+    use crate::runtime::linear_memory::layout::{data as d, environment as e};
     match opcode {
         Opcode::AvailableVolumes => &[(16, d::volume::LAYOUT, 256), (32, d::range::LAYOUT, 16384)],
         Opcode::Capabilities => &[(8, d::range::LAYOUT, 256)],
         Opcode::StartupArguments => &[(8, e::argument::LAYOUT, 32)],
-        Opcode::ObjectReadTake => &[(24, d::field::LAYOUT, 256), (40, d::value::LAYOUT, 4096)],
-        Opcode::ObjectQueryTake => &[
-            (32, d::object_info::LAYOUT, 64),
-            (48, d::field::LAYOUT, 16384),
-            (64, d::value::LAYOUT, abi::MAX_PAGE_VALUES),
-        ],
-        Opcode::SchemaReadTake => &[(8, s::type_record::LAYOUT, 256), (24, s::field::LAYOUT, 4096)],
-        Opcode::ObjectFieldReadAuthenticatedTake => &[(12, d::value::LAYOUT, 4096)],
         _ => &[],
     }
 }
 fn cleared_output(input: &[u8], length: usize) -> HostResult<Vec<u8>> {
-    use crate::runtime::linear_memory::{Memory, layout::authenticated::metadata, output::Buffer};
+    use crate::runtime::linear_memory::{Memory, output::Buffer};
     let opcode = Opcode::from_raw(u32::from_le_bytes(input[..4].try_into().expect("opcode")))
         .ok_or(HostError::Unsupported)?;
     let layout = output_layout(opcode).ok_or(HostError::Unsupported)?;
@@ -339,11 +237,6 @@ fn cleared_output(input: &[u8], length: usize) -> HostResult<Vec<u8>> {
     let mut buffers = Vec::new();
     for &(offset, layout, limit) in output_groups(opcode) {
         buffers.push(Buffer::records(&mut memory, descriptor.sub(offset, 16), layout, limit)?);
-    }
-    if opcode == Opcode::ObjectFieldReadAuthenticatedTake {
-        let metadata =
-            memory.record(descriptor.u32(memory.data, 8), metadata::LAYOUT, false, None)?;
-        metadata.clear(memory.data);
     }
     descriptor.clear(memory.data);
     for buffer in buffers {

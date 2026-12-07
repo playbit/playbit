@@ -595,7 +595,7 @@ fn provider_item(
             *len_bytes
         }
         EntryKind::Directory {} => 0,
-        EntryKind::KvDb {} | EntryKind::ObjectDb { .. } => {
+        EntryKind::KvDb {} => {
             let reference = crate::store::DatabaseReference { volume, entry: entry.id }.to_string();
             content.update(reference.as_bytes());
             reference.len() as u64

@@ -6,7 +6,6 @@ use playbit::engine::{
 };
 mod bloblog;
 mod control;
-mod data;
 mod developer;
 mod digest;
 mod files;
@@ -104,9 +103,9 @@ fn run() -> Result<()> {
         let call = |_| Err("Template packaging cannot use the engine".into());
         let directory = std::env::current_dir()?;
         let value = if command == "build" {
-            developer::build_command(&args[1..], &directory, &call)?
+            developer::build_command(&args[1..], &directory, None, &call)?
         } else {
-            developer::bundle_command(&args[1..], &directory, &call)?
+            developer::bundle_command(&args[1..], &directory, None, &call)?
         };
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
@@ -138,15 +137,18 @@ fn run() -> Result<()> {
         playbit::diagnostic!("Playbit tracing unavailable: {error}");
     }
     let started = std::cell::Cell::new(false);
+    let incognito = command == "run" && args[1..].iter().any(|argument| argument == "--incognito");
     let call = |request: Request| {
         if !started.get() {
             playbit::engine::profile::initialize_selected(&profile, channel)?;
-            playbit::platform::failure::install_native(&profile);
-            playbit::platform::failure::startup(&profile);
+            if !incognito {
+                playbit::platform::failure::install_native(&profile);
+                playbit::platform::failure::startup(&profile);
+            }
             let executable = std::env::current_exe()?.canonicalize()?;
             let engine = playbit::engine::launch::executable_for(&executable)?;
             playbit::engine::launch::ensure(&profile, &engine)?;
-            if let Err(error) = playbit::trace::attach(&profile) {
+            if !incognito && let Err(error) = playbit::trace::attach(&profile) {
                 playbit::diagnostic!("Playbit trace attachment unavailable: {error}");
             }
             started.set(true);
@@ -187,15 +189,22 @@ fn run() -> Result<()> {
             &profile,
             &call,
         )?,
-        "build" => developer::build_command(&args[1..], &std::env::current_dir()?, &call)?,
-        "bundle" => developer::bundle_command(&args[1..], &std::env::current_dir()?, &call)?,
+        "build" => {
+            developer::build_command(&args[1..], &std::env::current_dir()?, Some(&profile), &call)?
+        }
+        "bundle" => {
+            developer::bundle_command(&args[1..], &std::env::current_dir()?, Some(&profile), &call)?
+        }
         "run" => {
             developer::run(&args[1..], &std::env::current_dir()?, &profile, &call, channel)?;
             return Ok(());
         }
-        "publish" => {
-            serde_json::to_value(developer::publish(&args[1..], &std::env::current_dir()?, &call)?)?
-        }
+        "publish" => serde_json::to_value(developer::publish(
+            &args[1..],
+            &std::env::current_dir()?,
+            &profile,
+            &call,
+        )?)?,
         "app" => match argument(&args, 1)? {
             "list" if args.len() == 2 => {
                 developer::list_apps(&call, &mut std::io::stdout().lock())?;
@@ -256,6 +265,19 @@ fn run() -> Result<()> {
                 };
                 serde_json::to_value(status.volumes)?
             }
+            "trash" if args.len() == 3 => {
+                let volume = Id::parse(&args[2]).map_err(usage_error)?;
+                let result = output(Request::TrashVolume { volume })?;
+                playbit::diagnostic!(
+                    "Restore with pb volume restore {volume} until collection. A running engine \
+                     can collect the volume after at least 30 days in trash."
+                );
+                result
+            }
+            "restore" if args.len() == 3 => {
+                let volume = Id::parse(&args[2]).map_err(usage_error)?;
+                output(Request::RestoreVolume { volume })?
+            }
             "label" if args.len() == 4 => {
                 let volume = Id::parse(&args[2]).map_err(usage_error)?;
                 playbit::store::validate_volume_label(&args[3]).map_err(usage_error)?;
@@ -278,7 +300,7 @@ fn run() -> Result<()> {
             }
             _ => {
                 return Err(usage_error(
-                    "expected pb volume create [--no-shared-key] [LABEL], list, label ID LABEL, or grant ID EMAIL r|rw",
+                    "expected pb volume create [--no-shared-key] [LABEL], list, trash VOLUME, restore VOLUME, label ID LABEL, or grant ID EMAIL r|rw",
                 ));
             }
         },
@@ -351,7 +373,6 @@ fn run() -> Result<()> {
             reason: argument(&args, 3)?.into(),
         })?,
         "status" => output(Request::Status)?,
-        "schema" | "object-create" | "objects" => data::run(&args, &call)?,
         "stop" | "frame" | "input" | "logs" | "screenshot" => {
             control::run(&args, &profile, &call, channel)?
         }
@@ -567,11 +588,4 @@ fn join(
         let _ = (profile, prepared, fresh, background, detach);
         Err("Independent GUI launch requires the macOS desktop composition".into())
     }
-}
-
-fn entry_address(args: &[String]) -> Result<playbit::store::volume_index::EntryAddress> {
-    Ok(playbit::store::volume_index::EntryAddress {
-        volume: Id::parse(argument(args, 1)?).map_err(usage_error)?,
-        entry: playbit::store::EntryId::parse(argument(args, 2)?).map_err(usage_error)?,
-    })
 }

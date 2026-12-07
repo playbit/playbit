@@ -356,6 +356,14 @@ impl LocalStore {
     ) -> Result<()> {
         let database = self.db(volume, DatabaseId::Index)?;
         let tx = database.begin_read()?;
+        Self::check_authority_marker_at(&tx, account, entry)
+    }
+
+    pub(super) fn check_authority_marker_at(
+        tx: &kvdb::ReadTxn<'_, RedbStorage>,
+        account: Id,
+        entry: Option<EntryId>,
+    ) -> Result<()> {
         let marker = tx.local_get(&barrier_key(account))?;
         let barrier = Barrier::decode(marker.as_deref())?;
         if let Some(entry) = entry {
@@ -404,6 +412,13 @@ impl LocalStore {
     pub(super) fn check_dependency_authority(&self, account: Id, volume: Id) -> Result<()> {
         let database = self.db(volume, DatabaseId::Index)?;
         let tx = database.begin_read()?;
+        Self::check_dependency_authority_at(&tx, account)
+    }
+
+    pub(super) fn check_dependency_authority_at(
+        tx: &kvdb::ReadTxn<'_, RedbStorage>,
+        account: Id,
+    ) -> Result<()> {
         let marker = tx.local_get(&barrier_key(account))?;
         let bytes = tx.local_get(&binding_key(account))?;
         let capture = capture_generation(bytes.as_deref())?;
@@ -418,7 +433,7 @@ impl LocalStore {
     /// Session control admission grants no catalog or entry data. A current
     /// authenticated selected capture qualifies its volume's control metadata.
     pub(crate) fn admit_binding(&self, access: &Access, volume: Id) -> Result<()> {
-        let operations = self.access_operations(access, volume)?;
+        let operations = self.lock_access_dependencies(access, volume, self.is_incognito())?;
         let _guards = operations.lock()?;
         if let Some(id) = &access.session_id
             && self.has_automatic_scopes(id)?
@@ -437,6 +452,9 @@ impl LocalStore {
                 .volume_id(crate::package::AutomaticVolumeRole::Root, None, None, None)
                 .map_err(Error::InvalidInput)?;
             if volume == default && session.root_volume == default {
+                if self.is_incognito() {
+                    self.check_incognito_binding(access, &session, None)?;
+                }
                 if session.shared_volume.is_some() && self.shared_session_initialized(id)? {
                     self.check_participant(session.replica_volume(), access.account)?;
                     self.check_dependency_authority(access.account, session.replica_volume())?;
@@ -444,6 +462,7 @@ impl LocalStore {
                 return Ok(());
             }
         }
+        self.incognito_permission(access, volume, None, Permission::Read)?;
         self.admit_access(access, &self.index(volume)?)?;
         self.check_dependency_authority(access.account, volume)?;
         if let Some(id) = &access.session_id {

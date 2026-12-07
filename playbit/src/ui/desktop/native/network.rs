@@ -51,7 +51,7 @@ pub(super) struct Prepared {
     pub services: Services,
     pub notifications: Notifications,
     pub blobs: BlobTransport,
-    pub launches: Vec<SessionLaunch>,
+    pub launches: Vec<(SessionLaunch, Arc<str>)>,
 }
 pub(super) struct Network {
     stop: Arc<Mutex<Option<Stop>>>,
@@ -128,6 +128,18 @@ impl Network {
                     let _ = send.send(Err("Account profile reset did not finish".into()));
                     return;
                 };
+                if launches.is_empty() || launches.len() > crate::engine::native::MAX_APPS {
+                    let _ = send
+                        .send(Err("A native host must launch between one and four apps".into()));
+                    return;
+                }
+                let launches = launches
+                    .into_iter()
+                    .map(|launch| {
+                        let session = connected.retain_native_session(&launch.session);
+                        (launch, session)
+                    })
+                    .collect();
                 let ready = Prepared {
                     services: connected.services.clone(),
                     notifications: connected.notifications(),

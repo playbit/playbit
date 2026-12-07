@@ -270,57 +270,37 @@ import base64
 vector = json.loads((Path(__file__).resolve().parent.parent / 'tests/fixtures/session-link-v1.json').read_text())
 client_record = json.loads((Path(__file__).resolve().parent.parent / 'tests/fixtures/client-record-v1.json').read_text())
 volume_record = bytes.fromhex(''.join(client_record['volume_hex_parts']))
-save('store_contract', 'client-record-volume', b'\7' + volume_record)
+save('store_contract', 'client-record-volume', b'\5' + volume_record)
 account_plaintext = json.loads((Path(__file__).resolve().parent.parent / 'tests/fixtures/account-plaintext-v1.json').read_text())
 for kind in ['personal', 'display', 'optional']:
-    save('store_contract', f'account-plaintext-{kind}', b'\7' + bytes.fromhex(account_plaintext[f'{kind}_hex']))
+    save('store_contract', f'account-plaintext-{kind}', b'\5' + bytes.fromhex(account_plaintext[f'{kind}_hex']))
 for flags in [0, 0x4000, 0x8000, 0xc000]:
     extension = struct.pack('<HI', 99 | flags, 3) + bytes([255, 1, 2])
-    save('store_contract', f'client-record-extension-{flags}', b'\7' + volume_record + extension)
+    save('store_contract', f'client-record-extension-{flags}', b'\5' + volume_record + extension)
 save('store_contract', 'invitation-valid', b'\0' + bytes.fromhex(vector['seed'])
      + base64.urlsafe_b64decode(vector['envelope'] + '=='))
 save('store_contract', 'session-code', b'\0' + vector['code'].encode())
 for length in [4095, 4096, 4097, 4098]:
     save('store_contract', f'envelope-{length}', b'\0' + base64.urlsafe_b64encode(bytes(length)).rstrip(b'='))
-def identity(byte):
-    return f'{byte:02x}' * 16
-schema = {'types': {identity(3): {'name': 'Record', 'deprecated': False, 'fields': {
-    identity(4): {'name': 'value', 'value_type': {'kind': 'text'}, 'repeated': False,
-                  'deprecated': False}}}}}
-save('store_contract', 'schema-add', b'\1' + json.dumps([{'types': {}}, schema]).encode())
-save('store_contract', 'schema-repeat', b'\1' + json.dumps([schema, schema]).encode())
 save('store_contract', 'acl', b'\1' + json.dumps({'grants': [{'subject': {'kind': 'public'},
      'permissions': ['read']}]}).encode())
-for kind, value in [('text', 'hello'), ('boolean', True), ('integer', 42), ('float', 1.25),
-                    ('bytes', [1, 2]), ('reference', {'volume_id': identity(1), 'database_id': '03' * 15,
-                                   'object_id': identity(5)}),
-                    ('file', {'volume_id': identity(1), 'entry_id': '04' * 15})]:
-    field = schema['types'][identity(3)]['fields'][identity(4)]
-    field['value_type'] = {'kind': kind}
-    if kind == 'reference':
-        field['value_type']['type_id'] = identity(3)
-    fields = {'object_id': identity(5), 'type_id': identity(3), 'fields': {}}
-    edit = {'object_id': identity(5), 'type_id': identity(3), 'field_id': identity(4),
-            'stamp': {'clock': 1, 'device_id': identity(2)},
-            'values': [{'kind': kind, 'value': value}]}
-    save('store_contract', 'field-' + kind, b'\2' + json.dumps([schema, fields, edit]).encode())
 clock = struct.pack('>Q', 1 << 32)
 entries = []
-for key in [f'field/{identity(5)}/{identity(4)}', f'object/{identity(5)}', f'object/{identity(6)}']:
+for key in ['first', 'second', 'third']:
     stored = b'\0\0' + clock + b'value'
     key = key.encode()
     entries.append(struct.pack('<HI', len(key), len(stored)) + key + stored)
 payload = b''.join(entries)
 header = struct.pack('<IHHHBB', 32 + len(payload), 6, 0, 1, 16, 0) + bytes(8) + clock + u32(len(entries))
-save('store_contract', 'delta-projection', b'\3' + header + payload)
-save('store_contract', 'delta-oversized', b'\3' + bytes(65537))
+save('store_contract', 'delta-projection', b'\2' + header + payload)
+save('store_contract', 'delta-oversized', b'\2' + bytes(65537))
 for length in [0, 1, 1024, 65504]:
-    save('store_contract', f'blob-{length}', b'\4' + bytes(range(32)) + bytes(length))
+    save('store_contract', f'blob-{length}', b'\3' + bytes(range(32)) + bytes(length))
 
 # Keep initialization seeds aligned with the shipped named-database template.
 initializers = json.loads((Path(__file__).resolve().parents[2] /
-                           'guests/todo/playbit-volumes.json').read_bytes())
-save('store_contract', 'root-initialization', b'\5' +
+                           'guests/scorekeeper/playbit-volumes.json').read_bytes())
+save('store_contract', 'root-initialization', b'\4' +
      json.dumps(initializers['session'], separators=(',', ':')).encode())
 
 # Source manifests and canonical bundle headers; payloads remain bounded.
@@ -353,54 +333,36 @@ for count in [0, 1, 1024, 1025]:
 save('package_contract', 'construct', b'\2\3Appicon bytes')
 
 # Declared app names, stage ownership and generated-identifier boundaries.
-schematic = tomllib.loads((Path(__file__).resolve().parents[2] / 'guests/todo/playbit.toml').read_text())['trace']
-save('package_contract', 'schematic-todo', b'\3' + json.dumps(schematic).encode())
+schematic = tomllib.loads((Path(__file__).resolve().parents[1] /
+                          'tests/fixtures/trace-app/playbit.toml').read_text())['trace']
+save('package_contract', 'schematic', b'\3' + json.dumps(schematic).encode())
 for count in [0, 256, 257]:
     value = {'version': 1, 'names': [{'name': f'n{n}', 'kind': 'mark', 'plane': 'data',
         'description': ''} for n in range(count)], 'boxes': []}
     save('package_contract', f'schematic-{count}', b'\3' + json.dumps(value).encode())
-for name in ['', 'a' * 48, 'a' * 49, 'todo_turn', '\";panic!();']:
+for name in ['', 'a' * 48, 'a' * 49, schematic['names'][0]['name'], '\";panic!();']:
     value = json.loads(json.dumps(schematic))
     value['names'][1]['name'] = name
     save('package_contract', f'schematic-name-{len(name)}', b'\3' + json.dumps(value).encode())
 
-# Scalar wasm32 C records: six selector words followed by untrusted memory.
-for kind in range(1, 8):
+# Blob arrays and volume metadata exercise nested input and disjoint output spans.
+for output in [0, 512, 32, 128]:
     memory = bytearray(1024)
-    abi_record(memory, 32, 40)
-    memory[40:56] = bytes([7]) * 16
-    struct.pack_into('<IIII', memory, 56, 128, 1, 80, 1)
-    abi_record(memory, 128, 80)
-    struct.pack_into('<I', memory, 136, kind)
-    if kind in (1, 5):
-        struct.pack_into('<I', memory, 140, 3)
-        struct.pack_into('<I', memory, 200, 256)
-        memory[256:259] = b'abc'
-    for output in [0, 512, 32, 128, 256]:
-        selectors = struct.pack('<6I', 32, 1, 40, output, int(output != 0), 1000000)
-        save('wasm32_memory', f'value-{kind}-output-{output}', selectors + memory)
-
-for field_data, value_data, byte_data in [(256,512,768),(32,512,768),(256,256,768),(256,512,512),(0,512,768)]:
+    abi_record(memory, 32, 16)
+    struct.pack_into('<II', memory, 40, 128, 3)
+    memory[128:131] = b'abc'
+    selectors = struct.pack('<6I', 32, 1, 16, output, int(output != 0), 1000000)
+    save('wasm32_memory', f'blob-output-{output}', selectors + memory)
+for volumes, tags, text in [(256,512,768),(32,512,768),(256,256,768),(256,512,512),(0,512,768)]:
     memory = bytearray(1024)
-    abi_record(memory, 32, 68)
-    buffer(memory, 56, field_data, 1, 40)
-    buffer(memory, 72, value_data, 1, 80)
-    buffer(memory, 88, byte_data, 1)
-    save('wasm32_memory', f'outputs-{field_data}-{value_data}-{byte_data}',
-         struct.pack('<6I',32,1,40,0,0,1000000) + memory)
-
-for kind in range(1, 8):
-    memory = bytearray(1024)
-    abi_record(memory, 32, 48)
-    memory[40:56] = bytes([8]) * 16
-    struct.pack_into('<6I', memory, 56, 512, 4, 128, 1, 56, 0)
-    abi_record(memory, 128, 56)
-    memory[136:152] = bytes([7]) * 16
-    struct.pack_into('<4I', memory, 152, 516, 4, kind, 3)
-    if kind == 6:
-        memory[168:184] = bytes([8]) * 16
-    memory[512:520] = b'Itemdone'
-    save('wasm32_memory', f'schema-kind-{kind}', struct.pack('<6I',32,1,48,0,0,1000000) + memory)
+    abi_record(memory, 32, 64)
+    abi_record(memory, 256, 88)
+    abi_record(memory, 512, 16)
+    buffer(memory, 48, volumes, 1, 88)
+    buffer(memory, 64, tags, 1, 16)
+    buffer(memory, 80, text, 1)
+    save('wasm32_memory', f'volumes-{volumes}-{tags}-{text}',
+         struct.pack('<6I',32,1,16,0,0,1000000) + memory)
 
 # Local IPC mutation selectors. The Rust target constructs valid archives with
 # the current production serializer; Python does not duplicate rkyv layouts.

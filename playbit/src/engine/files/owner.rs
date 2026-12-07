@@ -59,6 +59,8 @@ impl Owner {
         let private = Arc::new(PrivateObjects::default());
         #[cfg(all(feature = "wasm-runtime", feature = "local-store"))]
         super::super::compiled_cache::protect(&profile, &private)?;
+        #[cfg(all(not(target_os = "ios"), feature = "process"))]
+        private.protect(Arc::new(super::super::incognito::directory(&profile)?))?;
         let state = Arc::new(Mutex::new(State {
             executor,
             wakes: BTreeMap::new(),

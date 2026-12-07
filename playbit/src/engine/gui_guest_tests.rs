@@ -70,13 +70,13 @@ fn native_host_supports_scorekeepers_full_automatic_volume_requirement() {
 }
 
 #[test]
-fn signed_todo_with_session_volume_requirement_runs_in_process_host() {
+fn signed_shared_note_with_session_volume_requirement_runs_in_process_host() {
     use crate::package::{AutomaticVolumeRole as Role, Manifest};
     use crate::store::{BuildSelector, SessionCreation};
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../guests/todo");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../guests/shared-note");
     let package = Manifest::read(&source)
         .unwrap()
-        .bundle(&source, playbit_test_fixtures::Guest::Todo.wasm().to_vec())
+        .bundle(&source, playbit_test_fixtures::Guest::SharedNote.wasm().to_vec())
         .unwrap();
     assert!(
         package
@@ -119,12 +119,12 @@ fn signed_todo_with_session_volume_requirement_runs_in_process_host() {
         )
         .unwrap()
     else {
-        panic!("TODO reservation")
+        panic!("Shared Note reservation")
     };
     let Reply::InstanceAdmission(admission) =
         engine.dispatch_instance(Request::InstanceClaim { instance: instance.id }, &peer).unwrap()
     else {
-        panic!("TODO admission")
+        panic!("Shared Note admission")
     };
     let listener =
         std::os::unix::net::UnixListener::bind(directory.path().join(crate::paths::ENGINE_SOCKET))
@@ -144,7 +144,7 @@ fn signed_todo_with_session_volume_requirement_runs_in_process_host() {
     drop(guest);
     let deadline = Instant::now() + Duration::from_secs(10);
     while drain.files_executing() {
-        assert!(Instant::now() < deadline, "TODO File roots retire");
+        assert!(Instant::now() < deadline, "Shared Note File roots retire");
         queue.run_until(&mut engine, Some(deadline)).unwrap();
     }
 }
@@ -326,9 +326,138 @@ fn bare_legacy_root_browser_keeps_the_granted_session_for_data_operations() {
     assert_eq!(guest.kv_read(&authorized, address, b"score", 0, 8, None).unwrap().bytes, b"store");
 }
 
+fn claim_recipient(engine: &mut Engine, session: &str, peer: &UnixStream) -> Admission {
+    let Reply::Instance(instance) = engine
+        .dispatch_instance(
+            Request::InstanceReserve {
+                request: Id::generate().unwrap(),
+                incarnation: engine.session_instances.incarnation(),
+                session: session.into(),
+                extra_volumes: Box::default(),
+                host_mounts: Box::default(),
+                restore_host_mounts: false,
+            },
+            peer,
+        )
+        .unwrap()
+    else {
+        panic!("recipient reservation")
+    };
+    let Reply::InstanceAdmission(admission) =
+        engine.dispatch_instance(Request::InstanceClaim { instance: instance.id }, peer).unwrap()
+    else {
+        panic!("recipient admission")
+    };
+    admission
+}
+
+#[test]
+fn world_invitee_local_session_saves_shared_doc_snapshot() {
+    use crate::package::{AutomaticVolumeRole as Role, Package, VolumeInitializers};
+    use crate::store::{Access, LocalStore};
+
+    let package = Package::create(
+        "world-list".into(),
+        "World List".into(),
+        playbit_test_fixtures::Guest::WorldList.wasm().to_vec(),
+        Default::default(),
+        &VolumeInitializers::from_json(playbit_test_fixtures::WORLD_LIST_VOLUMES).unwrap(),
+    )
+    .unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let owner = LocalStore::open(owner_dir.path()).unwrap();
+    let package = crate::package::signature::testing::signed(&owner, package).unwrap();
+    let bundle = owner_dir.path().join("list.pbapp");
+    std::fs::write(&bundle, package.to_bytes().unwrap()).unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(directory.path()).unwrap();
+    let session = crate::engine::developer::create_session(
+        &owner,
+        &engine.runtime,
+        owner_dir.path(),
+        &bundle,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(session.shared_volume, None);
+    let world = owner.open_automatic_volume(&session.id, Role::Root).unwrap().id;
+    let creator_local = owner.open_automatic_volume(&session.id, Role::LocalSession).unwrap().id;
+    let store = engine.services.store.clone();
+    let now = crate::store::now_unix_secs();
+    let status = owner.package_publisher_status(&package, now).unwrap();
+    store.cache_publisher_status(status.claims.issuer, &status.to_bytes(), now).unwrap();
+    let builds = directory.path().join(crate::paths::BUILDS);
+    std::fs::create_dir_all(&builds).unwrap();
+    std::fs::copy(&bundle, builds.join(&session.resolved_build_id)).unwrap();
+    store
+        .import_invitation_link(
+            &owner.invitation(&session.id, engine.channel()).unwrap(),
+            &owner.session_envelope(&session.id).unwrap(),
+            engine.channel(),
+        )
+        .unwrap();
+    let access =
+        Access::session_version(store.account().id, &session.id, &session.resolved_build_id);
+    receive_test_volume(&owner, &store, directory.path(), world, &access);
+    let (peer, _client) = UnixStream::pair().unwrap();
+    let admission = claim_recipient(&mut engine, &session.id, &peer);
+    let roles: Vec<_> = admission.volumes.iter().filter(|v| v.role != 0).collect();
+    let [local] = roles.as_slice() else { panic!("one private scope for the World invitee") };
+    assert_eq!(local.role, Role::LocalSession as u32);
+    let local = Id::from_bytes(local.id);
+    assert_ne!(local, creator_local);
+    assert!(matches!(store.volume(local), Err(crate::store::Error::NotFound(_))));
+
+    let listener =
+        std::os::unix::net::UnixListener::bind(directory.path().join(crate::paths::ENGINE_SOCKET))
+            .unwrap();
+    let mut queue = crate::engine::admission::AdmissionQueue::new(listener, &engine).unwrap();
+    let mut guest = create_serviced(
+        directory.path(),
+        admission,
+        package,
+        Arc::new(|| {}),
+        &mut queue,
+        &mut engine,
+    );
+    guest.pump().unwrap();
+    let submit =
+        Event { object_id: 0, kind: EventKind::Submit, target: 1, data: b"Buy milk".to_vec() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut submitted = false;
+    loop {
+        if !submitted
+            && guest
+                .scene()
+                .is_some_and(|view| crate::runtime::syscall::validate_input(view, &submit).is_ok())
+        {
+            guest.input(submit.clone()).unwrap();
+            submitted = true;
+        }
+        if guest.ready(Instant::now()) {
+            guest.pump().unwrap();
+        }
+        if submitted && let Ok(entry) = store.file_entry(&access, local, None, "list.snapshot") {
+            assert!(!store.read_blob_entry(&access, local, entry.id).unwrap().is_empty());
+            assert!(format!("{:?}", guest.scene()).contains("Buy milk"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "snapshot was never saved: {:?}", guest.scene());
+        queue.run_until(&mut engine, Some(Instant::now() + Duration::from_millis(10))).unwrap();
+    }
+    assert!(!store.replication_supported(local).unwrap());
+    store.record_session_denial(&session, "Removed").unwrap();
+    assert!(matches!(
+        store.file_entry(&access, local, None, "list.snapshot"),
+        Err(crate::store::Error::AccessDenied(_))
+    ));
+}
+
 #[test]
 fn read_only_shared_recipient_starts_without_world_file_backing() {
-    // A real TODO guest must start from a second account's Shared read grant.
+    // A real Shared Note guest must start from a second account's Shared read grant.
     // Root aliases stay lazy, while actual File use retains its data authority.
     use crate::engine::file_service;
     use crate::package::{AutomaticVolumeRole as Role, Manifest};
@@ -368,10 +497,10 @@ fn read_only_shared_recipient_starts_without_world_file_backing() {
     }
     let owner_directory = tempfile::tempdir().unwrap();
     let owner = LocalStore::open(owner_directory.path()).unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../guests/todo");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../guests/shared-note");
     let package = Manifest::read(&source)
         .unwrap()
-        .bundle(&source, playbit_test_fixtures::Guest::Todo.wasm().to_vec())
+        .bundle(&source, playbit_test_fixtures::Guest::SharedNote.wasm().to_vec())
         .unwrap();
     let package = crate::package::signature::testing::signed(&owner, package).unwrap();
     let app = package.identity().unwrap().clone();
@@ -480,27 +609,7 @@ fn read_only_shared_recipient_starts_without_world_file_backing() {
     std::fs::write(builds.join(&build), package.to_bytes().unwrap()).unwrap();
     assert!(store.volume(root).is_err());
     let (peer, _client) = UnixStream::pair().unwrap();
-    let Reply::Instance(instance) = engine
-        .dispatch_instance(
-            Request::InstanceReserve {
-                request: Id::generate().unwrap(),
-                incarnation: engine.session_instances.incarnation(),
-                session: session.id.clone(),
-                extra_volumes: Box::default(),
-                host_mounts: Box::default(),
-                restore_host_mounts: false,
-            },
-            &peer,
-        )
-        .unwrap()
-    else {
-        panic!("recipient reservation")
-    };
-    let Reply::InstanceAdmission(admission) =
-        engine.dispatch_instance(Request::InstanceClaim { instance: instance.id }, &peer).unwrap()
-    else {
-        panic!("recipient admission")
-    };
+    let admission = claim_recipient(&mut engine, &session.id, &peer);
     let context = admission.context;
     let listener =
         std::os::unix::net::UnixListener::bind(directory.path().join(crate::paths::ENGINE_SOCKET))
@@ -516,7 +625,9 @@ fn read_only_shared_recipient_starts_without_world_file_backing() {
     );
     guest.pump().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !format!("{:?}", guest.scene()).contains("Try Playbit offline") {
+    while !format!("{:?}", guest.scene()).contains("0 bytes · Shared file")
+        || format!("{:?}", guest.scene()).contains("Loading note")
+    {
         assert!(Instant::now() < deadline, "recipient must display existing Shared data");
         queue.run_until(&mut engine, Some(Instant::now() + Duration::from_millis(10))).unwrap();
         if guest.ready(Instant::now()) {
@@ -931,7 +1042,7 @@ fn selected_build_reconstruction(
     let (peer, _client) = UnixStream::pair().unwrap();
     let call = crate::runtime::host::DataCall {
         volume: *prior.instance.root.as_bytes(),
-        operation: crate::runtime::host::DataOperation::SchemaRead { entry_id: [5; 15] },
+        operation: crate::runtime::host::DataOperation::ResolveEntry { name: "data".into() },
     };
     let ticket = engine.begin_service(prior.context, 1, 0, call.clone(), &peer).unwrap();
     engine.maintain_service().unwrap();
@@ -1032,7 +1143,7 @@ fn reconstruction_keeps_ownership_until_accepted_service_work_is_terminal() {
             0,
             DataCall {
                 volume: *prior.instance.root.as_bytes(),
-                operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+                operation: DataOperation::ResolveEntry { name: "data".into() },
             },
             &peer,
         )
@@ -1082,7 +1193,7 @@ fn reconstruction_keeps_ownership_until_accepted_service_work_is_terminal() {
             0,
             DataCall {
                 volume: *prior.instance.root.as_bytes(),
-                operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+                operation: DataOperation::ResolveEntry { name: "data".into() },
             },
             &peer,
         )
@@ -1094,7 +1205,7 @@ fn reconstruction_keeps_ownership_until_accepted_service_work_is_terminal() {
             0,
             DataCall {
                 volume: *prior.instance.root.as_bytes(),
-                operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+                operation: DataOperation::ResolveEntry { name: "data".into() },
             },
             &peer
         ),
@@ -1129,8 +1240,7 @@ fn fixture_package_access(
 ) -> (tempfile::TempDir, Engine, Admission, Package) {
     let directory = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(directory.path()).unwrap();
-    let root =
-        crate::engine::tests::object_volume(&engine.services.store, "GUI owner fixture", false);
+    let root = crate::engine::tests::kv_volume(&engine.services.store, "GUI owner fixture", false);
     let package =
         crate::package::signature::testing::signed(&engine.services.store, package).unwrap();
     let session = engine.create_session(package.clone(), root.id).unwrap();
@@ -1326,7 +1436,7 @@ fn idle_owner_is_ready_to_report_event_stream_failure_without_input() {
 
 #[test]
 fn local_guest_yields_and_receives_a_real_engine_syscall_completion() {
-    // Independent scalar Wasm consumer: begin an empty-root schema read, yield,
+    // Independent scalar Wasm consumer: resolve an entry in the root volume, yield,
     // drain its ready event and consume the retained snapshot on a later turn.
     let wasm = wat::parse_str(
         r#"(module
@@ -1335,7 +1445,7 @@ fn local_guest_yields_and_receives_a_real_engine_syscall_completion() {
         (memory (export "memory") 1)
         (global $stage (mut i32) (i32.const 0))
         (global $pending (mut i64) (i64.const 0))
-        (data (i32.const 528) "\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05")
+        (data (i32.const 528) "data")
         (data (i32.const 4096) "began")
         (data (i32.const 4112) "completed")
         (func $drain
@@ -1368,11 +1478,8 @@ fn local_guest_yields_and_receives_a_real_engine_syscall_completion() {
                     (i64.const 0)) (i64.const 0)) (then unreachable))
                 (if (i32.eqz (i32.and (i32.load (i32.const 1588)) (i32.const 1)))
                     (then unreachable))
-                (i32.store (i32.const 512) (i32.const 32))
-                (i64.store (i32.const 520) (i64.load (i32.const 1544)))
-                (global.set $pending (call $sys (i32.const 258)
-                    (i64.const 512)
-                    (i64.const 0) (i64.const 0) (i64.const 0)
+                (global.set $pending (call $sys (i32.const 262) (i64.load (i32.const 1544))
+                    (i64.const 528) (i64.const 4) (i64.const 0)
                     (i64.const 0) (i64.const 0)))
                 (if (i64.le_s (global.get $pending) (i64.const 0)) (then unreachable))
                 (global.set $stage (i32.const 1))
@@ -1380,10 +1487,8 @@ fn local_guest_yields_and_receives_a_real_engine_syscall_completion() {
                     (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)))
                 return))
             (if (i32.eq (global.get $stage) (i32.const 1)) (then
-                (i32.store (i32.const 256) (i32.const 52))
-                (i32.store (i32.const 276) (i32.const 48))
-                (i32.store (i32.const 292) (i32.const 56))
-                (local.set $status (call $sys (i32.const 259)
+                (i32.store (i32.const 256) (i32.const 32))
+                (local.set $status (call $sys (i32.const 263)
                     (global.get $pending) (i64.const 256)
                     (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)))
                 (if (i64.eq (local.get $status) (i64.const -6)) (then return))
@@ -1474,7 +1579,7 @@ fn claim_binding_and_exact_package_are_required_before_guest_execution() {
     wrong_instance.context.instance = Id::generate().unwrap();
     assert!(construct(directory.path(), wrong_instance, package.clone(), Arc::new(|| {})).is_err());
     let mut wrong_reference = admission.clone();
-    wrong_reference.session_reference = crate::store::SessionReference::new([9; 16]).unwrap();
+    wrong_reference.session_reference = Some(crate::store::SessionReference::new([9; 16]).unwrap());
     assert!(
         construct(directory.path(), wrong_reference, package.clone(), Arc::new(|| {})).is_err()
     );
@@ -1517,7 +1622,7 @@ fn consumed_readiness_without_consuming_result_reports_failed_drain() {
         (memory (export "memory") 1)
         (global $began (mut i32) (i32.const 0))
         (global $pending (mut i64) (i64.const 0))
-        (data (i32.const 528) "\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05")
+        (data (i32.const 528) "data")
         (func (export "pb_main")
             (i32.store (i32.const 1024) (i32.const 24))
             (i32.store (i32.const 1028) (i32.const 0))
@@ -1544,10 +1649,8 @@ fn consumed_readiness_without_consuming_result_reports_failed_drain() {
                     (i64.const 0)) (i64.const 0)) (then unreachable))
                 (if (i32.eqz (i32.and (i32.load (i32.const 1588)) (i32.const 1)))
                     (then unreachable))
-                (i32.store (i32.const 512) (i32.const 32))
-                (i64.store (i32.const 520) (i64.load (i32.const 1544)))
-                (global.set $pending (call $sys (i32.const 258) (i64.const 512)
-                    (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)))
+                (global.set $pending (call $sys (i32.const 262) (i64.load (i32.const 1544))
+                    (i64.const 528) (i64.const 4) (i64.const 0) (i64.const 0) (i64.const 0)))
                 (if (i64.le_s (global.get $pending) (i64.const 0)) (then unreachable))
                 (global.set $began (i32.const 1))))))"#,
     )

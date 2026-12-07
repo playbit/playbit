@@ -8,8 +8,6 @@ use crate::runtime::{ExecutionBackend, managed::ManagedGuest};
 use std::sync::{Arc, Mutex};
 
 const ROOT: Id = [1; 16];
-const TYPE: Id = [2; 16];
-const FIELD: Id = [3; 16];
 const TOKEN: u64 = 91;
 const SELECTED: FileSelection =
     FileSelection { address: EntryAddress { volume_id: ROOT, entry_id: [5; 15] } };
@@ -19,7 +17,6 @@ struct Records {
     begins: Vec<u64>,
     polls: Vec<u64>,
     results: BTreeMap<u64, HostResult<Option<FileSelection>>>,
-    creations: u64,
     copies: u64,
     other_polls: usize,
     begin_error: Option<HostError>,
@@ -30,8 +27,6 @@ impl Host for SelectionHost {
         &[
             Opcode::FileSelectBegin,
             Opcode::FileSelectPoll,
-            Opcode::ObjectCreateBegin,
-            Opcode::ObjectCreatePoll,
             Opcode::FileCopyBegin,
             Opcode::FileCopyPoll,
         ]
@@ -50,39 +45,11 @@ impl Host for SelectionHost {
         records.polls.push(token);
         records.results.get(&token).copied().unwrap_or(Err(HostError::WouldBlock))
     }
-    fn begin_data(
-        &mut self,
-        _generation: u64,
-        call: std::sync::Arc<crate::runtime::host::DataCall>,
-    ) -> HostResult<u64> {
-        let crate::runtime::host::DataOperation::Create { type_id, fields, .. } = &call.operation
-        else {
-            return Err(HostError::Unsupported);
-        };
-        let _ = call.volume;
-        let _ = type_id;
-        let _ = fields;
-
-        let mut records = self.0.lock().unwrap();
-        let token = TOKEN + records.creations;
-        records.creations += 1;
-        Ok(token)
-    }
     fn begin_file_copy(&mut self, _: u64, _: FileCopyRequest) -> HostResult<u64> {
         let mut records = self.0.lock().unwrap();
         let token = TOKEN + records.copies;
         records.copies += 1;
         Ok(token)
-    }
-    fn peek_data(
-        &mut self,
-        _: u64,
-    ) -> HostResult<std::sync::Arc<crate::runtime::host::DataResult>> {
-        let result: HostResult<[u8; 16]> = {
-            self.0.lock().unwrap().other_polls += 1;
-            Err(HostError::WouldBlock)
-        };
-        result.map(|id| std::sync::Arc::new(crate::runtime::host::DataResult::Created(id)))
     }
     fn poll_file_copy(&mut self, _: u64) -> HostResult<[u8; 15]> {
         self.0.lock().unwrap().other_polls += 1;
@@ -142,8 +109,6 @@ fn guest(backend: ExecutionBackend) -> (GuestInstance, Arc<Mutex<Records>>) {
     (guest, records)
 }
 fn begin_status(guest: &mut GuestInstance) -> i32 {
-    write(guest, 4096, &TYPE);
-    write(guest, 4112, &FIELD);
     write(guest, 4200, &[0xa5; 16]);
     let status = call(guest, "begin", 4200u32);
     if status < 0 {
@@ -312,90 +277,6 @@ fn selection_rechecks_mounts_and_rejects_bad_host_bindings_without_reference_lea
 }
 
 #[test]
-fn all_three_operation_kinds_share_bounds_but_never_handles_or_notifications() {
-    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let (mut guest, records) = guest(backend);
-        let volume = guest.volume_handle(ROOT).unwrap();
-        let (_entry, _stale_entry) = super::test_support::entry_pointers(&mut guest, volume);
-        let mut copy = Vec::new();
-        for entry_id in [[4; 15], [5; 15]] {
-            copy.extend(32u32.to_le_bytes());
-            copy.extend(0u32.to_le_bytes());
-            copy.extend(volume.slot.to_le_bytes());
-            copy.extend(volume.generation.to_le_bytes());
-            copy.extend(entry_id);
-            copy.push(0);
-        }
-        write(&mut guest, 6000, &copy);
-        let polls = ["poll", "create_poll", "copy_poll"];
-        let handles: Vec<_> = (0..64)
-            .map(|index| {
-                let status = match index % 3 {
-                    0 => begin_status(&mut guest),
-                    1 => call(&mut guest, "create_begin", (_entry, 4096u32, 4200u32)),
-                    2 => call(&mut guest, "copy_begin", (6000u32, 6032u32, 4200u32)),
-                    _ => unreachable!(),
-                };
-                assert_eq!(status, 0);
-                operation_handle(&mut guest, 4200)
-            })
-            .collect();
-        assert_eq!(begin_status(&mut guest), HostError::LimitExceeded as i32);
-        {
-            let records = records.lock().unwrap();
-            assert_eq!(records.begins.len() as u64 + records.creations + records.copies, 64);
-        }
-        write(&mut guest, 4304, &selection_bytes(0xa5, 0));
-        for (index, handle) in handles.iter().take(3).enumerate() {
-            for (other, name) in polls.iter().enumerate() {
-                if other != index {
-                    assert_eq!(
-                        call(
-                            &mut guest,
-                            name,
-                            (u64::from(handle.generation), handle.slot, 4304u32)
-                        ),
-                        HostError::StaleHandle as i32
-                    );
-                }
-            }
-        }
-        assert_eq!(records.lock().unwrap().other_polls, 0);
-        assert!(records.lock().unwrap().polls.is_empty());
-        let generation = guest.generation();
-        guest.notify_file_selection(generation, TOKEN).unwrap();
-        guest.notify_creation(generation, TOKEN).unwrap();
-        guest.notify_file_copy(generation, TOKEN).unwrap();
-        let ready: Vec<_> = guest
-            .store
-            .data()
-            .app
-            .events
-            .iter()
-            .skip(1)
-            .map(|queued| {
-                let event = &queued.event;
-                (event.kind, Reader::new(&event.data).unwrap().operation_handle().unwrap().slot)
-            })
-            .collect();
-        assert_eq!(
-            ready,
-            [
-                (EventKind::FileSelectionReady, handles[0].slot),
-                (EventKind::ObjectCreationReady, handles[1].slot),
-                (EventKind::FileCopyReady, handles[2].slot)
-            ]
-        );
-        records.lock().unwrap().results.insert(TOKEN, Ok(None));
-        assert_eq!(poll(&mut guest, handles[0]).0, 0);
-        let next = begin(&mut guest);
-        assert_eq!(next.slot, handles[0].slot);
-        assert_ne!(next.generation, handles[0].generation);
-        assert_eq!(poll(&mut guest, handles[0]).0, HostError::StaleHandle as i32);
-    }
-}
-
-#[test]
 fn selection_queue_pressure_and_stale_forged_or_wrong_kind_callbacks_are_safe() {
     for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
         let (mut guest, _) = guest(backend);
@@ -412,7 +293,7 @@ fn selection_queue_pressure_and_stale_forged_or_wrong_kind_callbacks_are_safe() 
         }
         assert_eq!(guest.notify_file_selection(generation + 1, TOKEN), Err(HostError::StaleHandle));
         assert_eq!(guest.notify_file_selection(generation, TOKEN + 1), Err(HostError::StaleHandle));
-        assert_eq!(guest.notify_creation(generation, TOKEN), Err(HostError::StaleHandle));
+        assert_eq!(guest.notify_file_copy(generation, TOKEN), Err(HostError::StaleHandle));
         assert_eq!(guest.notify_file_copy(generation, TOKEN), Err(HostError::StaleHandle));
         assert_eq!(
             guest.queue_event(
@@ -472,7 +353,7 @@ fn replacement_cannot_receive_old_native_selection_even_with_reused_host_token()
         assert_eq!(managed.context().volumes, context().volumes);
         assert_eq!(managed.notify_file_selection(generation, TOKEN), Err(HostError::StaleHandle));
         assert_eq!(
-            managed.notify_creation(managed.generation(), TOKEN),
+            managed.notify_file_copy(managed.generation(), TOKEN),
             Err(HostError::StaleHandle)
         );
         replacement.lock().unwrap().results.insert(TOKEN, Ok(Some(SELECTED)));

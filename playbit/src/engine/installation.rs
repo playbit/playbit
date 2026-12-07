@@ -378,9 +378,9 @@ fn client_lease_at(executable: &Path, home: &Path) -> Result<Option<Lease>> {
     installation.lease().map(Some)
 }
 
-/// Older apps created ~/.playbit with ordinary directory permissions. Tighten
-/// read/search access only when the owner already has exclusive write access.
-fn repair_legacy_profile(path: &Path) -> Result<()> {
+/// Tighten an existing default profile's read/search permissions only when its
+/// owner already has exclusive write access and the literal path is a directory.
+pub(super) fn repair_legacy_profile(path: &Path) -> Result<()> {
     let directory = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

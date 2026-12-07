@@ -2,33 +2,32 @@
 # Explicit Phase 1 fixtures; normal app builds contain no starter or seed entry point.
 set -eu
 cd "$(dirname "$0")/../../.."
-mode=${1:?Usage: qualify.sh simulator|device corrupt-store|todo|shared-note|todo-profile|todo-account|todo-session-editing|todo-sessions|todo-new-session|todo-sign-in|todo-controls|todo-surface|todo-consent|todo-consent-details|todo-consent-pending|todo-logs|todo-logs-failure|todo-text|todo-invitation|todo-invitation-entry|todo-invitation-cancel|ui-gallery|micro-kart|micro-kart-invalid-scene}
-app=${2:?Usage: qualify.sh simulator|device corrupt-store|todo|shared-note|todo-profile|todo-account|todo-session-editing|todo-sessions|todo-new-session|todo-sign-in|todo-controls|todo-surface|todo-consent|todo-consent-details|todo-consent-pending|todo-logs|todo-logs-failure|todo-text|todo-invitation|todo-invitation-entry|todo-invitation-cancel|ui-gallery|micro-kart|micro-kart-invalid-scene}
+mode=${1:?Usage: qualify.sh simulator|device corrupt-store|shared-note|note-profile|note-account|note-session-editing|note-sessions|note-new-session|note-sign-in|note-controls|note-surface|note-consent|note-consent-details|note-consent-pending|note-logs|note-logs-failure|list-text|note-invitation|note-invitation-entry|note-invitation-cancel|ui-gallery|micro-kart|micro-kart-invalid-scene}
+app=${2:?Usage: qualify.sh simulator|device corrupt-store|shared-note|note-profile|note-account|note-session-editing|note-sessions|note-new-session|note-sign-in|note-controls|note-surface|note-consent|note-consent-details|note-consent-pending|note-logs|note-logs-failure|list-text|note-invitation|note-invitation-entry|note-invitation-cancel|ui-gallery|micro-kart|micro-kart-invalid-scene}
 case "$app" in
-    todo) test_case=testTodoSurvivesProcessRestart ;;
     shared-note) test_case=testSharedNoteFileSaveSurvivesRestart ;;
-    corrupt-store) test_case=testCorruptStoreCanResetAndOpenAgain; app=todo ;;
-    todo-profile) test_case=testDisplayNameSavesOfflineAndBackDiscardsDraft; app=todo ;;
-    todo-account) test_case=testAccountSignOutPreservesLocalSessionsAcrossRestart; app=todo ;;
-    todo-session-editing) test_case=testSessionEditingReordersAndLeavesOnlyOneLocalEntry; app=todo ;;
-    todo-sessions) test_case=testNamedSessionsKeepRootDistinctionsAndIdentityAfterRestart; app=todo ;;
-    todo-new-session) test_case=testNewSessionOffersSignInAndJoinWithoutChangingLocalSessions; app=todo ;;
-    todo-sign-in) test_case=testSignInPresentationKeepsLocalNavigationAvailable; app=todo ;;
-    todo-controls) test_case=testTodoDraftAndAddControls; app=todo ;;
-    todo-surface) test_case=testTodoSurfaceChangesPreserveFocusedDraftAndData; app=todo ;;
-    todo-consent) test_case=testPersonalConsentPreservesGuestDraftAndSavedChoices; app=todo ;;
-    todo-consent-details) test_case=testSessionDetailsShowsSavedPersonalAccessAndRevocation; app=todo ;;
-    todo-consent-pending) test_case=testPendingPersonalConsentDisablesEditsAndCannotDismissAnotherChooser; app=todo ;;
-    todo-logs) test_case=testTodoLogsShowActualRepeatedOutputAndKeepDraft; app=todo ;;
-    todo-logs-failure) test_case=testLogFailureKeepsSnapshotAndCanReopen; app=todo ;;
-    todo-text) test_case=testTodoNativeSelectionAndClipboard; app=todo ;;
-    todo-invitation) test_case=testInvitationPauseSurvivesRestartAndResumeOnlyObserves; app=todo ;;
-    todo-invitation-entry) test_case=testInvitationSheetKeepsFailedDraftAndCancels; app=todo ;;
-    todo-invitation-cancel) test_case=testInvitationSheetCancelSuppressesLatePreview; app=todo ;;
+    corrupt-store) test_case=testCorruptStoreCanResetAndOpenAgain; app=shared-note ;;
+    note-profile) test_case=testDisplayNameSavesOfflineAndBackDiscardsDraft; app=shared-note ;;
+    note-account) test_case=testAccountSignOutPreservesLocalSessionsAcrossRestart; app=shared-note ;;
+    note-session-editing) test_case=testSessionEditingReordersAndLeavesOnlyOneLocalEntry; app=shared-note ;;
+    note-sessions) test_case=testNamedSessionsKeepRootDistinctionsAndIdentityAfterRestart; app=shared-note ;;
+    note-new-session) test_case=testNewSessionOffersSignInAndJoinWithoutChangingLocalSessions; app=shared-note ;;
+    note-sign-in) test_case=testSignInPresentationKeepsLocalNavigationAvailable; app=shared-note ;;
+    note-controls) test_case=testNoteDraftAndSaveControls; app=shared-note ;;
+    note-surface) test_case=testNoteSurfaceChangesPreserveFocusedDraftAndData; app=shared-note ;;
+    note-consent) test_case=testPersonalConsentPreservesGuestDraftAndSavedChoices; app=shared-note ;;
+    note-consent-details) test_case=testSessionDetailsShowsSavedPersonalAccessAndRevocation; app=shared-note ;;
+    note-consent-pending) test_case=testPendingPersonalConsentDisablesEditsAndCannotDismissAnotherChooser; app=shared-note ;;
+    note-logs) test_case=testNoteLogsShowActualRepeatedOutputAndKeepDraft; app=shared-note ;;
+    note-logs-failure) test_case=testLogFailureKeepsSnapshotAndCanReopen; app=shared-note ;;
+    list-text) test_case=testListNativeSelectionAndClipboard; app=little-list ;;
+    note-invitation) test_case=testInvitationPauseSurvivesRestartAndResumeOnlyObserves; app=shared-note ;;
+    note-invitation-entry) test_case=testInvitationSheetKeepsFailedDraftAndCancels; app=shared-note ;;
+    note-invitation-cancel) test_case=testInvitationSheetCancelSuppressesLatePreview; app=shared-note ;;
     ui-gallery) test_case=testBasicControlsGallery ;;
     micro-kart-invalid-scene) test_case=testMalformedCanvasRetainsPriorSceneAndCanReopen; app=micro-kart ;;
     micro-kart) test_case=testMicroKartCanvasRespondsToTouchAndFrames ;;
-    *) echo 'Expected corrupt-store, todo, shared-note, todo-profile, todo-account, todo-session-editing, todo-sessions, todo-new-session, todo-sign-in, todo-controls, todo-surface, todo-consent, todo-consent-details, todo-consent-pending, todo-logs, todo-logs-failure, todo-text, todo-invitation, todo-invitation-entry, todo-invitation-cancel, ui-gallery, micro-kart or micro-kart-invalid-scene' >&2; exit 2 ;;
+    *) echo 'Expected corrupt-store, shared-note, note-profile, note-account, note-session-editing, note-sessions, note-new-session, note-sign-in, note-controls, note-surface, note-consent, note-consent-details, note-consent-pending, note-logs, note-logs-failure, list-text, note-invitation, note-invitation-entry, note-invitation-cancel, ui-gallery, micro-kart or micro-kart-invalid-scene' >&2; exit 2 ;;
 esac
 case "$mode" in
     simulator)
@@ -48,6 +47,16 @@ case "$mode" in
         ;;
     *) echo 'Expected simulator or device' >&2; exit 2 ;;
 esac
+if [ "$test_case" = testNamedSessionsKeepRootDistinctionsAndIdentityAfterRestart ]; then
+    set -- "$@" -only-testing:ArchipelagoUITests/Phase1Tests/testSharedNoteSessionBeyondTestingToolbarOpensDetails
+fi
+if [ "$test_case" = testListNativeSelectionAndClipboard ]; then
+    set -- "$@" \
+        -only-testing:ArchipelagoUITests/Phase1Tests/testSiblingScrollViewsShareTheRowAfterResizing \
+        -only-testing:ArchipelagoUITests/Phase1Tests/testColumnSharesViewportHeightAroundNestedFixedControls \
+        -only-testing:ArchipelagoUITests/Phase1Tests/testStatusBarTargetFollowsPageAndListDragsAcrossSceneUpdates \
+        -only-testing:ArchipelagoUITests/Phase1Tests/testArtworkEdgeReappearsAfterScrolling
+fi
 run_id="r$(date -u +%Y%m%dT%H%M%SZ)"
 app_name=$(printf '%s' "$app" | tr -d '-')
 app_id=${ARCHIPELAGO_APP_ID:-playbit.phase1.$app_name.$run_id}
@@ -55,7 +64,7 @@ evidence="${TMPDIR:-/tmp}/playbit-ios-$mode-$app-$run_id"
 mkdir -p "$evidence" "playbit/platform/ios/Generated/$platform"
 sh playbit/platform/macos/package.sh release
 python3 playbit/platform/ios/prepare-fixture.py "$app" playbit/platform/ios/Generated/starter.pbapp \
-    --kit target/release/Playbit.app --profile release > "$evidence/bundle.json"
+    --kit target/release/Playbit.app --profile release --qualification > "$evidence/bundle.json"
 sh playbit/platform/ios/build-rust.sh "$rust_target" ios,phase1-qualification
 shasum -a 256 "playbit/platform/ios/Generated/$platform/libplaybit.a" playbit/platform/ios/Generated/starter.pbapp > "$evidence/artifacts.sha256"
 xcodebuild -project playbit/platform/ios/Archipelago.xcodeproj -scheme Archipelago -configuration Release \

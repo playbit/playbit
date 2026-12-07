@@ -66,13 +66,16 @@ fn source_fixture(directory: &Path) {
 
 #[test]
 fn source_builds_sign_before_atomic_publication_and_preserve_prior_output_on_failure() {
-    // Both profiles carry authenticated publisher identity. Failed signing leaves the last artifact intact.
+    // Each signed build remembers its local source. Failed signing leaves the last artifact intact.
     let source = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let other_profile = tempfile::tempdir().unwrap();
     source_fixture(source.path());
     for release in [false, true] {
         let args =
             if release { vec!["--release".into(), "--dev".into()] } else { vec!["--dev".into()] };
-        let output = build_command(&args, source.path(), &sign_fixture).unwrap();
+        let output =
+            build_command(&args, source.path(), Some(profile.path()), &sign_fixture).unwrap();
         let path = Path::new(output["bundle"].as_str().unwrap());
         let (_, issuer, status) = signing_fixture();
         let package = playbit::package::Package::open(path)
@@ -88,15 +91,28 @@ fn source_builds_sign_before_atomic_publication_and_preserve_prior_output_on_fai
         assert_eq!(package.identity().unwrap().app_id, "example.dev");
         assert_eq!(package.identity().unwrap().publisher, Id::from_bytes([2; 16]));
         assert_eq!(
+            playbit::paths::app_source::find(profile.path(), package.identity().unwrap()),
+            Some(source.path().canonicalize().unwrap()),
+        );
+        assert_eq!(
+            playbit::paths::app_source::find(other_profile.path(), package.identity().unwrap()),
+            None,
+        );
+        assert_eq!(
             package.read("profile", 0, 16).unwrap(),
             if release { b"release".as_slice() } else { b"debug" }
         );
         assert_eq!(package.id().unwrap(), output["build_id"]);
-        assert_eq!(bundle_command(&args, source.path(), &sign_fixture).unwrap(), output);
+        assert_eq!(
+            bundle_command(&args, source.path(), Some(profile.path()), &sign_fixture).unwrap(),
+            output
+        );
         let prior = fs::read(path).unwrap();
         assert!(
-            bundle_command(&args, source.path(), &|_| Err("certificate unavailable".into()))
-                .is_err()
+            bundle_command(&args, source.path(), Some(profile.path()), &|_| {
+                Err("certificate unavailable".into())
+            })
+            .is_err()
         );
         assert_eq!(fs::read(path).unwrap(), prior);
         assert!(
@@ -108,6 +124,12 @@ fn source_builds_sign_before_atomic_publication_and_preserve_prior_output_on_fai
         );
     }
     assert_eq!(Manifest::read(source.path()).unwrap().app_id, "example");
+    fs::remove_file(source.path().join(playbit::package::MANIFEST_FILE)).unwrap();
+    let app = playbit::package::AppIdentity {
+        publisher: Id::from_bytes([2; 16]),
+        app_id: "example.dev".into(),
+    };
+    assert_eq!(playbit::paths::app_source::find(profile.path(), &app), None);
 }
 
 #[test]
@@ -121,7 +143,7 @@ fn source_templates_package_without_signing_and_stay_unexecutable() {
         if release {
             args.push("--release".into());
         }
-        let output = build_command(&args, source.path(), &no_engine).unwrap();
+        let output = build_command(&args, source.path(), None, &no_engine).unwrap();
         assert_eq!(output["template"], true);
         assert!(output.get("build_id").is_none());
         let path = Path::new(output["bundle"].as_str().unwrap());
@@ -130,7 +152,7 @@ fn source_templates_package_without_signing_and_stay_unexecutable() {
         assert!(package.admit_execution(|_| true).is_err());
         assert_eq!(package.app_id(), "example");
         let prior = fs::read(path).unwrap();
-        assert_eq!(bundle_command(&args, source.path(), &no_engine).unwrap(), output);
+        assert_eq!(bundle_command(&args, source.path(), None, &no_engine).unwrap(), output);
         assert_eq!(fs::read(path).unwrap(), prior);
         fs::write(
             source.path().join(if release {
@@ -141,7 +163,7 @@ fn source_templates_package_without_signing_and_stay_unexecutable() {
             b"invalid Wasm",
         )
         .unwrap();
-        assert!(bundle_command(&args, source.path(), &no_engine).is_err());
+        assert!(bundle_command(&args, source.path(), None, &no_engine).is_err());
         assert_eq!(fs::read(path).unwrap(), prior);
     }
 }
@@ -153,8 +175,8 @@ fn template_native_combinations_fail_before_reading_or_building_source() {
     let args = vec!["--template".into(), "--native".into()];
     let no_engine = |_| -> Result<Reply> { panic!("invalid template reached the engine") };
     for result in [
-        build_command(&args, source.path(), &no_engine),
-        bundle_command(&args, source.path(), &no_engine),
+        build_command(&args, source.path(), None, &no_engine),
+        bundle_command(&args, source.path(), None, &no_engine),
     ] {
         assert_eq!(result.unwrap_err().to_string(), "--template supports only Wasm packages");
     }
@@ -215,29 +237,30 @@ fn release_note_edits_target_one_published_build_and_require_explicit_text() {
 fn publication_preserves_prebuilt_bytes_and_source_namespace_is_invocation_local() {
     // Publishing an exact package bypasses source compilation and cannot rewrite its identity.
     let source = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
     source_fixture(source.path());
     let observed = std::cell::RefCell::new(None);
-    let result =
-        publish(
-            &["--dev".into(), "--notes=Preview".into()],
-            source.path(),
-            &|request| match request {
-                Request::SignPackage { .. } => sign_fixture(request),
-                Request::PublishApp { bundle, notes } => {
-                    assert_eq!(notes, "Preview");
-                    let package = playbit::package::Package::open(&bundle)?;
-                    assert_eq!(package.app_id(), "example.dev");
-                    *observed.borrow_mut() = Some((bundle, package.to_bytes()?));
-                    Err("publication observed".into())
-                }
-                _ => panic!("unexpected publication request"),
-            },
-        )
-        .unwrap_err();
+    let result = publish(
+        &["--dev".into(), "--notes=Preview".into()],
+        source.path(),
+        profile.path(),
+        &|request| match request {
+            Request::SignPackage { .. } => sign_fixture(request),
+            Request::PublishApp { bundle, notes } => {
+                assert_eq!(notes, "Preview");
+                let package = playbit::package::Package::open(&bundle)?;
+                assert_eq!(package.app_id(), "example.dev");
+                *observed.borrow_mut() = Some((bundle, package.to_bytes()?));
+                Err("publication observed".into())
+            }
+            _ => panic!("unexpected publication request"),
+        },
+    )
+    .unwrap_err();
     assert_eq!(result.to_string(), "publication observed");
     assert_eq!(Manifest::read(source.path()).unwrap().app_id, "example");
     let (bundle, bytes) = observed.into_inner().unwrap();
-    publish(&[bundle.to_str().unwrap().into()], source.path(), &|request| {
+    publish(&[bundle.to_str().unwrap().into()], source.path(), profile.path(), &|request| {
         let Request::PublishApp { bundle, .. } = request else {
             panic!("a prebuilt package was rebuilt")
         };
@@ -249,9 +272,12 @@ fn publication_preserves_prebuilt_bytes_and_source_namespace_is_invocation_local
     })
     .unwrap();
     assert!(
-        publish(&[bundle.to_str().unwrap().into(), "--dev".into()], source.path(), &|_| panic!(
-            "identity rewrite reached engine"
-        ))
+        publish(
+            &[bundle.to_str().unwrap().into(), "--dev".into()],
+            source.path(),
+            profile.path(),
+            &|_| panic!("identity rewrite reached engine"),
+        )
         .is_err()
     );
 }
@@ -464,8 +490,13 @@ fn starter_metadata_is_optional_and_removed_names_do_not_survive() {
     crate::project::scaffold(&directory, "Trace starter", &executable).unwrap();
     let source = directory.join("src/app.rs");
     let original = fs::read_to_string(&source).unwrap();
+    let mut manifest = Manifest::read(&directory).unwrap();
+    manifest.trace =
+        Manifest::read(&workspace.join("playbit/tests/fixtures/trace-app")).unwrap().trace;
+    manifest.write(&directory).unwrap();
     let generated = "#[allow(dead_code)] mod trace_names { include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/target/playbit/metadata.rs\")); }\n";
-    fs::write(&source, format!("{original}\nconst _: u16 = trace_names::TODO_TURN;\n")).unwrap();
+    fs::write(&source, format!("{original}\n{generated}const _: u16 = trace_names::APP_TURN;\n"))
+        .unwrap();
     let check = || {
         playbit::package::metadata::generate(&directory, &Manifest::read(&directory).unwrap())
             .unwrap();
@@ -480,30 +511,28 @@ fn starter_metadata_is_optional_and_removed_names_do_not_survive() {
     let accepted = check();
     fs::write(directory.join("accepted.log"), &accepted.stderr).unwrap();
     assert!(accepted.status.success(), "{}", String::from_utf8_lossy(&accepted.stderr));
-    fs::write(&source, format!("{original}\nconst _: u16 = trace_names::UNDECLARED_TRACE;\n"))
-        .unwrap();
+    fs::write(
+        &source,
+        format!("{original}\n{generated}const _: u16 = trace_names::UNDECLARED_TRACE;\n"),
+    )
+    .unwrap();
     let refused = check();
     fs::write(directory.join("refused.log"), &refused.stderr).unwrap();
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("UNDECLARED_TRACE"));
-    // The installed build support also handles an uninstrumented app.
-    // Keep the same target directory so stale constants would be detectable.
-    // Adoption instruments the default TODO app. An uninstrumented app
-    // removes those calls along with its declarations, as the guide requires.
-    let plain = "pub struct App; impl App { pub const fn new() -> Self { Self } pub fn turn(&mut self, _: &mut playbit_api::context::Context<'_>, _: &mut playbit_api::ui::ViewEncoder<'_>) {} }\n";
-    let mut manifest = Manifest::read(&directory).unwrap();
+    // Reuse the build directory to catch stale generated names.
     manifest.trace = None;
     manifest.write(&directory).unwrap();
-    fs::write(&source, format!("{plain}\n{generated}")).unwrap();
+    fs::write(&source, format!("{original}\n{generated}")).unwrap();
     let absent = check();
     fs::write(directory.join("absent.log"), &absent.stderr).unwrap();
     assert!(absent.status.success(), "{}", String::from_utf8_lossy(&absent.stderr));
-    fs::write(&source, format!("{plain}\n{generated}const _: u16 = trace_names::TODO_TURN;\n"))
+    fs::write(&source, format!("{original}\n{generated}const _: u16 = trace_names::APP_TURN;\n"))
         .unwrap();
     let removed = check();
     fs::write(directory.join("removed.log"), &removed.stderr).unwrap();
     assert!(!removed.status.success());
-    assert!(String::from_utf8_lossy(&removed.stderr).contains("TODO_TURN"));
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("APP_TURN"));
     playbit::diagnostic!("App trace catalog build evidence: {}", directory.display());
 }
 
@@ -764,7 +793,8 @@ fn starter_uses_installed_sdk_and_does_not_overwrite_source() {
         .output()
         .unwrap();
     assert!(metadata.status.success(), "{}", String::from_utf8_lossy(&metadata.stderr));
-    assert_eq!(fs::read_dir(directory.path().join("src")).unwrap().count(), 1);
+    assert!(directory.path().join("src/app.rs").is_file());
+    assert!(directory.path().join("src/schema.pbdoc-schema").is_file());
     assert!(!directory.path().join(".playbit").exists());
     assert!(directory.path().join("playbit.toml").exists());
     let manifest: toml::Value = toml::from_str(&cargo).unwrap();
@@ -824,7 +854,7 @@ fn session_create_rejects_invalid_selections() {
 fn bundle_run_needs_no_source_project_or_compiler() {
     // Stop at the request boundary: a bundle path must bypass Cargo and source watching.
     let directory = tempfile::tempdir().unwrap();
-    let bundle = directory.path().join("todo.pbapp");
+    let bundle = directory.path().join("fixture.pbapp");
     let requests = std::cell::Cell::new(0);
     let error = run(
             &[bundle.to_str().unwrap().into()],
@@ -1049,6 +1079,34 @@ fn run_selection_rejects_ambiguous_and_repeated_options() {
 }
 
 #[test]
+fn incognito_validates_the_complete_selection_before_build_or_mount_access() {
+    use playbit::release_channel::ReleaseChannel;
+    let parse = |args: &[&str]| {
+        run_options(
+            &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+            ReleaseChannel::Testing,
+        )
+    };
+    let volume = Id::from_bytes([3; 16]).to_string();
+    for options in [
+        vec!["--incognito", "--dev", "--release"],
+        vec!["app.pbapp", "--root-volume", &volume, "--incognito", "--trace"],
+        vec!["--incognito", "--mount", &volume, "--gas-limit=1000"],
+    ] {
+        assert!(parse(&options).unwrap().incognito);
+    }
+    for args in [
+        vec!["--incognito", "--incognito"],
+        vec!["--incognito=true"],
+        vec!["--session", "bad-link", "--incognito"],
+        vec!["--incognito", "--fs", "missing::ro"],
+        vec!["--fs", "missing::rw", "--incognito"],
+    ] {
+        assert!(parse(&args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
 fn verbose_selection_accepts_both_spellings_without_consuming_a_value() {
     for flag in ["-v", "--verbose"] {
         let options = Options::parse(
@@ -1074,7 +1132,7 @@ fn failed_build_is_reported_and_does_not_touch_previous_bundle() {
     let no_engine = |_: Request| -> Result<Reply> {
         panic!("invalid source must fail before any engine request")
     };
-    let missing = build_command(&[], directory.path(), &no_engine)
+    let missing = build_command(&[], directory.path(), None, &no_engine)
         .expect_err("a source build requires playbit.toml")
         .to_string();
     assert!(missing.contains("playbit.toml"));
@@ -1084,7 +1142,7 @@ fn failed_build_is_reported_and_does_not_touch_previous_bundle() {
 
     let manifest_path = directory.path().join("playbit.toml");
     fs::create_dir(&manifest_path).expect("create an unreadable manifest shape");
-    let unreadable = build_command(&[], directory.path(), &no_engine)
+    let unreadable = build_command(&[], directory.path(), None, &no_engine)
         .expect_err("a directory is not a source manifest");
     assert_eq!(
         unreadable.downcast_ref::<std::io::Error>().expect("preserve typed I/O error").kind(),
@@ -1092,7 +1150,7 @@ fn failed_build_is_reported_and_does_not_touch_previous_bundle() {
     );
     fs::remove_dir(&manifest_path).expect("remove manifest directory");
     fs::write(&manifest_path, "name = [").expect("write malformed source manifest");
-    let malformed = build_command(&[], directory.path(), &no_engine)
+    let malformed = build_command(&[], directory.path(), None, &no_engine)
         .expect_err("invalid TOML must fail before building");
     assert!(malformed.downcast_ref::<toml::de::Error>().is_some());
     let manifest = Manifest {
@@ -1220,10 +1278,13 @@ fn starter_builds_after_meta_gen_without_checkout_access() {
     assert!(wasm.starts_with(b"\0asm\x01\0\0\0"));
     let mut manifest = Manifest::read(directory.path()).unwrap();
     assert!(manifest.bundle(directory.path(), wasm.clone()).is_ok());
-    manifest.trace.as_mut().unwrap().names.swap(0, 1);
+    manifest.trace =
+        Manifest::from_source(include_str!("../../../../tests/fixtures/trace-app/playbit.toml"))
+            .unwrap()
+            .trace;
     assert!(
         manifest.bundle(directory.path(), wasm.clone()).is_err(),
-        "old compiled IDs cannot use reordered declarations"
+        "an already compiled starter cannot acquire new trace declarations"
     );
 
     playbit::runtime::Runtime::new().unwrap().prepare_guest(&wasm).unwrap();

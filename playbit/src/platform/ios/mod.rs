@@ -125,6 +125,7 @@ pub struct IosReply {
     developer: Option<developer::Payload>,
 }
 struct IosState {
+    reclamation: crate::engine::ios_reclamation::Reclamation,
     // Diagnostic teardown retains its own ownership and never delays the engine.
     _recorder: Option<crate::trace::Recorder>,
     engine: Engine,
@@ -638,6 +639,10 @@ pub unsafe extern "C" fn pb_ios_open(
         }
         unsafe {
             *output = Box::into_raw(Box::new(IosEngine(Mutex::new(IosState {
+                reclamation: crate::engine::ios_reclamation::Reclamation::start(
+                    &engine.services,
+                    &engine.network.runtime,
+                ),
                 _profile: selection,
                 _recorder: recorder,
                 engine,
@@ -757,6 +762,7 @@ pub unsafe extern "C" fn pb_ios_suspend(handle: *mut IosEngine) -> *mut c_char {
         let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         state.active = false;
+        state.reclamation.set_active(false);
         let crate::engine::reply::Reply::Transfer { transfer } =
             state.engine.dispatch_reply(Request::CancelTransfer).map_err(|e| e.to_string())?
         else {
@@ -810,6 +816,7 @@ pub unsafe extern "C" fn pb_ios_resume(handle: *mut IosEngine) -> *mut IosReply 
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         if !state.active {
             state.active = true;
+            state.reclamation.set_active(true);
             let IosState { owner, engine, .. } = &mut *state;
             owner.resume_network(engine);
         }
@@ -915,6 +922,9 @@ fn project(view: &ViewNode) -> Result<Value, String> {
     Ok(match view {
         // UIKit owns control appearance; retain the guest's semantic subtree.
         ViewNode::Theme { child, .. } => project(child)?,
+        ViewNode::Scroll { id, complex_background, child } => {
+            json!({"kind":"scroll","id":id,"complex_background":complex_background,"children":[project(child)?]})
+        }
         ViewNode::Column(children) | ViewNode::Row(children) | ViewNode::List(children) => {
             json!({"kind":match view { ViewNode::Row(_) => "row", _ => "column" },"children":children.iter().map(project).collect::<Result<Vec<_>,_>>()?})
         }
@@ -950,15 +960,6 @@ fn project(view: &ViewNode) -> Result<Value, String> {
     })
 }
 
-#[cfg(test)]
-fn qualification_todo_root() -> crate::store::Result<crate::store::RootInitialization> {
-    crate::package::VolumeInitializers::from_json(include_bytes!(
-        "../../../../guests/todo/playbit-volumes.json"
-    ))
-    .map(|initializers| initializers.for_role(crate::package::AutomaticVolumeRole::Session))
-    .map_err(|_| crate::store::Error::InvalidInput("invalid TODO Session declaration"))
-}
-
 // Retain this socket until seeding finishes: its reserved port must stay offline.
 #[cfg(feature = "phase1-qualification")]
 fn qualification_offline_transport(engine: &mut Engine) -> Result<std::net::UdpSocket, String> {
@@ -981,7 +982,7 @@ fn qualification_offline_transport(engine: &mut Engine) -> Result<std::net::UdpS
 }
 
 /// Explicit qualification fixture; excluded from ordinary product builds.
-/// It initializes a fresh ordinary local root with the source starter schema.
+/// It seeds the bundle's declared Session or an explicit local Root.
 /// # Safety
 /// Same handle/string rules as `pb_ios_open`.
 #[cfg(feature = "phase1-qualification")]
@@ -994,7 +995,6 @@ pub unsafe extern "C" fn pb_ios_qualification_seed(
     session_list: u8,
 ) -> *mut IosReply {
     owner_response(|| {
-        use crate::store::Id;
         let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         let engine = &mut state.engine;
@@ -1024,26 +1024,11 @@ pub unsafe extern "C" fn pb_ios_qualification_seed(
         let package = crate::package::Package::open(std::path::Path::new(&path))
             .map_err(|e| e.to_string())?;
         let mut declaration = package
-            .initializer(crate::package::AutomaticVolumeRole::Session)
+            .initializer(crate::package::AutomaticVolumeRole::Root)
             .map_err(|e| e.to_string())?;
         declaration.permissions.grants.clear();
-        let roots: &[&str] = if session_list != 0 {
-            &["Production", "Development"]
-        } else {
-            &["Phase 1 starter root"]
-        };
-        for (index, name) in roots.iter().enumerate() {
-            let id = Id::generate().map_err(|e| e.to_string())?;
-            let root = engine
-                .services
-                .store
-                .initialize_root(id, name, true, &declaration)
-                .map_err(|e| e.to_string())?;
-            engine.create_session(package.clone(), root.id).map_err(|e| e.to_string())?;
-            if session_list != 0 && index == 0 {
-                engine.create_session(package.clone(), root.id).map_err(|e| e.to_string())?;
-            }
-        }
+        qualification_sessions(engine, package, &declaration, session_list != 0)
+            .map_err(|e| e.to_string())?;
         if personal_volumes != 0 {
             for name in ["Personal notes", "Travel plans", "Reading list", "Spare volume"] {
                 if personal_volumes == 2 && name == "Personal notes" {
@@ -1062,6 +1047,35 @@ pub unsafe extern "C" fn pb_ios_qualification_seed(
         }
         Ok(ReplyData::default())
     })
+}
+
+#[cfg(feature = "phase1-qualification")]
+fn qualification_sessions(
+    engine: &mut Engine,
+    package: crate::package::Package,
+    root: &crate::store::RootInitialization,
+    session_list: bool,
+) -> crate::engine::Result<()> {
+    use crate::{package::AutomaticVolumeRole, store::Id};
+    if package.initializers().declares(AutomaticVolumeRole::Session) {
+        // The isolated device profile signs the template so its automatic
+        // volumes can authenticate the initializer on first use and on relaunch.
+        let package = crate::package::signature::testing::signed(&engine.services.store, package)?;
+        let seed = *Id::generate()?.as_bytes();
+        let session = engine.services.create_local_session(&package, seed)?;
+        engine.services.store.open_automatic_volume(&session.id, AutomaticVolumeRole::Session)?;
+        return Ok(());
+    }
+    let names: &[&str] =
+        if session_list { &["Production", "Development"] } else { &["Phase 1 starter root"] };
+    for (index, name) in names.iter().enumerate() {
+        let volume = engine.services.store.initialize_root(Id::generate()?, name, true, root)?;
+        engine.create_session(package.clone(), volume.id)?;
+        if session_list && index == 0 {
+            engine.create_session(package.clone(), volume.id)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "phase1-qualification")]
@@ -1090,6 +1104,7 @@ fn qualification_database_volume(
 #[allow(clippy::unwrap_used, reason = "Tests assert successful fixture operations.")]
 mod tests {
     use super::*;
+    mod reclamation;
     unsafe fn take(value: *mut IosReply) -> Value {
         let mut data = Value::Null;
         if let Some(status) = unsafe { value.as_ref() }.and_then(|reply| reply.status.as_ref()) {
@@ -1590,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn real_todo_bridge_delivers_shared_changes_and_retains_guest_draft_without_sync() {
+    fn shared_note_bridge_delivers_shared_changes_and_retains_guest_draft_without_sync() {
         use std::collections::BTreeMap;
         // Both retained local-only bindings and new Shared bindings use the
         // same guest-owner delivery path, with distinct sharing authority.
@@ -1603,15 +1618,15 @@ mod tests {
                 let state = unsafe { &*handle }.0.lock().unwrap();
                 let store = &state.engine.services.store;
                 let initializers = crate::package::VolumeInitializers::from_json(include_bytes!(
-                    "../../../../guests/todo/playbit-volumes.json"
+                    "../../../../guests/shared-note/playbit-volumes.json"
                 ))
                 .unwrap();
                 let package = crate::package::signature::testing::signed(
                     store,
                     crate::package::Package::create(
                         "test".into(),
-                        "TODO".into(),
-                        playbit_test_fixtures::Guest::Todo.wasm().to_vec(),
+                        "Shared Note".into(),
+                        playbit_test_fixtures::Guest::SharedNote.wasm().to_vec(),
                         BTreeMap::new(),
                         &initializers,
                     )
@@ -1688,12 +1703,12 @@ mod tests {
                     "retained local-only bindings grant no sharing capability"
                 );
             }
-            let checkbox = control(&frame["data"]["scene"], "checkbox").unwrap();
+            let note = b"Bridge edit";
             let result = unsafe {
                 request(
                     handle,
                     json!({"op":"app-input","instance_id":instances[1],
-            "kind":2,"target":checkbox["id"],"data":[]}),
+            "kind":3,"target":1,"data":note.as_slice()}),
                 )
             };
             assert_eq!(result["ok"], true, "{result}");
@@ -1705,96 +1720,20 @@ mod tests {
             let frame =
                 unsafe { request(handle, json!({"op":"app-frame","instance_id":instances[0]})) };
             assert_eq!(frame["ok"], true, "{frame}");
-            assert_eq!(control(&frame["data"]["scene"], "checkbox").unwrap()["state"], 1);
+            assert!(frame["data"]["scene"].to_string().contains("Bridge edit"));
             assert_eq!(control(&frame["data"]["scene"], "text-field").unwrap()["value"], draft);
             let quiet = unsafe { take(pb_ios_wake(handle)) };
             assert!(
                 quiet["data"]["response"].is_null(),
                 "a completed edit cannot be delivered twice"
             );
-            assert!(quiet["data"]["wake_after_ns"].is_null(), "idle TODO has no timer");
+            assert!(quiet["data"]["wake_after_ns"].is_null(), "idle Shared Note has no timer");
             assert!(unsafe { pb_ios_suspend(handle) }.is_null());
             let resumed = unsafe { take(pb_ios_resume(handle)) };
             assert_eq!(resumed["ok"], true);
             assert!(
                 resumed["data"]["wake_after_ns"].is_null(),
                 "local resume cannot start polling"
-            );
-            unsafe { pb_ios_close(handle) };
-        }
-    }
-
-    #[test]
-    #[ignore = "run optimized explicitly; host bridge diagnostic, not UIKit/device qualification"]
-    fn benchmark_todo_bridge() {
-        use crate::store::{Id, InitialDatabaseKind, object_contract::Value};
-        use std::collections::BTreeMap;
-        for rows in [1, 32, 64] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = CString::new(directory.path().to_str().unwrap()).unwrap();
-            let mut handle = std::ptr::null_mut();
-            assert_eq!(unsafe { take(pb_ios_open(path.as_ptr(), 0, &mut handle)) }["ok"], true);
-            let session = {
-                let mut state = unsafe { &*handle }.0.lock().unwrap();
-                let engine = &mut state.engine;
-                let mut declaration = qualification_todo_root().unwrap();
-                let InitialDatabaseKind::ObjectDb { objects, .. } =
-                    &mut declaration.databases[0].kind
-                else {
-                    panic!("TODO declares an object database")
-                };
-                let mut seed = objects[0].clone();
-                seed.fields.insert(Id::from_bytes([2; 16]), vec![Value::Text("x".repeat(64))]);
-                objects.clear();
-                for _ in 0..rows {
-                    seed.id = Id::generate().unwrap();
-                    objects.push(seed.clone());
-                }
-                let root = engine
-                    .services
-                    .store
-                    .initialize_root(Id::generate().unwrap(), "Benchmark TODO", false, &declaration)
-                    .unwrap();
-                let package = crate::package::Package::new(
-                    "test".into(),
-                    "TODO".into(),
-                    playbit_test_fixtures::Guest::Todo.wasm().to_vec(),
-                    BTreeMap::new(),
-                )
-                .unwrap();
-                engine.create_session(package, root.id).unwrap().id
-            };
-            let opened = unsafe { request(handle, json!({"op":"open-app","session":session})) };
-            assert_eq!(opened["ok"], true);
-            let instance = opened["data"]["instance_id"].as_str().unwrap();
-            unsafe { settle_local_guests(handle) };
-            let frame =
-                unsafe { request(handle, json!({"op":"app-frame","instance_id":instance})) };
-            fn checkbox(scene: &serde_json::Value) -> Option<u64> {
-                if scene["kind"] == "checkbox" {
-                    return scene["id"].as_u64();
-                }
-                scene["children"].as_array()?.iter().find_map(checkbox)
-            }
-            let target = checkbox(&frame["data"]["scene"]).unwrap();
-            let mut samples = Vec::with_capacity(1000);
-            for _ in 0..1000 {
-                let result = unsafe {
-                    request(
-                        handle,
-                        json!({"op":"app-input","instance_id":instance,"kind":2,"target":target,"data":[]}),
-                    )
-                };
-                assert_eq!(result["ok"], true, "{result}");
-                samples.push(result["test_elapsed_ns"].as_u64().unwrap());
-                unsafe { settle_local_guests(handle) };
-            }
-            samples.sort_unstable();
-            println!(
-                "{}",
-                json!({"boundary":"input admission through correlated parsed response; storage completion may remain Pending; includes worker scheduling, guest turn, native projection and test-only assertion materialization; excludes caller preparation, descriptor setup, main delivery, UIKit/layout/presentation",
-                "target_os":std::env::consts::OS,"rows":rows,"title_bytes":64,"sessions":1,"samples":1000,
-                "p50_ns":samples[499],"p95_ns":samples[949],"p99_ns":samples[989],"maximum_ns":samples[999],"errors":0})
             );
             unsafe { pb_ios_close(handle) };
         }

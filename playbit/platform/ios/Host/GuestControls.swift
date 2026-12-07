@@ -14,7 +14,9 @@ final class GuestTextField: UITextField {
         font = .preferredFont(forTextStyle: .body)
         adjustsFontForContentSizeCategory = true
         heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // Yield to ordinary controls (750) while keeping the field's width
+        // ahead of the scroll branches' preference for spare space (251).
+        setContentCompressionResistancePriority(UILayoutPriority(749), for: .horizontal)
     }
     required init?(coder: NSCoder) { fatalError() }
     func apply(value: String, acknowledgment: UInt64?) {

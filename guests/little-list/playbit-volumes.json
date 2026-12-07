@@ -1,18 +1,6 @@
 {
-    "root": {
-        "permissions": {
-            "grants": [
-                {
-                    "subject": {
-                        "kind": "public"
-                    },
-                    "permissions": [
-                        "read",
-                        "write"
-                    ]
-                }
-            ]
-        },
+    "session": {
+        "permissions": { "grants": [] },
         "databases": [
             {
                 "id": "2dV35z4fXHPCMvdc5Gs2",

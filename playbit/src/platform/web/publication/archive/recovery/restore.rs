@@ -1,6 +1,10 @@
 //! Prepare a fresh entry off the active index; publish only its completed body.
 use super::*;
-use crate::store::{bloblog::Log, object_contract::EntryAcl, volume_index::EntryInfo};
+use crate::store::{
+    bloblog::Log,
+    object_contract::EntryAcl,
+    volume_index::{EntryInfo, legacy_schema::Schema},
+};
 
 thread_local! {
     static RESTORE: RefCell<Option<Restore>> = const { RefCell::new(None) };
@@ -21,6 +25,7 @@ struct Restore {
     root: Option<(u8, [u8; 32])>,
     id: EntryId,
     info: EntryInfo,
+    legacy_schema: Option<Schema>,
     body: Option<(Database, Database)>,
     after: Option<Vec<u8>>,
     log_validated: bool,
@@ -34,7 +39,12 @@ fn free_slot(host: &Host, slot: u32) -> Result<()> {
     }
     Ok(())
 }
-fn source(host: &Host, volume: &Volume, retained: &Database, request: &Begin) -> Result<EntryInfo> {
+fn source(
+    host: &Host,
+    volume: &Volume,
+    retained: &Database,
+    request: &Begin,
+) -> Result<(EntryInfo, Option<Schema>)> {
     let policy = host.admit_volume(volume, Permission::Write)?;
     let current = IndexSnapshot::new(volume.index.begin_read().map_err(map_error)?);
     let archived = IndexSnapshot::new(retained.begin_read().map_err(map_error)?);
@@ -70,8 +80,7 @@ fn source(host: &Host, volume: &Volume, retained: &Database, request: &Begin) ->
         policy.authorize(host.actor(volume), Permission::Write).map_err(store_error)?;
     }
     if !matches!(info.kind, EntryKind::Blob { .. } | EntryKind::Directory {})
-        && (!archived.source_backing_ready(request.entry).map_err(store_error)?
-            || archived.schema_pending(request.entry).map_err(store_error)?)
+        && !archived.source_backing_ready(request.entry).map_err(store_error)?
     {
         return Err(Error::Unavailable);
     }
@@ -79,7 +88,8 @@ fn source(host: &Host, volume: &Volume, retained: &Database, request: &Begin) ->
     info.name = request.name.rsplit('/').next().expect("validated recovery path").to_owned();
     info.namespace = Default::default();
     info.initial_permissions = permissions;
-    Ok(info)
+    let legacy_schema = archived.source_legacy_object_schema(request.entry).map_err(store_error)?;
+    Ok((info, legacy_schema))
 }
 impl Restore {
     fn check(&self, host: &Host) -> Result<()> {
@@ -90,9 +100,10 @@ impl Restore {
         {
             return Err(Error::Conflict);
         }
-        let mut current = source(host, &self.volume, &self.retained, &self.request)?;
+        let (mut current, legacy_schema) =
+            source(host, &self.volume, &self.retained, &self.request)?;
         current.created_revision = self.info.created_revision;
-        if current != self.info {
+        if current != self.info || legacy_schema != self.legacy_schema {
             return Err(Error::Conflict);
         }
         Ok(())
@@ -122,10 +133,19 @@ pub extern "C" fn pb_recovery_begin(length: usize) -> i32 {
         {
             return Err(Error::InvalidArgument);
         }
-        let mut info = source(host, &volume, &retained, &request)?;
+        let (mut info, legacy_schema) = source(host, &volume, &retained, &request)?;
         let id = databases::random_entry()?;
         info.created_revision = databases::random_entry()?;
         info.validate().map_err(store_error)?;
+        if let Some(schema) = &legacy_schema {
+            // An effective schema can outgrow a single birth. Check the
+            // exact path and birth in a rolled-back transaction before JS
+            // creates a backing file it would retain after a commit error.
+            let mut pending =
+                volume.index.begin_write(unsafe { now() } as u64).map_err(map_error)?;
+            volume_index::create_copy_at_path(&mut pending, id, &request.name, &info, Some(schema))
+                .map_err(store_error)?;
+        }
         let root = volume.index.begin_read().map_err(map_error)?.root_hash().map_err(map_error)?;
         let blob = restored_blob(&info, &cut, volume.id, id, request.entry)?;
         let database = info.protocol.is_some();
@@ -142,6 +162,7 @@ pub extern "C" fn pb_recovery_begin(length: usize) -> i32 {
                 root,
                 id,
                 info,
+                legacy_schema,
                 body: None,
                 after: None,
                 log_validated: false,
@@ -260,8 +281,8 @@ pub extern "C" fn pb_recovery_copy() -> i32 {
                         .map_err(map_error)?;
                     after = Some(key);
                 }
-                if complete && matches!(state.info.kind, EntryKind::ObjectDb { .. }) {
-                    crate::store::object_database::validate_all(&tx).map_err(store_error)?;
+                if complete && state.legacy_schema.is_some() {
+                    crate::store::validate_legacy_backing(&tx).map_err(store_error)?;
                 }
                 tx.commit().map_err(map_error)?;
                 state.after = after;
@@ -323,8 +344,14 @@ pub extern "C" fn pb_recovery_publish(length: usize) -> i32 {
                     crate::store::MAX_REPLICA_DELTA_BYTES,
                 )
                 .map_err(map_error)?;
-            volume_index::create_at_path(&mut tx, restore.id, &restore.request.name, &restore.info)
-                .map_err(store_error)?;
+            volume_index::create_copy_at_path(
+                &mut tx,
+                restore.id,
+                &restore.request.name,
+                &restore.info,
+                restore.legacy_schema.as_ref(),
+            )
+            .map_err(store_error)?;
             volume_index::mark_backing_ready(&mut tx, restore.id).map_err(store_error)?;
             if let Some(version) = version {
                 host.record_blob_upload(&mut tx, &version)?;

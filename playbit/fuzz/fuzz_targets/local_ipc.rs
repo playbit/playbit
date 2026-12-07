@@ -26,9 +26,9 @@ fn seeds() -> &'static (Vec<Bytes>, Vec<Bytes>) {
         ))
         .expect("valid fixture cursor");
         let root = playbit::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../guests/todo/playbit-volumes.json"
+            "../../../guests/scorekeeper/playbit-volumes.json"
         ))
-        .expect("valid TODO role declarations")
+        .expect("valid KV role declarations")
         .for_role(playbit::package::AutomaticVolumeRole::Session);
         let requests = [
             Request::Status,
@@ -63,11 +63,7 @@ fn seeds() -> &'static (Vec<Bytes>, Vec<Bytes>) {
                     },
                 }),
             },
-            Request::InitializeRoot {
-                volume: id,
-                name: "Todo".into(),
-                declaration: Box::new(root),
-            },
+            Request::InitializeRoot { volume: id, name: "Log".into(), declaration: Box::new(root) },
         ];
         let replies = [
             Reply::Protocol { protocol: codec::ABI, version: playbit::VERSION.into() },

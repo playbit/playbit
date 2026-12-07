@@ -126,17 +126,29 @@ pub fn parse_session_link(
         if let Some(code) = code {
             if channel != selected {
                 return Err(Error::InvalidInput(match channel {
+                    ReleaseChannel::Public if cfg!(target_os = "macos") => {
+                        "This invitation belongs to Public. Copy the original link and paste it into Join Session in the Public copy of Playbit"
+                    }
+                    ReleaseChannel::Testing if cfg!(target_os = "macos") => {
+                        "This invitation belongs to Testing. Copy the original link and paste it into Join Session in the Testing copy of Playbit"
+                    }
                     ReleaseChannel::Public if selected.is_personal() => {
                         "This invitation belongs to Public. Open a separate Playbit instance in Public to join it"
                     }
                     ReleaseChannel::Testing if selected.is_personal() => {
                         "This invitation belongs to shared Testing. Open a separate Playbit instance in shared Testing to join it"
                     }
-                    ReleaseChannel::Public => {
+                    ReleaseChannel::Public if cfg!(target_os = "ios") => {
                         "This invitation belongs to Public. Choose Public in the account or sign-in Environment menu, then reopen the invitation"
                     }
-                    ReleaseChannel::Testing => {
+                    ReleaseChannel::Testing if cfg!(target_os = "ios") => {
                         "This invitation belongs to Testing. Choose Testing in the account or sign-in Environment menu, then reopen the invitation"
+                    }
+                    ReleaseChannel::Public => {
+                        "This invitation belongs to Public. Open the Public copy of Playbit to join it"
+                    }
+                    ReleaseChannel::Testing => {
+                        "This invitation belongs to Testing. Open the Testing copy of Playbit to join it"
                     }
                     _ => "This invitation belongs to another personal Testing environment",
                 }));

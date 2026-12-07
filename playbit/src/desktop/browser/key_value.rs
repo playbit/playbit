@@ -262,7 +262,9 @@ impl Browser {
     pub(super) fn kv_can_add(&self, cx: &App) -> bool {
         self.kv.retired.is_none()
             && self.local_draft_ready(cx)
-            && self.details.as_ref().is_some_and(|details| details.writable || details.appendable)
+            && self.details.as_ref().is_some_and(|details| {
+                !details.kv_read_only && (details.writable || details.appendable)
+            })
     }
     pub(super) fn show_kv_store(&mut self, cx: &mut Context<Self>) {
         if !self.prepare_entry_navigation(cx) {
@@ -327,7 +329,9 @@ impl Browser {
         if self.kv.read_unavailable {
             return Some(RETIRED_READ_HINT);
         }
-        if self.kv.changed_during_edit {
+        if self.kv.changed_during_edit
+            && !self.details.as_ref().is_some_and(|details| details.kv_read_only)
+        {
             return Some("This value changed. Review your draft before saving.");
         }
         if self
@@ -573,7 +577,7 @@ impl Browser {
         committed_root: Option<Root>,
         cx: &mut Context<Self>,
     ) {
-        if pending.call.validate_result(&result, Default::default()).is_err() {
+        if pending.call.validate_result(&result).is_err() {
             self.error = "The key-value reply does not match its request.".into();
             return;
         }
@@ -721,7 +725,10 @@ impl Browser {
         !self.kv.dirty
             && !self.kv.uncertain
             && self.kv.pending.is_none()
-            && self.details.as_ref().is_some_and(|details| details.writable)
+            && self
+                .details
+                .as_ref()
+                .is_some_and(|details| !details.kv_read_only && details.writable)
             && self.kv_address().is_some()
             && !self.kv_is_composing(cx)
     }
@@ -844,7 +851,7 @@ impl Browser {
             return false;
         }
         let Some(details) = &self.details else { return false };
-        if self.kv.uncertain {
+        if details.kv_read_only || self.kv.uncertain {
             return false;
         }
         if self

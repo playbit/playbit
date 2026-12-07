@@ -45,13 +45,33 @@ pub struct Services {
     /// its last owner releases it, so retire workers before tearing down the host.
     pub store: Arc<LocalStore>,
     #[cfg(feature = "file-provider")]
-    pub(super) provider_store: Arc<parking_lot::RwLock<std::sync::Weak<LocalStore>>>,
+    store_lease: Arc<parking_lot::RwLock<std::sync::Weak<LocalStore>>>,
     pub(super) path: PathBuf,
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    pub(super) private_io:
+        Option<(super::blob::BlobTransport, Arc<super::files::private_storage::Managed>)>,
     #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
     files: Arc<std::sync::Mutex<Option<Arc<super::files::owner::Owner>>>>,
 }
 
 impl Services {
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    pub(super) fn from_private_store(path: PathBuf, store: Arc<LocalStore>) -> Self {
+        assert!(store.is_incognito(), "private services require a run-scoped store");
+        let placement =
+            super::files::private_storage::Managed::new(path.clone(), Arc::new(Default::default()));
+        Self {
+            private_io: Some((super::blob::BlobTransport::local(), Arc::new(placement))),
+            app_data_recovery: None,
+            store,
+            #[cfg(feature = "file-provider")]
+            store_lease: Default::default(),
+            path,
+            #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+            files: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
     /// Open local services without a VM, network connection, process or IPC endpoint.
     /// The wake callback schedules a later bounded drain of the store's change
     /// receiver; follow `LocalStore::open_with_wake`'s lifetime/reentrancy contract.
@@ -61,10 +81,12 @@ impl Services {
         let notify = wake.clone();
         let store = Arc::new(LocalStore::open_with_wake(&path, move || notify())?);
         let mut services = Self {
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            private_io: None,
             app_data_recovery: None,
             store,
             #[cfg(feature = "file-provider")]
-            provider_store: Default::default(),
+            store_lease: Default::default(),
             path,
             #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
             files: Arc::new(std::sync::Mutex::new(None)),
@@ -189,11 +211,14 @@ impl Services {
 
     /// A native creation intent already owns this seed. Replays retain the same
     /// local binding; automatic scopes initialize only when an app uses them.
-    #[cfg(all(
-        target_os = "macos",
-        feature = "desktop-ui",
-        feature = "native-runtime",
-        feature = "connected-engine"
+    #[cfg(any(
+        all(
+            target_os = "macos",
+            feature = "desktop-ui",
+            feature = "native-runtime",
+            feature = "connected-engine"
+        ),
+        feature = "phase1-qualification"
     ))]
     pub(crate) fn create_local_session(
         &self,
@@ -229,15 +254,21 @@ impl Services {
         &self.path
     }
 
-    /// Drain provider store access before rebinding. Other retained store owners
+    #[cfg(feature = "file-provider")]
+    pub(super) fn store_lease(&self) -> Arc<parking_lot::RwLock<std::sync::Weak<LocalStore>>> {
+        *self.store_lease.write() = Arc::downgrade(&self.store);
+        self.store_lease.clone()
+    }
+
+    /// Drain local worker leases before rebinding. Other retained store owners
     /// still prevent mutation of an identity they may be using.
     #[cfg(feature = "connected-engine")]
     pub(super) fn bind_authenticated_account(&mut self, account: Id) -> super::Result<()> {
         #[cfg(feature = "file-provider")]
-        let mut provider = self.provider_store.write();
+        let mut lease = self.store_lease.write();
         #[cfg(feature = "file-provider")]
         {
-            *provider = std::sync::Weak::new();
+            *lease = std::sync::Weak::new();
         }
         let result = (|| -> super::Result<()> {
             Arc::get_mut(&mut self.store)
@@ -247,7 +278,7 @@ impl Services {
         })();
         #[cfg(feature = "file-provider")]
         {
-            *provider = Arc::downgrade(&self.store);
+            *lease = Arc::downgrade(&self.store);
         }
         result
     }
@@ -259,13 +290,15 @@ impl Services {
         testing: Option<&crate::network::ap::hello::TestingCredentials>,
     ) -> Result<Self> {
         Ok(Self {
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            private_io: None,
             app_data_recovery: None,
             store: Arc::new(LocalStore::open_admitted(path, |path, fresh| {
                 super::testing_profile::admit(path, fresh, testing)
                     .map_err(|error| crate::store::Error::Credentials(error.to_string()))
             })?),
             #[cfg(feature = "file-provider")]
-            provider_store: Default::default(),
+            store_lease: Default::default(),
             path: path.to_path_buf(),
             #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
             files: Arc::new(std::sync::Mutex::new(None)),

@@ -14,6 +14,7 @@ pub const MAX_FEATURE_NAME_BYTES: usize = 64;
 const MAX_REQUEST_FIELDS: usize = 64;
 pub const OPERATION_NAMES: &[&str] = &[
     "describe",
+    "accept_garden_filesystem_invitation",
     "issue_publisher_certificate",
     "get_publisher_key_status",
     "revoke_publisher_key",
@@ -48,9 +49,12 @@ pub const OPERATION_NAMES: &[&str] = &[
     "advance_session",
     "get_credential_vault",
     "put_credential_vault",
+    "get_garden_credential",
+    "put_garden_credential",
     "sync_account",
     "subscribe_account",
     "publish_account",
+    "compare_account_record",
     "put_account_display_name",
     "get_account_display_names",
     "sync_database",
@@ -82,6 +86,14 @@ impl std::fmt::Display for RequestFailure {
 }
 impl std::error::Error for RequestFailure {}
 impl RequestFailure {
+    pub fn bloblog_read_denied(operation: &str) -> Self {
+        Self::correlated(operation, "access_denied", "append log read access denied")
+    }
+
+    pub fn append_access_denied(operation: &str) -> Self {
+        Self::correlated(operation, "append_access_denied", "append write access denied")
+    }
+
     pub fn session_selector_conflict(operation: &str) -> Self {
         Self::correlated(
             operation,

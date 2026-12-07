@@ -3,7 +3,7 @@
     reason = "Tests assert current entry-copy admission and durable data."
 )]
 use super::*;
-use crate::store::object_contract::{Grant, Subject, Value};
+use crate::store::object_contract::{Grant, Subject};
 
 fn fixture(service: bool) -> (tempfile::TempDir, Arc<LocalStore>, Access, Id) {
     let directory = tempfile::tempdir().unwrap();
@@ -26,33 +26,6 @@ fn duplicates_live_subtrees_with_independent_typed_backings_and_inherited_permis
     let kv =
         store.create_database(&access, volume, "Tree/Preferences", EntryKind::KvDb {}).unwrap();
     store.kv_put(&access, address(volume, kv.id), b"theme", b"light").unwrap();
-    let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-        "../../../../../../guests/todo/playbit-volumes.json"
-    ))
-    .unwrap()
-    .for_role(crate::package::AutomaticVolumeRole::Session);
-    let crate::store::InitialDatabaseKind::ObjectDb { schema, .. } = &declaration.databases[0].kind
-    else {
-        panic!("object fixture")
-    };
-    let (ty, definition) = schema.types.iter().next().unwrap();
-    let field = *definition.fields.iter().find(|(_, field)| field.name == "title").unwrap().0;
-    let objects = store
-        .create_database(
-            &access,
-            volume,
-            "Tree/Nested/Objects",
-            EntryKind::ObjectDb { schema: schema.clone() },
-        )
-        .unwrap();
-    let record = store
-        .create_object_with_fields(
-            &access,
-            address(volume, objects.id),
-            *ty,
-            &BTreeMap::from([(field, Some(vec![Value::Text("kept".into())]))]),
-        )
-        .unwrap();
     let log = store.create_bloblog(&access, volume, "Tree/Log").unwrap();
     store.bloblog_put(&access, volume, log.id, &[b"first".to_vec(), b"second".to_vec()]).unwrap();
     store
@@ -74,14 +47,10 @@ fn duplicates_live_subtrees_with_independent_typed_backings_and_inherited_permis
     assert_ne!(copy.id, tree.id);
     let copied_file = store.resolve_entry(&access, volume, "Tree Copy/Nested/file.bin").unwrap();
     let copied_kv = store.resolve_entry(&access, volume, "Tree Copy/Preferences").unwrap();
-    let copied_objects = store.resolve_entry(&access, volume, "Tree Copy/Nested/Objects").unwrap();
     let copied_log = store.resolve_entry(&access, volume, "Tree Copy/Log").unwrap();
-    for (source, copied) in [
-        (blob.id, copied_file.id),
-        (kv.id, copied_kv.id),
-        (objects.id, copied_objects.id),
-        (log.id, copied_log.id),
-    ] {
+    for (source, copied) in
+        [(blob.id, copied_file.id), (kv.id, copied_kv.id), (log.id, copied_log.id)]
+    {
         assert_ne!(source, copied);
         assert_eq!(
             store.entry_details(&access, volume, copied).unwrap().permissions,
@@ -92,10 +61,6 @@ fn duplicates_live_subtrees_with_independent_typed_backings_and_inherited_permis
     assert_eq!(
         store.kv_read(&access, address(volume, copied_kv.id), b"theme", 0, 64, None).unwrap().bytes,
         b"light"
-    );
-    assert_eq!(
-        store.read_object(&access, address(volume, copied_objects.id), record.object_id).unwrap(),
-        record
     );
     assert!(store.bloblog_get(&access, volume, copied_log.id, None).unwrap().entries.is_empty());
     let mut entries = store.bloblog_pending(&access, volume, copied_log.id).unwrap();

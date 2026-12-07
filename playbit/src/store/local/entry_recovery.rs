@@ -5,8 +5,8 @@ use crate::store::object_contract::Principal;
 use crate::store::{
     DatabaseId, EntryId, MAX_REPLICA_DELTA_BYTES,
     volume_index::{
-        self, EntryAddress, EntryInfo, EntryKind, HistoryCursor, HistoryPage, IndexSnapshot,
-        VolumeEntry,
+        self, DatabaseProtocol, EntryAddress, EntryInfo, EntryKind, HistoryCursor, HistoryPage,
+        IndexSnapshot, VolumeEntry, legacy_schema::Schema,
     },
 };
 mod backing;
@@ -22,6 +22,7 @@ struct Source {
     entry: VolumeEntry,
     permissions: EntryAcl,
     kind: EntryKind,
+    legacy_schema: Option<Schema>,
     gate: VolumeOperation,
     epoch: u64,
     archive: Option<PathBuf>,
@@ -36,6 +37,15 @@ impl Source {
 }
 
 impl LocalStore {
+    pub(super) fn rejected_directory(&self, volume: Id, operation: Id) -> PathBuf {
+        let base = if self.is_incognito() {
+            self.path.join(crate::paths::VOLUMES).join(volume.to_string())
+        } else {
+            self.path.clone()
+        };
+        base.join(crate::paths::RECEIVED).join(operation.to_string())
+    }
+
     /// History includes losing revisions and retired entries, under current Read.
     pub fn entry_revisions(
         &self,
@@ -58,7 +68,7 @@ impl LocalStore {
             if cut.entries.binary_search(&address.entry).is_err() {
                 continue;
             }
-            let directory = self.path.join(crate::paths::RECEIVED).join(cut.operation.to_string());
+            let directory = self.rejected_directory(address.volume, cut.operation);
             let retained = open_replica(&directory.join("rejected/index.kvdb"), 512 * 1024)?;
             cut.verify_index(&retained)?;
             let history =
@@ -111,11 +121,7 @@ impl LocalStore {
                 continue;
             }
             let original = open_replica(
-                &self
-                    .path
-                    .join(crate::paths::RECEIVED)
-                    .join(cut.operation.to_string())
-                    .join("rejected/index.kvdb"),
+                &self.rejected_directory(address.volume, cut.operation).join("rejected/index.kvdb"),
                 512 * 1024,
             )?;
             cut.verify_index(&original)?;
@@ -174,20 +180,21 @@ impl LocalStore {
         if current.entry != source.entry
             || current.permissions != source.permissions
             || current.kind != source.kind
+            || current.legacy_schema != source.legacy_schema
         {
             return Err(Error::LocalContention("entry changed during recovery preparation"));
         }
+        let index = self.db(address.volume, DatabaseId::Index)?;
+        let mut tx = index.begin_write_with_delta(now_unix_secs(), MAX_REPLICA_DELTA_BYTES)?;
+        super::entry_blobs::stamp_publication(&mut info.kind)?;
+        volume_index::create_copy_at_path(&mut tx, id, name, &info, source.legacy_schema.as_ref())?;
+        volume_index::mark_backing_ready(&mut tx, id)?;
         if let Some(prepared) = &prepared {
             prepared.publish(
                 &self.path.join(crate::paths::VOLUMES).join(address.volume.to_string()),
                 id,
             )?;
         }
-        let index = self.db(address.volume, DatabaseId::Index)?;
-        let mut tx = index.begin_write_with_delta(now_unix_secs(), MAX_REPLICA_DELTA_BYTES)?;
-        super::entry_blobs::stamp_publication(&mut info.kind)?;
-        volume_index::create_at_path(&mut tx, id, name, &info)?;
-        volume_index::mark_backing_ready(&mut tx, id)?;
         let delta = tx.commit_with_delta()?;
         self.changes.publish(address.volume, DatabaseId::Index, delta);
         IndexSnapshot::new(index.begin_read()?).live_entry(id)
@@ -205,7 +212,7 @@ impl LocalStore {
         snapshot.authorize_retained_read(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), address.entry, Permission::Read)?,
             address.entry,
         )
     }
@@ -239,8 +246,7 @@ impl LocalStore {
         let archive = retained_cut
             .as_ref()
             .map(|retained| {
-                let directory =
-                    self.path.join(crate::paths::RECEIVED).join(retained.operation.to_string());
+                let directory = self.rejected_directory(address.volume, retained.operation);
                 retained.verify(&directory)?;
                 Ok::<_, Error>(directory.join("rejected"))
             })
@@ -283,13 +289,12 @@ impl LocalStore {
                 snapshot.backing_ready(address.entry)
             }
         };
-        if !matches!(entry.info.kind, EntryKind::Blob { .. })
-            && (!backing_ready()? || snapshot.schema_pending(address.entry)?)
-        {
+        if !matches!(entry.info.kind, EntryKind::Blob { .. }) && (!backing_ready()?) {
             return Err(Error::NotFound("retained entry backing is unavailable"));
         }
         let kind = retained_kind(&snapshot, &entry, revision)?;
-        let source = Source { entry, permissions, kind, gate, epoch, archive };
+        let legacy_schema = copy_legacy_schema(&snapshot, &entry, cut.is_some())?;
+        let source = Source { entry, permissions, kind, legacy_schema, gate, epoch, archive };
         source.check()?;
         Ok(source)
     }
@@ -333,7 +338,7 @@ impl LocalStore {
                 .blob_cache
                 .lock()
                 .map_err(|_| Error::Internal("blob cache lock is poisoned"))?;
-            self.open_entry_blob(digest).map_err(io)?
+            self.open_entry_blob(address.volume, digest).map_err(io)?
         };
         let prepared = self.prepare_entry_blob(address.volume, id, revision, &mut file)?;
         let mut source_kind = source.kind.clone();
@@ -361,7 +366,7 @@ impl LocalStore {
                 retained.authorize_retained_read(
                     policy.volume(),
                     policy.default_permissions(),
-                    self.data_actor(access, policy.volume())?,
+                    self.entry_actor(access, policy.volume(), address.entry, Permission::Read)?,
                     address.entry,
                 )
             }
@@ -381,6 +386,21 @@ impl LocalStore {
             hook()?;
         }
         Ok(())
+    }
+}
+
+fn copy_legacy_schema(
+    snapshot: &IndexSnapshot<'_, RedbStorage>,
+    entry: &VolumeEntry,
+    archived: bool,
+) -> Result<Option<Schema>> {
+    if entry.info.protocol != Some(DatabaseProtocol::Kvdb) {
+        return Ok(None);
+    }
+    if archived {
+        snapshot.source_legacy_object_schema(entry.id)
+    } else {
+        snapshot.legacy_object_schema(entry.id)
     }
 }
 

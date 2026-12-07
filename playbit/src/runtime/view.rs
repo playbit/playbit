@@ -1967,7 +1967,7 @@ mod tests {
             let mut encoder = encoder_state.view();
             encoder.column_start();
             for _ in 0..rows {
-                encoder.text(TextStyle::Body, "Representative local TODO row");
+                encoder.text(TextStyle::Body, "Representative local list row");
             }
             encoder.column_end();
             let bytes = encoder.finish();

@@ -20,7 +20,6 @@ struct TargetApp {
 impl TargetApp {
     fn current(&self, shell: &Shell) -> bool {
         !shell.signing_out
-            && !shell.channel_switching
             && shell.account.id == self.account
             && shell.sessions_window == Some(self.owner)
             && shell.send.same_worker(&self.worker)

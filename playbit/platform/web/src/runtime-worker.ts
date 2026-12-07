@@ -21,7 +21,7 @@ import { guestOperations } from "./guest-operations.ts";
 import { operationSupported } from "./guest-imports.ts";
 import { GuestWork } from "./guest-work.ts";
 import type { GuestEvent, QueuedEvent, WorkExports } from "./guest-work.ts";
-import { IDENTITY_CHANGED, type GuestIdentity, type ObjectHost, type LogConnection } from "./guest-operations.ts";
+import { IDENTITY_CHANGED, type GuestIdentity, type GuestHost } from "./guest-operations.ts";
 import { prepareGuest, resolvedSession } from "./updates.ts";
 import type { GuestInstance, SessionResolution } from "./updates.ts";
 import { personalSelections, validateSelection, MAX_PERSONAL_VOLUMES } from "./personal.ts";
@@ -39,6 +39,7 @@ import { VolumePublication, LocalVolumeChanged, PublicationUncertain, copyVolume
 import { retainRejectedCut } from './volume-archive.ts';
 import { openRecoveryIndex, openRecoveryDatabase, openRecoveryFile, type RecoveryCut } from './volume-recovery.ts';
 import type { OfflineEntry } from './runtime-protocol.ts';
+import { enqueueAppend, waitForAppend, type AppendAuthority } from './bloblog-outbox.ts';
 import { bloblogPage } from './bloblog.ts';
 import type { PreparedVolume, VolumeWriteEpoch } from './volume-publication.ts';
 import { LiveReplication, replicaAddress, replicaSource } from "./live-replication.ts";
@@ -49,6 +50,7 @@ import { unsupportedAccount } from './account-format.ts';
 import type { AccountOutboxRecord } from './account-outbox.ts';
 import { AccountSignal } from './account-notices.ts';
 import { AccountReplica } from './account-replica.ts';
+import { accountCipher } from './account-record.ts';
 import type { ApDescription, ApOperation, ApResponse, ApStatus } from './ap-protocol.ts';
 import { advisoryOperation, type AdvisoryOperation } from './ap-protocol.ts';
 import { base64url, type CatalogVolume } from "./recovery.ts";
@@ -64,7 +66,7 @@ export type PersonalCatalogEntry = CatalogVolume;
 // The runtime host (playbit.wasm) exports this worker calls: every function takes
 // u32 (or one u64) arguments and returns an i32 status or length.
 type HostCall = (...args: number[]) => number;
-interface HostExports extends ObjectHost, WorkExports {
+interface HostExports extends GuestHost, WorkExports {
     memory: WebAssembly.Memory;
     pb_input: (length: number) => number;
     pb_automatic_needed: () => number;
@@ -86,7 +88,6 @@ interface HostExports extends ObjectHost, WorkExports {
     pb_blob_hash_close: (id: number) => number;
     pb_bloblog_checkpoint: (length: number) => number;
     pb_bloblog_receive: (length: number) => number;
-    pb_bloblog_cache_append: (length: number) => number;
     pb_web_bloblog_address: (entry: number) => number;
     pb_blob_pending: (length: number) => number;
     pb_blob_acknowledge: (length: number) => number;
@@ -543,7 +544,6 @@ const operations = guestOperations({
         }
         return channelClient;
     },
-    logConnection,
     appendLog,
     readLog,
     memory: guestMemory,
@@ -566,34 +566,25 @@ const operations = guestOperations({
     revision: () => `${dataRevision}:${profile.session.resolved_build_id}:${JSON.stringify(activeGrants)}`,
     ready: operationsReady,
 });
-async function logConnection(): Promise<LogConnection> {
-    const expires = Date.now() + 30000;
-    const status = await ap('status') as ApStatus;
-    if (!status.connected || !replicas?.run?.active || replicas.run.stopped) throw new AbiError(-5);
-    return { generation: status.connectionCount, expires };
-}
-async function appendLog(prepared: Uint8Array<ArrayBuffer>, appendId: Uint8Array<ArrayBuffer>, connection: LogConnection): Promise<void> {
-    if (prepared.length < 36 || prepared.length > 65672) throw new AbiError(-3);
-    await authorizedStep(() => {
-        if (Date.now() >= connection.expires) throw new AbiError(-5);
-        if (host.exports.pb_live_peek() !== 0) throw new AbiError(-5);
-    });
+async function appendLog(prepared: Uint8Array<ArrayBuffer>, appendId: Uint8Array<ArrayBuffer>, submitted: () => void, signal?: AbortSignal): Promise<void> {
+    if (prepared.length < 36 || prepared.length > 65672 || prepared[31]! > 104) throw new AbiError(-3);
     const volume = encodeId(prepared.subarray(0, 16)), log = encodeId(prepared.subarray(16, 31));
-    const personal = personalReplica(volume);
-    const operation = { op: 'publish_bloblog', operation_id: encodeId(random(16)), append_id: encodeId(appendId),
-        session_id: personal ? null : profile.session.id, build_id: personal ? null : profile.session.resolved_build_id,
-        volume_id: volume, log_id: log, required_features: ['bloblog-append-v1'] };
-    try {
-        await ap('publishReplica', operation, prepared.slice(32 + prepared[31]!), connection.generation);
-    } catch (error) {
-        const failure = error as { serviceCode?: string; code?: string };
-        throw new AbiError(failure.code === 'bloblog-denied' ? -2 : failure.serviceCode === 'operation_conflict' ? -10
-            : failure.code === 'bloblog-offline' ? -5
-            : failure.serviceCode && failure.serviceCode !== 'operation_uncertain' ? -5 : -15);
+    const scope = { deployment: selectedChannel, account: profile.account };
+    const session = profile.session.id;
+    let authority: AppendAuthority = { kind: 'session', session, build: profile.session.resolved_build_id,
+        proof, replica: profile.session.shared_volume ?? profile.session.root_volume };
+    if (volume === creationScope?.user_volume && automaticSlots.has(volume)) {
+        if (!replicaVolumeCurrent(volume)) throw new AbiError(-2);
+        authority = { kind: 'user', session };
+    } else if (personalSlots.has(volume)) {
+        const grant = activeGrants.find(item => item.volume === volume && item.write);
+        if (!grant) throw new AbiError(-2);
+        authority = { kind: 'personal', session, incarnation: grant.incarnation };
     }
-    try {
-        await authorizedStep(() => { hostInput(prepared); hostOutput(host.exports.pb_bloblog_cache_append(prepared.length)); });
-    } catch { /* The remote commit remains successful when its local cache fails. */ }
+    const intent = { volume, log, append: encodeId(appendId), authority };
+    const sequence = await withAccountAuthority(scope.account, () => enqueueAppend(scope, intent, prepared.subarray(32 + prepared[31]!)));
+    submitted();
+    if (sequence) await waitForAppend(scope, intent, sequence, signal);
 }
 function logPageHasEntries(bytes: Uint8Array<ArrayBuffer>): boolean {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -656,6 +647,7 @@ async function drainGuest(accepted: Promise<unknown>) {
     await localStep(() => {
         operations.cancelWake();
         guestWork.deactivate();
+        operations.data.drainAppends();
         guest?.deadline?.deactivate();
     });
     while (guestWork.pending || operations.data.waiting) {
@@ -1168,7 +1160,7 @@ function requireCurrentTransfer(current: () => boolean): void {
     if (closed || closing || !current()) throw failure('replica-gap', 'Database synchronization retired');
 }
 async function transferDatabase(volume: InvitationVolume | null, database: DatabaseId, direction: "pull" | "push",
-    version: string | undefined, step: Step, current: () => boolean, preparedSlot?: number, entry_scope?: string) {
+    version: string | undefined, step: Step, current: () => boolean, preparedSlot?: number, entry_scope?: string, recoveryFences?: Set<string>) {
     requireCurrentTransfer(current);
     const personal = volume && personalReplica(volume.id);
     const operation = volume ? { op: "sync_database", operation_id: encodeId(random(16)), session_id: personal ? null : profile.session.id,
@@ -1225,8 +1217,8 @@ async function transferDatabase(volume: InvitationVolume | null, database: Datab
                     await step(() => { hostInput(terminal); hostOutput(host.exports.pb_sync_step(terminal.length)); });
                 }
                 // Account synchronization is only requested once the account replica is open.
-                if (!volume && direction === 'pull') await accountReplica!.inspectSync(current);
-                await step(() => hostOutput(host.exports.pb_sync_finish(1))); started = false;
+                if (!volume && direction === 'pull') await accountReplica!.inspectSync(current, recoveryFences);
+                await step(() => hostOutput(host.exports.pb_sync_finish(recoveryFences ? 0 : 1))); started = false;
                 break;
             }
         }
@@ -2000,6 +1992,42 @@ async function openStorageResources(): Promise<OpfsResources> {
         return new OpfsResources(writerSpools, stagingSpools);
     } catch (error) { for (const file of [...writerSpools, ...stagingSpools]) file.close(); throw error; }
 }
+// Run on a one-shot worker. An empty comparison tree makes the ordinary AP
+// pull visit every record. The inspected journal is discarded after validation.
+async function readRecoveryFences(account: string, secret: Uint8Array<ArrayBuffer>): Promise<string[]> {
+    if (profile || accountReplica || recoveryList) throw Error('Recovery needs an idle worker');
+    await requireAccountAuthority(account);
+    const cipher = await accountCipher(account, secret);
+    if ((await ap('connect')).account !== account) throw Error('Recovery connection belongs to another account');
+    return navigator.locks.request('playbit-recovery-fences', async () => {
+        const origin = await navigator.storage.getDirectory();
+        const scratch = 'playbit.recovery-fences'; // Outside the playbit-PROFILE guest namespace.
+        directory = await origin.getDirectoryHandle(scratch, { create: true });
+        try {
+            storageResources = await openStorageResources();
+            await loadHost();
+            setScopeAddresses(readScopeAddresses);
+            const file = await spool('account.kvdb');
+            try { file.truncate(0); } catch (error) { file.close(); throw error; }
+            stores.set(0, await openStore(file));
+            const input = encoder.encode(JSON.stringify({ account, replica_id: replicaId() }));
+            hostInput(input); hostOutput(host.exports.pb_account_open(input.length));
+            accountReplica = new AccountReplica(account, cipher, async (name, bytes) => {
+                if (bytes) hostInput(bytes);
+                return hostOutput((host.exports[name] as HostCall)(...(bytes ? [bytes.length] : [])));
+            });
+            const deleted = new Set<string>();
+            await transferDatabase(null, 'index', 'pull', undefined, action => action(), () => true,
+                undefined, undefined, deleted);
+            await requireAccountAuthority(account);
+            return [...deleted];
+        } finally {
+            closeStorage();
+            await origin.removeEntry(scratch, { recursive: true });
+        }
+    });
+}
+
 // One tab owns the account-only cache. Other recovery lists receive the same
 // IndexedDB projection notices and can take over when the owner leaves.
 function watchRecoveryList(account: string): void {
@@ -2089,7 +2117,7 @@ async function open(args: RuntimeOpenArgs) {
     console.info("Playbit web", decoder.decode(hostOutput(host.exports.pb_version())));
     let prepared;
     if (!managed) {
-        const name = args.app === "note" ? "shared-note" : args.app === "kart" ? "micro-kart" : "todo";
+        const name = args.app === "kart" ? "micro-kart" : "shared-note";
         let sessionId = profile?.session.id;
         if (!sessionId) {
             const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
@@ -2128,7 +2156,10 @@ async function open(args: RuntimeOpenArgs) {
             local = prepared!.initializer;
         }
     }
-    if (managed) await openAccountReplica();
+    if (managed) {
+        await openAccountReplica();
+        if ((await accountReplica?.profile())?.deletedVolumes.has(profile.root.id)) throw Error('Volume was deleted from this account');
+    }
     if (managed && !profile.app_name) {
         progress("Resolving the invited app version…");
         await ap("connect");
@@ -2294,7 +2325,10 @@ async function offlineRestore(request: Extract<RuntimeRequest, { method: 'offlin
         const slot = attach(await openRecoveryIndex(directory, publication, volume, cut, storageResources, blobHash, yieldPreparation, check));
         const prepared = await localStep(() => {
             const value = call<{ entry: string; blob: FileReference | null; database: boolean }>(host.exports.pb_recovery_begin, { volume, cut: generation, entry, name, slot });
-            started = true; return value;
+            started = true;
+            // Historical schema preflight opens and aborts an index writer in this turn.
+            revision = epoch.capture();
+            return value;
         });
         if (prepared.blob) {
             releaseBlob = blobs.retain(prepared.blob);
@@ -2971,6 +3005,8 @@ async function handle({ id, method, args }: RuntimeRequest, accepted?: AcceptedI
         let result;
         if (method === "scope_addresses") {
             result = await readScopeAddresses(args);
+        } else if (method === "recovery_fences") {
+            result = await readRecoveryFences(args.account, args.secret);
         } else if (method === "watch_recovery") {
             watchRecoveryList(args.account); result = {};
         } else if (method === "open") {

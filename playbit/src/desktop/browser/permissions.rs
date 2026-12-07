@@ -99,7 +99,7 @@ impl Browser {
         }
         self.permission_names.online = online;
         if online {
-            self.permission_names.resolved.retain(|_, name| name.is_some());
+            self.permission_names.resolved.clear();
             self.permission_names.failed.clear();
         } else {
             self.permission_names.pending = None;

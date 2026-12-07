@@ -432,12 +432,8 @@ impl Apps {
                 Err(error) => return Err(error),
             }
         }
-        for (generation, token, creation) in app.inbox.ready() {
-            let result = if creation {
-                app.instance.notify_creation(generation, token)
-            } else {
-                app.instance.notify_data(generation, token)
-            };
+        for (generation, token) in app.inbox.ready() {
+            let result = app.instance.notify_data(generation, token);
 
             match result {
                 Ok(()) => {}

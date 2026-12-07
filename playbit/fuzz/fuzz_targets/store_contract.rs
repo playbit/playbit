@@ -3,9 +3,7 @@
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use playbit::store::object_contract::{
-    Acl, EntryAcl, FieldEdit, Grant, ObjectFields, Permission, Schema, Subject,
-};
+use playbit::store::object_contract::{Acl, EntryAcl, Grant, Permission, Subject};
 use playbit::store::{
     DatabaseId, DatabasePolicy, EntryId, Id, Invitation, MAX_ENVELOPE_BYTES,
     MAX_REPLICA_DELTA_BYTES, MetadataPolicy, ReplicaReader, Volume, envelope_text,
@@ -65,51 +63,13 @@ fn envelope(data: &[u8]) {
     }
 }
 
-fn schemas(data: &[u8]) {
-    if let Ok((mut previous, next)) = serde_json::from_slice::<(Schema, Schema)>(data) {
-        let before = previous.clone();
-        if previous.establish(&next).is_ok() {
-            assert!(previous.validate().is_ok());
-            assert!(before.validate_successor(&previous).is_ok());
-            let established = previous.clone();
-            previous.establish(&next).expect("repeated establishment");
-            assert_eq!(previous, established);
-        } else {
-            assert_eq!(previous, before, "rejection leaves the schema unchanged");
-        }
-    }
+fn permissions(data: &[u8]) {
     if let Ok(acl) = serde_json::from_slice::<Acl>(data) {
         assert!(!acl.permits(None, Permission::Write));
         assert!(!acl.permits(None, Permission::ManagePermissions));
         if acl.validate().is_err() {
             assert!(!acl.permits(None, Permission::Read));
         }
-    }
-}
-
-fn fields(data: &[u8]) {
-    let Ok((schema, mut fields, edit)) =
-        serde_json::from_slice::<(Schema, ObjectFields, FieldEdit)>(data)
-    else {
-        return;
-    };
-    if schema.validate().is_err() {
-        return;
-    }
-    let before = fields.clone();
-    match fields.apply(&schema, &edit) {
-        Ok(true) => {
-            assert_eq!(fields.fields[&edit.field_id].stamp, edit.stamp);
-            let updated = fields.clone();
-            assert!(!fields.apply(&schema, &edit).expect("idempotent field edit"));
-            assert_eq!(fields, updated);
-            for (key, cell) in before.fields {
-                if key != edit.field_id {
-                    assert_eq!(fields.fields.get(&key), Some(&cell));
-                }
-            }
-        }
-        _ => assert_eq!(fields, before, "rejected or stale edits do not mutate"),
     }
 }
 
@@ -155,7 +115,7 @@ fn policies() -> &'static [DatabasePolicy; 3] {
                     },
                     name: entry.to_string(),
                     created_revision: entry,
-                    kind: EntryKind::ObjectDb { schema: Schema::default() },
+                    kind: EntryKind::KvDb {},
                     protocol: Some(DatabaseProtocol::Kvdb),
                     initial_permissions: permissions,
                 },
@@ -170,7 +130,7 @@ fn policies() -> &'static [DatabasePolicy; 3] {
 
 fn deltas(data: &[u8]) {
     let [index, readable, denied] = policies();
-    // Entry Read admits the whole backing; no object-level filtering remains.
+    // Entry Read admits the whole backing.
     for policy in [index, readable] {
         if let Ok(projected) = project_replica_delta(policy, ReplicaReader::Service, data) {
             assert!(projected.len() <= MAX_REPLICA_DELTA_BYTES);
@@ -205,21 +165,10 @@ fn blobs(data: &[u8]) {
 }
 
 fn root_initialization(data: &[u8]) {
-    use playbit::store::{
-        InitialDatabaseKind, MAX_ROOT_INITIAL_OBJECTS, MAX_ROOT_INITIALIZATION_BYTES,
-        RootInitialization,
-    };
+    use playbit::store::{MAX_ROOT_INITIALIZATION_BYTES, RootInitialization};
     if let Ok(declaration) = RootInitialization::from_json(data) {
         assert!(data.len() <= MAX_ROOT_INITIALIZATION_BYTES);
         assert!(declaration.databases.len() + declaration.blobs.len() <= 64);
-        let mut object_count = 0;
-        for database in &declaration.databases {
-            if let InitialDatabaseKind::ObjectDb { schema, objects } = &database.kind {
-                assert!(schema.validate().is_ok());
-                object_count += objects.len();
-            }
-        }
-        assert!(object_count <= MAX_ROOT_INITIAL_OBJECTS);
         assert!(declaration.permissions.validate().is_ok());
         let canonical = serde_json::to_vec(&declaration).expect("serializable declaration");
         assert!(canonical.len() <= MAX_ROOT_INITIALIZATION_BYTES);
@@ -227,22 +176,6 @@ fn root_initialization(data: &[u8]) {
             RootInitialization::from_json(&canonical).expect("canonical declaration is valid");
         assert_eq!(serde_json::to_vec(&repeated).expect("serializable declaration"), canonical);
     }
-}
-
-fn object_database_sources(data: &[u8]) {
-    use kvdb::{
-        Clock,
-        sync::{Delta, EntState},
-    };
-    let Some((key_length, rest)) = data.split_at_checked(1) else { return };
-    let Some((key, value)) = rest.split_at_checked(key_length[0] as usize) else { return };
-    let delta = Delta {
-        key,
-        local: EntState::Missing,
-        remote: EntState::Present { value, clock: Clock { time: 100, count: 1 } },
-    };
-    let _ = playbit::store::object_database::validate_source(&delta, None, false);
-    let _ = playbit::store::object_database::validate_source(&delta, Some(id(9)), true);
 }
 
 fn client_records(data: &[u8]) {
@@ -255,7 +188,6 @@ fn client_records(data: &[u8]) {
     let _ = record::read::<Volume>(data);
     let _ = record::decode::<playbit::store::volume_index::EntryInfo>(data);
     let _ = record::decode::<playbit::store::volume_index::EntryRevision>(data);
-    let _ = record::decode::<playbit::store::object_contract::FieldCell>(data);
     let _ = playbit::store::account::Record::decode(data);
     let _ = playbit::store::account::Record::browser_plaintext(data);
 }
@@ -270,14 +202,12 @@ fuzz_target!(|data: &[u8]| {
     if data.len() > MAX_REPLICA_DELTA_BYTES + 1 {
         return;
     }
-    match mode % 8 {
+    match mode % 6 {
         0 => envelope(data),
-        1 => schemas(data),
-        2 => fields(data),
-        3 => deltas(data),
-        4 => blobs(data),
-        5 => root_initialization(data),
-        6 => object_database_sources(data),
+        1 => permissions(data),
+        2 => deltas(data),
+        3 => blobs(data),
+        4 => root_initialization(data),
         _ => client_records(data),
     }
 });

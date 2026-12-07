@@ -226,7 +226,6 @@ impl Browser {
             };
             Some(next)
         };
-        self.retire_record_selection(cx);
         self.retire_kv_selection(cx);
         self.clear_entry_view(cx);
         self.catalog.columns.truncate(index + 1);
@@ -331,7 +330,6 @@ impl Browser {
             if let Some(details) = self.details.as_deref().cloned() {
                 self.receive_details(details, cx);
             } else if !self.has_entry_draft(cx) {
-                self.retire_record_selection(cx);
                 self.retire_kv_selection(cx);
                 self.clear_selected_view(cx);
             }

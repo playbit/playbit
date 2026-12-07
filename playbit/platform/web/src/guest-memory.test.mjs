@@ -82,13 +82,3 @@ test('result capture bounds aggregate bytes before copying and copies using each
     assert.deepEqual([...new Uint8Array(memory.buffer, 768, 3)], [9,9,9]);
     data.setUint32(48, 5, true); assert.throws(() => captureResult(memory, 16, ABI.capabilities, layouts, 8, 65536), error => error.status === -9);
 });
-
-test('nested mutation input uses caller strides and rejects semantic tails before staging', () => {
-    const memory = new WebAssembly.Memory({ initial: 1 }), data = new DataView(memory.buffer);
-    initialize(memory, 64, 48); data.setUint32(88, 256, true); data.setUint32(92, 2, true); data.setUint32(96, 88, true); data.setUint32(100, 1, true);
-    initialize(memory, 256, 88); initialize(memory, 344, 88); data.setUint32(264, 2, true); data.setUint32(352, 2, true);
-    const input = new Input(memory), fields = input.changes(64, 1, 48), staged = input.finish(), normalized = new DataView(staged.buffer);
-    assert.equal(normalized.getUint32(fields, true), 40); assert.equal(normalized.getUint32(fields + 32, true), 80);
-    const values = normalized.getUint32(fields + 24, true); assert.equal(normalized.getUint32(values, true), 80); assert.equal(normalized.getUint32(values + 80, true), 80);
-    data.setUint8(424, 1); assert.throws(() => new Input(memory).changes(64, 1, 48), error => error.status === -7);
-});

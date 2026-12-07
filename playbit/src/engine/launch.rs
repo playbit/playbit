@@ -325,52 +325,28 @@ fn provider_owner_running(profile: &Path, owner_engine: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Check the destination before an explicit switch stops the source engine.
-#[cfg(all(target_os = "macos", feature = "desktop"))]
-pub(crate) fn check_switch_destination(
-    channel: crate::release_channel::ReleaseChannel,
-    executable: &Path,
-) -> Result<()> {
-    let home = dirs::home_dir().ok_or("Home directory is unavailable")?;
-    let destination = super::profile::default_path(&home, channel);
-    let state = super::profile::default_runtime_path(&home, channel);
-    check_switch_owner(&state, executable)?;
-    if let Some(stream) = connect_endpoint(&destination)? {
-        Peer::capture_at(&stream, Some(&executable.canonicalize()?))?;
-    }
-    Ok(())
-}
-
-#[cfg(all(target_os = "macos", any(feature = "desktop", test)))]
-fn check_switch_owner(state: &Path, executable: &Path) -> Result<()> {
-    if let Some(owner) = super::launch_agent::read_owner(state)?
-        && owner.try_exists()?
-        && executable_for(&owner.join("Contents/MacOS/Playbit"))? != executable.canonicalize()?
-    {
-        return Err(
-            "Another installation manages this environment. Open that Playbit app to use it."
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// Hold startup admission while ServiceManagement retires a drained job. A
 /// foreign extension can request a cold launch without the updater's client
 /// lease, so the per-profile launch lock also covers this cutover.
 #[cfg(target_os = "macos")]
-pub(super) fn drained_service(profile: &Path) -> Result<Option<fs::File>> {
-    if !profile.try_exists()? {
-        return Ok(None);
-    }
-    let paths = crate::paths::Paths::for_profile(profile)?;
-    let lock = try_launch_lock(profile, &paths)?.ok_or(START_IN_PROGRESS)?;
-    if connect_endpoint(profile)?.is_some() {
-        return Err(
-            "Close the running Playbit engine before retiring its background service.".into()
-        );
-    }
-    Ok(Some(lock))
+pub(super) fn drained_service(
+    profile: &Path,
+) -> Result<(super::recovery_endpoint::Endpoint, Option<fs::File>)> {
+    let admission = if profile.try_exists()? {
+        let paths = crate::paths::Paths::for_profile(profile)?;
+        let lock = try_launch_lock(profile, &paths)?.ok_or(START_IN_PROGRESS)?;
+        if connect_endpoint(profile)?.is_some() {
+            return Err(
+                "Close the running Playbit engine before retiring its background service.".into()
+            );
+        }
+        Some(lock)
+    } else {
+        None
+    };
+    // A removed profile or closed socket can still have a draining engine.
+    // Retain its external lifetime lease through unregistration and publication.
+    Ok((super::recovery_endpoint::Endpoint::reserve(profile)?, admission))
 }
 
 /// Drain only this installation's engines. Return whether the caller can
@@ -682,26 +658,103 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn explicit_switch_preserves_an_idle_owner_and_allows_a_relocated_app() {
-        let directory = tempfile::tempdir().unwrap();
-        let owner = directory.path().join("Playbit.app");
-        let executable = std::env::current_exe().unwrap();
-        fs::create_dir(&owner).unwrap();
-        super::super::profile::write_state(
-            directory.path(),
-            "agent-owner",
-            owner.as_os_str().as_encoded_bytes(),
+    fn signed_fixture(root: &Path, id: &str) -> PathBuf {
+        let path = root.join(id);
+        fs::copy("/bin/echo", &path).unwrap();
+        let result = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", id])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        path
+    }
+
+    #[cfg(target_os = "macos")]
+    fn development_fixture(app: &Path, pb: &Path, helper: &Path) -> PathBuf {
+        let contents = app.join("Contents");
+        let controller = contents.join("MacOS/pb");
+        let engine = executable_for(&controller).unwrap();
+        fs::create_dir_all(controller.parent().unwrap()).unwrap();
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::copy(pb, &controller).unwrap();
+        fs::copy(helper, &engine).unwrap();
+        fs::copy("/bin/echo", contents.join("MacOS/Playbit")).unwrap();
+        fs::create_dir_all(contents.join("Frameworks")).unwrap();
+        fs::write(contents.join("Frameworks/libplaybit_runtime.dylib"), b"runtime").unwrap();
+        fs::write(
+            contents.join("Info.plist"),
+            include_str!("../../platform/macos/Info.plist")
+                .replace("@PLAYBIT_APP_ID@", "playbit.engine.debug"),
         )
         .unwrap();
-        assert!(check_switch_owner(directory.path(), &executable).is_err());
-        fs::rename(&owner, directory.path().join("Relocated.app")).unwrap();
-        check_switch_owner(directory.path(), &executable).unwrap();
+        fs::write(
+            contents.join("Helpers/playbit-engine.app/Contents/Info.plist"),
+            include_str!("../../platform/macos/engine-Info.plist")
+                .replace("@PLAYBIT_APP_ID@", "playbit.engine.debug.helper"),
+        )
+        .unwrap();
+        engine
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn switching_a_borrowed_engine_leaves_the_recorded_and_legacy_owners_running() {
+    fn cold_start_preserves_an_idle_owner_and_allows_a_relocated_app() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().canonicalize().unwrap();
+        let owner = state.join("Previous.app");
+        let opening = state.join("Current.app");
+        let destination = state.join("profile");
+        let pb = signed_fixture(&state, "pb");
+        let helper = signed_fixture(&state, "playbit.engine.debug.helper");
+        let old_engine = development_fixture(&owner, &pb, &helper);
+        let executable = development_fixture(&opening, &pb, &helper);
+        let check =
+            || super::super::launch_agent::keep_foreign_owner(&destination, &owner, &executable);
+        assert!(check().unwrap(), "complete foreign owner");
+        let contents = owner.join("Contents");
+        let controller = contents.join("MacOS/pb");
+        let runtime = contents.join("Frameworks/libplaybit_runtime.dylib");
+        fs::remove_file(&runtime).unwrap();
+        assert!(!check().unwrap());
+        fs::copy("/bin/echo", &controller).unwrap();
+        assert!(check().unwrap(), "certificate-signed controller and ad-hoc helper");
+        fs::remove_file(&controller).unwrap();
+        let draining = super::super::recovery_endpoint::Endpoint::reserve(&destination).unwrap();
+        assert!(check().unwrap_err().to_string().contains("still running"));
+        drop(draining);
+        assert!(!check().unwrap());
+
+        fs::write(runtime, b"runtime").unwrap();
+        fs::copy(&pb, &controller).unwrap();
+        fs::write(contents.join("Info.plist"), b"<plist><dict>").unwrap();
+        assert!(!check().unwrap());
+        fs::remove_file(contents.join("Info.plist")).unwrap();
+        fs::remove_file(&controller).unwrap();
+        assert!(!check().unwrap());
+        fs::create_dir_all(contents.join("Library/LaunchAgents")).unwrap();
+        assert!(check().unwrap(), "evidence of a managed job");
+        fs::remove_dir(contents.join("Library/LaunchAgents")).unwrap();
+        fs::copy("/bin/echo", opening.join("Contents/MacOS/pb")).unwrap();
+        assert!(check().unwrap(), "a signed opener cannot claim a partial owner");
+        fs::copy(&pb, opening.join("Contents/MacOS/pb")).unwrap();
+        fs::remove_file(old_engine).unwrap();
+        assert!(check().unwrap(), "an unidentifiable partial owner");
+        let relocated = state.join("Relocated.app");
+        fs::rename(&owner, &relocated).unwrap();
+        assert!(!check().unwrap());
+        std::os::unix::fs::symlink(&relocated, &owner).unwrap();
+        assert!(check().unwrap(), "the linked installation exists");
+        fs::rename(&relocated, state.join("MovedAgain.app")).unwrap();
+        let draining = super::super::recovery_endpoint::Endpoint::reserve(&destination).unwrap();
+        assert!(check().unwrap_err().to_string().contains("still running"));
+        drop(draining);
+        assert!(!check().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retiring_a_borrowed_engine_leaves_the_recorded_and_legacy_owners_running() {
         const SOCKET: &str = "PLAYBIT_BORROWED_ENGINE_TEST_SOCKET";
         const RELEASE: &[u8; 1] = b"R";
         if let Some(socket) = std::env::var_os(SOCKET) {
@@ -741,7 +794,7 @@ mod tests {
             command
                 .args([
                     "--exact",
-                    "engine::launch::tests::switching_a_borrowed_engine_\
+                    "engine::launch::tests::retiring_a_borrowed_engine_\
                      leaves_the_recorded_and_legacy_owners_running",
                 ])
                 .env(SOCKET, &socket)
@@ -761,7 +814,20 @@ mod tests {
                 panic!("Borrowed engine fixture did not connect within {timeout:?}: {status:?}");
             }
             let (stream, _) = listener.accept().unwrap();
-            let result = retire_owned_engine(stream, originating_engine, owner);
+            // Released helpers persist their physical app path as raw bytes.
+            // Authenticate the live child against the record consumed by Finder.
+            if let Some(owner) = owner {
+                super::super::profile::write_state(
+                    &root,
+                    "agent-owner",
+                    owner.as_os_str().as_encoded_bytes(),
+                )
+                .unwrap();
+            } else if root.join("agent-owner").exists() {
+                fs::remove_file(root.join("agent-owner")).unwrap();
+            }
+            let recorded = super::super::launch_agent::read_owner(&root).unwrap();
+            let result = retire_owned_engine(stream, originating_engine, recorded.as_deref());
             if allowed {
                 assert!(!result.unwrap());
             } else {

@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used, reason = "Tests assert successful persistent summary fixtures.")]
 use super::*;
-use crate::store::object_contract::{FieldDeclaration, TypeDeclaration, ValueType};
+use crate::store::volume_index::tests::write_large_birth;
 use kvdb::{CreateOptions, Db, storage::mem::MemStorage};
-use std::collections::BTreeMap;
 
 const WALL: u64 = kvdb::clock::EPOCH_UNIX_SECS + 1000;
 fn id(number: u64) -> EntryId {
@@ -13,7 +12,7 @@ fn id(number: u64) -> EntryId {
 fn database() -> Db<MemStorage> {
     Db::create(MemStorage::new(), &CreateOptions::syncable([7; 32], 0)).unwrap()
 }
-fn birth(number: u64, name: String, schema: Schema) -> EntryInfo {
+fn birth(number: u64, name: String) -> EntryInfo {
     EntryInfo {
         namespace: Default::default(),
         origin: crate::store::volume_index::namespace::Origin {
@@ -23,85 +22,17 @@ fn birth(number: u64, name: String, schema: Schema) -> EntryInfo {
         initial_permissions: EntryAcl::Inherit,
         created_revision: id(1000 + number),
         name,
-        kind: EntryKind::ObjectDb { schema },
+        kind: EntryKind::KvDb {},
         protocol: Some(DatabaseProtocol::Kvdb),
     }
 }
-fn schema(fields: BTreeMap<Id, FieldDeclaration>) -> Schema {
-    Schema {
-        types: BTreeMap::from([(
-            Id::from_bytes([4; 16]),
-            TypeDeclaration { name: "Row".into(), deprecated: false, fields },
-        )]),
-    }
-}
-fn fields(first: u64, count: u64, name_bytes: usize) -> BTreeMap<Id, FieldDeclaration> {
-    (first..first + count)
-        .map(|number| {
-            let mut bytes = [1; 16];
-            bytes[8..].copy_from_slice(&(number + 1).to_be_bytes());
-            let mut name = format!("field{number:04}");
-            name.extend(std::iter::repeat_n('x', name_bytes - name.len()));
-            (
-                Id::from_bytes(bytes),
-                FieldDeclaration {
-                    name,
-                    value_type: ValueType::Text,
-                    repeated: false,
-                    deprecated: false,
-                },
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn large_database_summaries_never_materialize_additive_schema() {
-    let database = database();
-    for number in 1..=3 {
-        let mut tx = database.begin_write(WALL).unwrap();
-        create(
-            &mut tx,
-            id(number),
-            &birth(number, format!("objects-{number}"), schema(BTreeMap::new())),
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        for batch in 0..32 {
-            let mut tx = database.begin_write(WALL + 1 + batch).unwrap();
-            establish_schema(
-                &mut tx,
-                id(number),
-                &schema(fields(batch * 32, 32, 255)),
-                id(2000 + batch),
-                &namespace::Origin { installation: Id::from_bytes([42; 16]), label: None },
-            )
-            .unwrap();
-            tx.commit().unwrap();
-        }
-    }
-    schema::MATERIALIZATION_VISITS.with(|visits| visits.set(0));
-    let snapshot = IndexSnapshot::new(database.begin_read().unwrap());
-    let page = snapshot.page(None, 64).unwrap();
-    assert_eq!(page.entries.len(), 3);
-    assert!(page.entries.iter().all(|entry| entry.kind == EntryType::ObjectDb));
-    assert_eq!(schema::MATERIALIZATION_VISITS.with(|visits| visits.get()), 0);
-    let listing =
-        snapshot.directory_entries(DirectoryTarget::Root, None, None, 64, str::cmp).unwrap();
-    assert!(matches!(listing, DirectoryListing::Page { entries, .. } if entries.len() == 3));
-    assert_eq!(schema::MATERIALIZATION_VISITS.with(|visits| visits.get()), 0);
-    assert!(serde_json::to_vec(&page).unwrap().len() < MAX_SERIALIZED_BYTES);
-    let EntryKind::ObjectDb { schema } = snapshot.entry(id(1)).unwrap().info.kind else { panic!() };
-    assert_eq!(schema.types[&Id::from_bytes([4; 16])].fields.len(), 1024);
-}
-
 #[test]
 fn summary_pages_keep_conflicts_retirement_and_the_pinned_name() {
     let database = database();
     let mut tx = database.begin_write(WALL).unwrap();
     for number in 1..=130 {
         let name = if number <= 2 { "same".into() } else { format!("objects-{number}") };
-        let entry = birth(number, name, Schema::default());
+        let entry = birth(number, name);
         if number == 2 {
             // A separately admitted offline birth bypasses local name rejection;
             // source and derived repair still share the publication transaction.
@@ -166,7 +97,7 @@ fn summary_wire_bound_includes_maximum_escaped_names() {
     let mut tx = database.begin_write(WALL).unwrap();
     for number in 1..=64 {
         let name = format!("{number:08}{}", "\\".repeat(MAX_ENTRY_COMPONENT_BYTES - 8));
-        create(&mut tx, id(number), &birth(number, name, Schema::default())).unwrap();
+        create(&mut tx, id(number), &birth(number, name)).unwrap();
     }
     tx.commit().unwrap();
     let snapshot = IndexSnapshot::new(database.begin_read().unwrap());
@@ -193,13 +124,9 @@ fn summary_wire_bound_includes_maximum_escaped_names() {
 #[test]
 fn summary_byte_boundary_skips_no_large_birth_and_rejects_oversized_name_values() {
     let database = database();
-    let initial = schema(fields(0, 100, 255));
-    let row_bytes = birth(1, "objects-1".into(), initial.clone()).canonical().unwrap().len();
-    assert!(row_bytes > MAX_ENTRY_PAGE_BYTES / 64);
     let mut tx = database.begin_write(WALL).unwrap();
     for number in 1..=65 {
-        create(&mut tx, id(number), &birth(number, format!("objects-{number}"), initial.clone()))
-            .unwrap();
+        write_large_birth(&mut tx, id(number), &birth(number, format!("data-{number}")));
     }
     tx.commit().unwrap();
     let snapshot = IndexSnapshot::new(database.begin_read().unwrap());

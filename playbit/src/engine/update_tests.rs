@@ -98,7 +98,7 @@ fn candidate_adoption_rechecks_current_revocation_and_personal_selection() {
                 .unwrap();
         }
         engine.finish_update(&old.id, Ok(candidate));
-        assert_eq!(engine.updates[&old.id].kind, UpdateKind::Failed);
+        assert_eq!(engine.updates[&old.id].status().kind, UpdateKind::Failed);
         assert_eq!(engine.services.store.session(&old.id).unwrap(), *old);
     }
 }
@@ -140,7 +140,7 @@ fn candidate_keeps_session_mounts_and_rejects_stale_selection() {
     engine.finish_update(&old.id, Ok(newer));
     let retained = engine.services.store.session(&old.id).unwrap();
     engine.finish_update(&old.id, Ok(stale));
-    assert_eq!(engine.updates[&old.id].kind, UpdateKind::Failed);
+    assert_eq!(engine.updates[&old.id].status().kind, UpdateKind::Failed);
     assert_eq!(engine.services.store.session(&old.id).unwrap(), retained);
 }
 
@@ -294,7 +294,7 @@ fn promoted_automatic_session_adopts_code_without_admitting_stale_guest_access()
             engine.finish_update(&old.id, Ok(candidate));
             if change == "none" {
                 assert_eq!(
-                    engine.updates.get(&old.id).map(|update| update.message.as_str()),
+                    engine.updates.get(&old.id).map(|update| update.status().message.as_str()),
                     None,
                     "automatic session candidate must be admitted after Root promotion"
                 );
@@ -308,7 +308,7 @@ fn promoted_automatic_session_adopts_code_without_admitting_stale_guest_access()
                     Err(crate::store::Error::AccessDenied("local session build changed"))
                 ));
             } else {
-                assert_eq!(engine.updates[&old.id].kind, UpdateKind::Failed);
+                assert_eq!(engine.updates[&old.id].status().kind, UpdateKind::Failed);
                 assert_eq!(store.session(&old.id).unwrap(), retained);
                 if change == "authority" {
                     assert!(store.kv_read(&prior_access, entry, b"task", 0, 64, None).is_err());
@@ -424,13 +424,16 @@ fn automatic_foreign_root_update_requires_candidate_provisioning() {
     let candidate = resolved(&engine, &old.id, &trapping_package());
     let target = candidate.candidate.resolved_build_id.clone();
     engine.finish_update(&old.id, Ok(candidate));
-    assert_eq!(engine.updates[&old.id].message, "access denied: root version provisioning");
+    assert_eq!(
+        engine.updates[&old.id].status().message,
+        "access denied: root version provisioning"
+    );
     assert_eq!(store.session(&old.id).unwrap(), old);
     owner.provision_version(&owner_access, root.id, &target).unwrap();
     controls(&owner, &store, root.id, directory.path());
     let candidate = resolved_build(&engine, &old.id, &target);
     engine.finish_update(&old.id, Ok(candidate));
-    assert_eq!(engine.updates.get(&old.id).map(|update| update.message.as_str()), None);
+    assert_eq!(engine.updates.get(&old.id).map(|update| update.status().message.as_str()), None);
     let selected = store.session(&old.id).unwrap();
     assert_eq!(selected.resolved_build_id, target);
     assert!(matches!(

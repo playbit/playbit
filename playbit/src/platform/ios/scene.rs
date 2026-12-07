@@ -12,6 +12,7 @@ pub struct SceneNode {
     pub disabled: u8,
     pub multiline: u8,
     pub read_only: u8,
+    pub complex_background: u8,
     pub text: *const u8,
     pub text_len: usize,
     pub placeholder: *const u8,
@@ -51,7 +52,7 @@ fn semantic(mut node: &ViewNode) -> &ViewNode {
 /// Validate UIKit support and count retained heap storage before delivery.
 pub(super) fn storage(node: &ViewNode) -> Result<usize, String> {
     let extra = match node {
-        ViewNode::Theme { child, .. } => storage(child)?,
+        ViewNode::Theme { child, .. } | ViewNode::Scroll { child, .. } => storage(child)?,
         ViewNode::Column(children) | ViewNode::Row(children) | ViewNode::List(children) => {
             let mut bytes = children.capacity().saturating_mul(std::mem::size_of::<ViewNode>());
             for child in children {
@@ -96,6 +97,13 @@ pub unsafe extern "C" fn pb_ios_scene_node(node: *const ViewNode) -> SceneNode {
         ViewNode::Row(children) => {
             out.kind = 2;
             out.children = children.len();
+            ""
+        }
+        ViewNode::Scroll { id, complex_background, .. } => {
+            out.kind = 8;
+            out.id = *id;
+            out.complex_background = u8::from(*complex_background);
+            out.children = 1;
             ""
         }
         ViewNode::Text { text, style } => {
@@ -158,6 +166,7 @@ pub unsafe extern "C" fn pb_ios_scene_child(
         ViewNode::Column(children) | ViewNode::Row(children) | ViewNode::List(children) => {
             children.get(index).map_or(std::ptr::null(), |child| child)
         }
+        ViewNode::Scroll { child, .. } if index == 0 => child.as_ref(),
         _ => std::ptr::null(),
     }
 }
@@ -244,7 +253,7 @@ mod tests {
     }
     #[test]
     fn borrowed_fields_preserve_text_children_and_canvas_values() {
-        let root = ViewNode::Column(vec![
+        let column = ViewNode::Column(vec![
             ViewNode::TextField {
                 id: 7,
                 value: "A\0é draft".into(),
@@ -283,17 +292,24 @@ mod tests {
                 ],
             },
         ]);
-        assert!(storage(&root).unwrap() >= 3 * std::mem::size_of::<ViewNode>());
+        let root = ViewNode::Scroll { id: 42, complex_background: true, child: Box::new(column) };
+        assert!(storage(&root).unwrap() >= 4 * std::mem::size_of::<ViewNode>());
         unsafe {
-            let fields = pb_ios_scene_node(&root);
+            let scroll = pb_ios_scene_node(&root);
+            assert_eq!(
+                (scroll.kind, scroll.id, scroll.children, scroll.complex_background),
+                (8, 42, 1, 1)
+            );
+            let column = pb_ios_scene_child(&root, 0);
+            let fields = pb_ios_scene_node(column);
             assert_eq!((fields.kind, fields.children), (1, 2));
-            let field = pb_ios_scene_node(pb_ios_scene_child(&root, 0));
+            let field = pb_ios_scene_node(pb_ios_scene_child(column, 0));
             assert_eq!((field.kind, field.id, field.multiline, field.read_only), (5, 7, 1, 1));
             assert_eq!(
                 std::slice::from_raw_parts(field.text, field.text_len),
                 b"A\0\xc3\xa9 draft"
             );
-            let canvas = pb_ios_scene_child(&root, 1);
+            let canvas = pb_ios_scene_child(column, 1);
             let fields = pb_ios_scene_node(canvas);
             assert_eq!((fields.has_clear_color, fields.clear_color), (1, 0x22334480));
             assert_eq!(
@@ -305,7 +321,7 @@ mod tests {
                 (rect.x, rect.y, rect.width, rect.height, rect.color),
                 (1, 2, 30, 40, 0x11223344)
             );
-            assert!(pb_ios_scene_child(&root, 2).is_null());
+            assert!(pb_ios_scene_child(column, 2).is_null());
             let text = pb_ios_scene_canvas_item(canvas, 1);
             assert_eq!((text.kind, text.font_size, text.bold, text.color), (1, 14, 1, 0x55667788));
             assert_eq!(

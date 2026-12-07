@@ -46,8 +46,8 @@ const COMMANDS: &[Command] = &[
         core: false,
     },
     Command {
-        usage: "pb schema-gen SCHEMA.json...",
-        description: "Generate experimental docdb Rust bindings beside each JSON schema, replacing the .json extension with .rs. Stops on the first error. Does not open a profile or start the engine.",
+        usage: "pb schema-gen SCHEMA.pbdoc-schema...",
+        description: "Generate experimental docdb Rust bindings beside each schema, replacing the .pbdoc-schema extension with .rs. Stops on the first error. Does not open a profile or start the engine.",
         command: &["schema-gen"],
         core: false,
     },
@@ -88,8 +88,8 @@ const COMMANDS: &[Command] = &[
         core: true,
     },
     Command {
-        usage: "pb run [APP.pbapp] [--release] [--namespace NAME|--dev] [--root-volume ID] [--user-volume ID]\npb run --session SESSION [APP.pbapp]\npb run --build ID [--root-volume ID] [--user-volume ID]\npb run --app PUBLISHER/APP-ID [--root-volume ID] [--user-volume ID]",
-        description: "Build, sign and watch the current source, open a signed exact package/build, follow a published app, or resume a retained session. --namespace NAME changes the effective app ID to APP-ID.NAME; --dev means --namespace dev. Namespaces require source. Root/User overrides select existing authorized volumes for a new session and stay retained on resume. --mount ID[:r|rw] selects additional personal data for this local instance. All forms accept repeated --fs PATH[:LABEL[:ro|rw]], --trace and --gas-limit N. Fuel is unlimited by default or with 0; positive unsigned decimal values may use M for one million. Fuel resets each guest turn; exhaustion halts the instance. Positive fuel cannot be enforced for native executables. --sdk=auto|builtin|system and -v/--verbose control source toolchain selection. Failed updates retain working code and data.",
+        usage: "pb run [APP.pbapp] [--incognito] [--release] [--namespace NAME|--dev] [--root-volume ID] [--user-volume ID]\npb run --session SESSION [APP.pbapp]\npb run --build ID [--incognito] [--root-volume ID] [--user-volume ID]\npb run --app PUBLISHER/APP-ID [--incognito] [--root-volume ID] [--user-volume ID]",
+        description: "Build, sign and watch the current source, open a signed exact package/build, follow a published app, or resume a retained session. --incognito opens private snapshots of the available volumes and pins the selected build for a published app. Source rebuilds retain private edits. Quit the app or stop pb to discard the run, including its recordings. --incognito conflicts with --session and --fs. --namespace NAME changes the effective app ID to APP-ID.NAME; --dev means --namespace dev. Namespaces require source. Root/User overrides select existing authorized volumes for a new session and stay retained on resume. --mount ID[:r|rw] selects additional personal data for this local instance. Use repeated --fs PATH[:LABEL[:ro|rw]] to expose host directories in ordinary runs. All forms accept --trace and --gas-limit N. Fuel is unlimited by default or with 0; positive unsigned decimal values may use M for one million. Fuel resets each guest turn; exhaustion halts the instance. Positive fuel cannot be enforced for native executables. --sdk=auto|builtin|system and -v/--verbose control source toolchain selection. Failed updates retain working code and data.",
         command: &["run"],
         core: true,
     },
@@ -211,6 +211,18 @@ const COMMANDS: &[Command] = &[
         usage: "pb volume list",
         description: "List locally available volumes.",
         command: &["volume", "list"],
+        core: false,
+    },
+    Command {
+        usage: "pb volume trash VOLUME",
+        description: "Hide the volume from your list. Offline trash synchronizes on reconnect. Running sessions keep access until collection. After at least 30 days in trash, collection can permanently remove the volume from your account. The engine checks on startup and every 30 minutes while running. You can restore until collection. Each device reclaims local storage separately.",
+        command: &["volume", "trash"],
+        core: false,
+    },
+    Command {
+        usage: "pb volume restore VOLUME",
+        description: "Return the same volume and contents to your volume list. Find trashed volume IDs with pb status or in the desktop Trash list. Restore remains possible until collection, including after an engine restart. Restoring an account-synchronized volume requires AP confirmation.",
+        command: &["volume", "restore"],
         core: false,
     },
     Command {
@@ -367,24 +379,6 @@ const COMMANDS: &[Command] = &[
         usage: "pb revoke VOLUME ACCOUNT REASON",
         description: "Diagnostic: revoke a volume participant.",
         command: &["revoke"],
-        core: false,
-    },
-    Command {
-        usage: "pb schema VOLUME DATABASE JSON_FILE",
-        description: "Diagnostic: add declarations to an object database schema.",
-        command: &["schema"],
-        core: false,
-    },
-    Command {
-        usage: "pb object-create VOLUME DATABASE TYPE JSON_FILE",
-        description: "Diagnostic: create an object from JSON fields.",
-        command: &["object-create"],
-        core: false,
-    },
-    Command {
-        usage: "pb objects VOLUME DATABASE TYPE [AFTER]",
-        description: "Diagnostic: read a bounded object page, with its next cursor.",
-        command: &["objects"],
         core: false,
     },
     Command {

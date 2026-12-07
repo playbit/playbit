@@ -22,24 +22,76 @@ pub(crate) mod icon;
 #[path = "guest_launch.rs"]
 mod native_launch;
 
-pub(super) fn main(focus_window: bool) -> Result<bool> {
+/// Return the admitted desktop arguments when this process is the main app.
+pub(super) fn main(focus_window: bool) -> Result<Option<Vec<std::ffi::OsString>>> {
     crate::trace::mark("guest.launch.main");
-    let executable = std::env::current_exe()?.canonicalize()?;
-    let descriptor = executable
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("Missing app directory")?
-        .join("Resources/guest-launch");
     let args = native_launch::arguments()?;
-    if !descriptor.exists() && args.is_empty() {
+    let private = args.first().is_some_and(|arg| arg == "--incognito-instance");
+    let result = open(&args, focus_window);
+    if private && let Err(error) = &result {
+        // A queued dispatch can arrive after the CLI/engine has already retired
+        // the run and its wrapper. Do not strand an unowned GUI in an alert.
+        crate::diagnostic!("Incognito launch ended: {error}");
+        return Ok(None);
+    }
+    Ok((!result?).then_some(args))
+}
+
+fn opens_main_app(executable: &Path, args: &[std::ffi::OsString]) -> Result<bool> {
+    let contents = executable.parent().and_then(Path::parent).ok_or("Missing app directory")?;
+    match fs::symlink_metadata(contents.join("Resources/guest-launch")) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    if matches!(args, [flag, _] if flag == crate::engine::profile::REOPEN_DEFAULT_PROFILE) {
+        crate::engine::launch_agent::service_identifier(
+            contents.parent().ok_or("Missing app bundle")?,
+        )?;
+        return Ok(true);
+    }
+    Ok(args.is_empty())
+}
+
+fn open(args: &[std::ffi::OsString], focus_window: bool) -> Result<bool> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    if opens_main_app(&executable, args)? {
         return Ok(false);
     }
-    let native_launch::Intent { instance, focus_window, fuel_limit } =
-        native_launch::intent(&args, focus_window)?;
+    let native_launch::Intent { instance, incognito, focus_window, fuel_limit } =
+        native_launch::intent(args, focus_window)?;
     let installation = read_installation(&executable)?;
+    if incognito != installation.incognito.is_some() {
+        return Err("The launch intent does not match this app wrapper".into());
+    }
     let profile = PathBuf::from(&installation.profile);
+    // A temporary wrapper can only open its exact live reservation. Finder
+    // relaunches and delayed LaunchServices callbacks cannot select another app.
+    let private = if let Some(id) = installation.incognito {
+        if instance != Some(id) {
+            return Err("This incognito app must be opened by its owning pb run".into());
+        }
+        let Reply::IncognitoReady { session, instance: binding, path, .. } =
+            reply(&profile, &Request::IncognitoInstance { instance: id })?
+        else {
+            return Err("This incognito run has ended".into());
+        };
+        if binding.id != id
+            || session.app != installation.app
+            || binding.session != session.id
+            || binding.build != installation.build
+            || binding.state != State::Reserved
+        {
+            return Err("The incognito reservation no longer matches this wrapper".into());
+        }
+        Some((path, binding))
+    } else {
+        None
+    };
+    let private_path = private.as_ref().map(|(path, _)| path.clone());
+    let diagnostics = private_path.as_deref().unwrap_or(&profile);
     crate::engine::profile::initialize_at(&profile)?;
-    super::process_log::initialize(&profile)?;
+    super::process_log::initialize(diagnostics)?;
     let engine = PathBuf::from(&installation.engine);
     let _installation_lease = crate::engine::installation::client_lease(&engine)?;
     let _profile_client = clients_gate(&profile)?;
@@ -65,9 +117,14 @@ pub(super) fn main(focus_window: bool) -> Result<bool> {
         engine,
         focus_window,
         fuel_limit,
+        private_path,
         move || {
             let _profile_lock = profile_lock;
             let result = (|| -> Result<Option<SessionInstance>> {
+                if let Some((path, binding)) = private {
+                    crate::platform::failure::install_gui(&path, binding.root);
+                    return Ok(Some(*binding));
+                }
                 // The native worker has started/admitted the matching engine before
                 // resolving app-level recency. Finder opens also work with no engine.
                 let (selected, binding) = select_session(&profile, &installation.app, instance)?;
@@ -131,6 +188,8 @@ const MAX_DESCRIPTOR: usize = 16 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Installation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incognito: Option<Id>,
     pub profile: String,
     pub engine: String,
     pub runtime: String,
@@ -335,7 +394,7 @@ fn prepare_launch(
     else {
         return Err("Unexpected engine launch-incarnation reply".into());
     };
-    let (bundle, _profile_lock) = prepare_bundle(&profile, session)?;
+    let (bundle, _profile_lock) = prepare_bundle(&profile, session, None)?;
     let Reservation { instance, incarnation } = match reserve(
         &profile,
         session,
@@ -363,7 +422,28 @@ fn prepare_launch(
                 .into(),
         );
     }
-    match native_launch::submit(&bundle, instance.id, focus_window, fuel_limit) {
+    submit_reserved(
+        profile,
+        session,
+        &bundle,
+        Reservation { instance, incarnation },
+        focus_window,
+        fuel_limit,
+        false,
+    )
+}
+
+fn submit_reserved(
+    profile: PathBuf,
+    session: &Session,
+    bundle: &Path,
+    reservation: Reservation,
+    focus_window: bool,
+    fuel_limit: Option<NonZeroU64>,
+    incognito: bool,
+) -> Result<PendingLaunch> {
+    let Reservation { instance, incarnation } = reservation;
+    match native_launch::submit(bundle, instance.id, focus_window, fuel_limit, incognito) {
         Ok(completion) => Ok(PendingLaunch {
             receipt: LaunchReceipt {
                 presentation: 0,
@@ -464,6 +544,37 @@ pub fn launch_with_options(
     prepare_launch(profile, session, options)?.wait().map(|receipt| receipt.instance)
 }
 
+/// The persistent CLI request has already reserved this exact private instance.
+pub fn launch_incognito(
+    profile: &Path,
+    path: &Path,
+    session: &Session,
+    instance: &SessionInstance,
+    incarnation: Id,
+    fuel_limit: Option<NonZeroU64>,
+) -> Result<()> {
+    if instance.session != session.id
+        || instance.root != session.root_volume
+        || instance.build != session.resolved_build_id
+        || instance.state != State::Reserved
+    {
+        return Err("Incognito preparation returned a different reservation".into());
+    }
+    let profile = profile.canonicalize()?;
+    let (bundle, _profile_lock) = prepare_bundle(&profile, session, Some((instance.id, path)))?;
+    submit_reserved(
+        profile,
+        session,
+        &bundle,
+        Reservation { instance: instance.clone(), incarnation },
+        true,
+        fuel_limit,
+        true,
+    )?
+    .wait()?;
+    Ok(())
+}
+
 pub(super) fn launch_confirmed(
     profile: &Path,
     session: &Session,
@@ -544,7 +655,11 @@ pub(super) fn launch_async(
     Ok(receipt)
 }
 
-fn prepare_bundle(profile: &Path, session: &Session) -> Result<(PathBuf, fs::File)> {
+fn prepare_bundle(
+    profile: &Path,
+    session: &Session,
+    private: Option<(Id, &Path)>,
+) -> Result<(PathBuf, fs::File)> {
     let _timing = crate::trace::Span::new("guest.launch.prepare_bundle");
     session.app.validate()?;
     if !crate::identifier::valid(&session.id, 32)
@@ -562,6 +677,7 @@ fn prepare_bundle(profile: &Path, session: &Session) -> Result<(PathBuf, fs::Fil
     let engine = crate::engine::launch::executable_for(&executable)?.canonicalize()?;
     let runtime = super::guest_runtime::runtime_for_engine(&engine)?;
     let descriptor = Installation {
+        incognito: private.map(|(id, _)| id),
         profile: profile.to_str().ok_or("Profile path is not UTF-8")?.into(),
         engine: engine.to_str().ok_or("Engine path is not UTF-8")?.into(),
         runtime: runtime.to_str().ok_or("Runtime path is not UTF-8")?.into(),
@@ -571,12 +687,11 @@ fn prepare_bundle(profile: &Path, session: &Session) -> Result<(PathBuf, fs::Fil
         icon: guest_icon_version(&contents.join("Resources/guest-icon"))?,
     };
     let profile_lock = bind_profile(profile, &descriptor)?;
-    let parent = Path::new(&descriptor.profile)
-        .join(crate::paths::NATIVE_APPS)
-        .join(descriptor.app.short_bundle_id());
+    let storage = private.map_or(profile, |(_, path)| path);
+    let parent = storage.join(crate::paths::NATIVE_APPS).join(descriptor.app.short_bundle_id());
     crate::paths::private_directory(
-        profile,
-        parent.strip_prefix(profile)?.to_str().ok_or("Native app path is not UTF-8")?,
+        storage,
+        parent.strip_prefix(storage)?.to_str().ok_or("Native app path is not UTF-8")?,
     )?;
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -590,7 +705,7 @@ fn prepare_bundle(profile: &Path, session: &Session) -> Result<(PathBuf, fs::Fil
     let mut package = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(profile.join(crate::paths::BUILDS).join(&descriptor.build))?;
+        .open(storage.join(crate::paths::BUILDS).join(&descriptor.build))?;
     if Package::read_app_id(&mut package)? != session.app.app_id {
         return Err("The selected build belongs to another application".into());
     }
@@ -650,13 +765,18 @@ fn prepare_bundle(profile: &Path, session: &Session) -> Result<(PathBuf, fs::Fil
             &temporary.join("Contents/Resources"),
         )?;
         let name = xml(&name);
+        let bundle_identity = if let Some(instance) = descriptor.incognito {
+            format!("playbit.incognito.{instance}")
+        } else {
+            format!("playbit.app.{}", descriptor.app.short_bundle_id())
+        };
         fs::write(
             temporary.join("Contents/Info.plist"),
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>playbit.app.{}</string>
+    <key>CFBundleIdentifier</key><string>{bundle_identity}</string>
     <key>CFBundleName</key><string>{name}</string>
     <key>CFBundleDisplayName</key><string>{name}</string>
     <key>CFBundleExecutable</key><string>Playbit</string>
@@ -668,7 +788,6 @@ fn prepare_bundle(profile: &Path, session: &Session) -> Result<(PathBuf, fs::Fil
 </dict>
 </plist>
 "#,
-                descriptor.app.short_bundle_id()
             ),
         )?;
         let mut file = fs::OpenOptions::new()
@@ -698,7 +817,9 @@ fn prepare_bundle(profile: &Path, session: &Session) -> Result<(PathBuf, fs::Fil
             fs::rename(&temporary, &bundle)?;
         }
         fs::File::open(&parent)?.sync_all()?;
-        super::guest_runtime::register(&bundle)?;
+        if private.is_none() {
+            super::guest_runtime::register(&bundle)?;
+        }
         Ok(())
     })();
     if temporary.exists() {
@@ -1011,7 +1132,7 @@ pub(super) fn refresh_wrappers(profile: &Path) -> Result<()> {
         if directory.is_dir()
             && profile.join(crate::paths::BUILDS).join(&session.resolved_build_id).is_file()
         {
-            prepare_bundle(profile, &session)?;
+            prepare_bundle(profile, &session, None)?;
         }
     }
     Ok(())
@@ -1052,6 +1173,7 @@ fn existing_bundle(parent: &Path) -> Result<Option<PathBuf>> {
 
 fn validate_binding(retained: &Installation, expected: &Installation) -> Result<()> {
     if retained.app != expected.app
+        || retained.incognito != expected.incognito
         || (retained.profile != expected.profile && Path::new(&retained.profile).exists())
     {
         return Err("The wrapper belongs to another account or application; \
@@ -1275,6 +1397,31 @@ fn activation_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
 #[allow(clippy::unwrap_used, reason = "Tests assert bounded launch descriptor admission.")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_relaunch_routes_only_to_the_original_desktop_app() {
+        // Both kinds of bundle run the same launcher. The guest descriptor and bundle
+        // identity keep the host's private relaunch argument out of guest startup.
+        let root = tempfile::tempdir().unwrap();
+        let contents = root.path().join("Playbit.app/Contents");
+        fs::create_dir_all(contents.join("Resources")).unwrap();
+        let executable = contents.join("MacOS/Playbit");
+        let args = [crate::engine::profile::REOPEN_DEFAULT_PROFILE.into(), "/some/profile".into()];
+        for (identifier, host) in [("playbit.engine.debug", true), ("playbit.app.fixture", false)] {
+            fs::write(contents.join("Info.plist"), format!(
+                "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{identifier}</string></dict></plist>"
+            )).unwrap();
+            if host {
+                assert!(opens_main_app(&executable, &args).unwrap());
+                assert!(!opens_main_app(&executable, &args[..1]).unwrap());
+            } else {
+                assert!(opens_main_app(&executable, &args).is_err());
+            }
+        }
+        fs::write(contents.join("Resources/guest-launch"), b"guest").unwrap();
+        assert!(!opens_main_app(&executable, &args).unwrap());
+        assert!(native_launch::intent(&args, true).is_err());
+    }
 
     #[test]
     fn ordinary_opens_prefer_live_then_retained_recency_and_explicit_opens_check_identity() {
@@ -1541,6 +1688,7 @@ mod tests {
 
     fn descriptor() -> Installation {
         Installation {
+            incognito: None,
             profile: "/private/tmp/profile".into(),
             engine: "/private/tmp/Playbit.app/Contents/Helpers/playbit-engine.app/Contents/MacOS/\
                      playbit-engine"

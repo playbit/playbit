@@ -70,7 +70,6 @@ struct Budget {
 }
 
 /// One committed database delta addressed by its complete stable identity.
-/// An object birth carries all initial fields in one source record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommittedChangeKind {
     Database(crate::store::DatabaseId),
@@ -187,6 +186,8 @@ struct Shared {
     local_generation: AtomicUsize,
     gap_generation: AtomicUsize,
     account_generation: AtomicUsize,
+    #[cfg(any(test, all(not(target_os = "ios"), feature = "process")))]
+    ordinary_account_generation: AtomicUsize,
     observed: Mutex<Observed>,
     // Provider upload badges are not source/authority changes. In particular,
     // acknowledging a lazy download must not invalidate that same data read.
@@ -289,31 +290,43 @@ impl Observed {
         feature = "file-provider",
         all(not(target_os = "ios"), feature = "process")
     ))]
+    fn visit_since(&self, before: u64, mut visit: impl FnMut(ObservedChange)) -> Option<()> {
+        let count = retained_changes(before, self.revision as u64)?;
+        for offset in 0..count {
+            let revision = before + offset as u64 + 1;
+            let index = ((revision - 1) % RECORD_LIMIT as u64) as usize;
+            let record = self.history[index].filter(|record| record.revision == revision)?;
+            visit(record);
+        }
+        Some(())
+    }
+    #[cfg(any(
+        test,
+        feature = "native-runtime",
+        feature = "wasm-runtime",
+        feature = "file-provider",
+        all(not(target_os = "ios"), feature = "process")
+    ))]
     fn changed_since(
         &self,
         before: u64,
         volumes: Option<&[Id]>,
         changes: DeliveryChanges,
     ) -> Option<u64> {
-        let after = self.revision as u64;
-        let Some(count) = retained_changes(before, after) else {
-            return Some(after); // Explicit history gap: refresh committed state.
-        };
         let mut changed = None;
-        for offset in 0..count {
-            let revision = before + offset as u64 + 1;
-            let index = ((revision - 1) % RECORD_LIMIT as u64) as usize;
-            let Some(record) = self.history[index] else { return Some(after) };
-            if record.revision != revision {
-                return Some(after);
-            }
-            if changes.includes(record.authority)
-                && volumes.is_none_or(|volumes| {
-                    record.volume.is_none_or(|volume| volumes.contains(&volume))
-                })
-            {
-                changed = Some(revision);
-            }
+        if self
+            .visit_since(before, |record| {
+                if changes.includes(record.authority)
+                    && volumes.is_none_or(|volumes| {
+                        record.volume.is_none_or(|volume| volumes.contains(&volume))
+                    })
+                {
+                    changed = Some(record.revision);
+                }
+            })
+            .is_none()
+        {
+            return Some(self.revision as u64); // A history gap requires a refresh.
         }
         changed
     }
@@ -457,6 +470,8 @@ impl CommittedChangeFeed {
                 local_generation: AtomicUsize::new(0),
                 gap_generation: AtomicUsize::new(0),
                 account_generation: AtomicUsize::new(0),
+                #[cfg(any(test, all(not(target_os = "ios"), feature = "process")))]
+                ordinary_account_generation: AtomicUsize::new(0),
                 observed: Mutex::new(Observed::default()),
                 #[cfg(all(feature = "local-store", any(test, feature = "file-provider")))]
                 provider_observed: Mutex::new(Observed::default()),
@@ -499,6 +514,27 @@ impl CommittedChangeFeed {
     #[cfg(feature = "local-store")]
     pub(crate) fn account_changed(&self) {
         self.observed_changed(None);
+        #[cfg(any(test, all(not(target_os = "ios"), feature = "process")))]
+        if self
+            .shared
+            .ordinary_account_generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |previous| previous.checked_add(1))
+            .is_err()
+        {
+            self.shared.close(FeedClosure::SequenceExhausted);
+        }
+        self.wake_account_publisher();
+    }
+
+    /// The durable trash preference can wait until this device next connects.
+    /// Wake the running publisher while preserving ordinary idle settlement.
+    #[cfg(feature = "local-store")]
+    pub(crate) fn trash_changed(&self) {
+        self.wake_account_publisher();
+    }
+
+    #[cfg(feature = "local-store")]
+    fn wake_account_publisher(&self) {
         if self
             .shared
             .account_generation
@@ -510,13 +546,28 @@ impl CommittedChangeFeed {
         self.shared.signal();
     }
 
+    #[cfg(all(
+        feature = "connected-engine",
+        any(feature = "native-runtime", feature = "wasm-runtime")
+    ))]
+    pub(crate) fn bloblog_queued(&self) {
+        if self
+            .shared
+            .local_generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .is_err()
+        {
+            self.shared.close(FeedClosure::SequenceExhausted);
+        }
+    }
+
     /// Local publication activity, including changes already drained or dropped
     /// after a gap. A received account name also schedules its central profile write.
     #[cfg(any(test, all(not(target_os = "ios"), feature = "process")))]
     pub(crate) fn publication_generation(&self) -> (u64, u64) {
         (
             self.shared.local_generation.load(Ordering::Acquire) as u64,
-            self.shared.account_generation.load(Ordering::Acquire) as u64,
+            self.shared.ordinary_account_generation.load(Ordering::Acquire) as u64,
         )
     }
 
@@ -576,8 +627,51 @@ impl CommittedChangeFeed {
         )
     }
 
+    /// Forward captured-volume authority to a private store without forwarding
+    /// source data edits. Account fences and history gaps still reach every scope.
+    #[cfg(all(
+        feature = "local-store",
+        any(test, all(not(target_os = "ios"), feature = "process"))
+    ))]
+    pub(crate) fn forward_incognito_authority(
+        &self,
+        previous: Option<(Id, u64)>,
+        captured: &std::collections::BTreeSet<Id>,
+        private: &Self,
+    ) -> Option<(Id, u64)> {
+        let observed = self.shared.observed.lock().expect("delivery history poisoned");
+        let current = (self.shared.closed.load(Ordering::Acquire) == 0)
+            .then_some((self.shared.epoch, observed.revision as u64));
+        let mut volumes = std::collections::BTreeSet::new();
+        let mut account = false;
+        let contiguous =
+            previous.filter(|(epoch, _)| *epoch == self.shared.epoch).and_then(|(_, before)| {
+                observed.visit_since(before, |record| {
+                    if record.authority {
+                        match record.volume {
+                            Some(id) if captured.contains(&id) => {
+                                volumes.insert(id);
+                            }
+                            None => account = true,
+                            _ => {}
+                        }
+                    }
+                })
+            });
+        drop(observed);
+        if current.is_none() || contiguous.is_none() || account {
+            private.local_policy_changed();
+        } else if !volumes.is_empty() {
+            for volume in volumes {
+                private.observed_changed(Some(volume));
+            }
+            private.shared.signal();
+        }
+        current
+    }
+
     /// Drive membership/labels can change in any index or profile transaction.
-    /// Backing object and bloblog edits cannot change that catalog.
+    /// KV and bloblog edits cannot change that catalog.
     #[cfg(all(
         feature = "local-store",
         any(test, all(feature = "file-provider", feature = "ios"))

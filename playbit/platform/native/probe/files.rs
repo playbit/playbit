@@ -578,7 +578,7 @@ fn persistent_write(
     instance.pump().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while probe.result.is_none() && std::time::Instant::now() < deadline {
-        for (generation, token, _) in inbox.ready() {
+        for (generation, token) in inbox.ready() {
             instance.notify_data(generation, token).unwrap();
         }
         if instance.has_ready_work(std::time::Instant::now()) {
@@ -594,7 +594,7 @@ fn c_and_rust_write_real_files_that_survive_reopen_and_authority_denials() {
         engine::Services,
         store::{Access, Id},
     };
-    let directory = super::data_host::Directory::new();
+    let directory = Directory::new();
     let services = Services::open(&directory.0, || {}).unwrap();
     let access = Access::owner(services.store.account().id);
     let volume = services.store.create_volume("Native files", false).unwrap().id;
@@ -636,5 +636,20 @@ fn c_and_rust_write_real_files_that_survive_reopen_and_authority_denials() {
             services.store.read_blob_entry(&access, volume, entry.id).unwrap(),
             vec![24; 4096]
         );
+    }
+}
+
+struct Directory(std::path::PathBuf);
+impl Directory {
+    fn new() -> Self {
+        let path = std::env::temp_dir()
+            .join(format!("playbit-native-data-{}", playbit::store::Id::generate().unwrap()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Directory {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
     }
 }

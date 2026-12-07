@@ -110,7 +110,7 @@ impl Service {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let listener = UnixListener::bind(&path)?;
+        let listener = crate::descriptors::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         Self::spawn(Admission::Socket(listener), Some(path), reader, notification)

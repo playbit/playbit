@@ -393,12 +393,8 @@ impl Apps {
                         }
                     }
                 }
-                for (generation, token, creation) in app.inbox.ready() {
-                    let result = if creation {
-                        app.guest.notify_creation(generation, token)
-                    } else {
-                        app.guest.notify_data(generation, token)
-                    };
+                for (generation, token) in app.inbox.ready() {
+                    let result = app.guest.notify_data(generation, token);
 
                     match result {
                         Ok(()) => {}

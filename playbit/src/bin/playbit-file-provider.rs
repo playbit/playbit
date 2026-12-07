@@ -19,20 +19,14 @@ fn run() -> Result<()> {
     engine::profile::initialize()?;
     let profile = engine::profile_path();
     let channel = engine::file_provider::require_system_profile(&profile)?;
-    let executable = engine::launch::executable_for(&std::env::current_exe()?)?;
-    let _child = engine::launch::recover(&profile, &executable)?;
     if watching {
-        let mut after = None;
-        let mut revision = serde_json::Value::Null;
+        let mut snapshots = std::io::BufReader::new(engine::file_provider::watch_input()?);
         let mut connected = serde_json::Value::Null;
         let mut account = serde_json::Value::Null;
         let mut ready = serde_json::Value::Null;
         let mut catalog = serde_json::Value::Null;
         let profile_text = serde_json::to_value(std::fs::canonicalize(&profile)?)?;
-        loop {
-            let request =
-                serde_json::to_vec(&serde_json::json!({"op":"volumes", "after":revision}))?;
-            let reply = engine::file_provider::call(&profile, &request)?;
+        while let Some(reply) = engine::file_provider::next_snapshot(&mut snapshots)? {
             let mut value: serde_json::Value = serde_json::from_slice(&reply)?;
             if let Some(error) = value["error"].as_str() {
                 return Err(error.to_owned().into());
@@ -46,7 +40,6 @@ fn run() -> Result<()> {
                 serde_json::Value::Null if catalog.is_array() => false,
                 _ => return Err("invalid File Provider catalog reply".into()),
             };
-            revision = value["revision"].clone();
             let emit = refresh
                 || value["connected"] != connected
                 || value["account"] != account
@@ -65,9 +58,11 @@ fn run() -> Result<()> {
                 std::io::stdout().write_all(b"\n")?;
                 std::io::stdout().flush()?;
             }
-            after = Some(engine::ipc::ChangeWait::connect(&profile, after)?.receive()?.token);
         }
+        return Ok(());
     }
+    let executable = engine::launch::executable_for(&std::env::current_exe()?)?;
+    let _child = engine::launch::recover(&profile, &executable)?;
     request(&profile)
 }
 

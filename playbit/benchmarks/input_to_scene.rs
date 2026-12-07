@@ -56,9 +56,9 @@ fn checkbox(reply: Reply, owner: &LaunchOwner, workload: &Workload) -> Result<Ch
     let mut found = None;
     visit(&view, workload.target, &mut count, &mut found)?;
     if count != workload.rows {
-        return Err("unexpected TODO row count".into());
+        return Err("unexpected checkbox row count".into());
     }
-    found.ok_or_else(|| "missing TODO checkbox".into())
+    found.ok_or_else(|| "missing checkbox".into())
 }
 
 fn visit(
@@ -68,7 +68,9 @@ fn visit(
     found: &mut Option<Checkbox>,
 ) -> Result<()> {
     match view {
-        ViewNode::Theme { child, .. } | ViewNode::ContextMenu { child, .. } => {
+        ViewNode::Theme { child, .. }
+        | ViewNode::ContextMenu { child, .. }
+        | ViewNode::Scroll { child, .. } => {
             visit(child, target, count, found)?;
         }
         ViewNode::Column(children) | ViewNode::Row(children) | ViewNode::List(children) => {
@@ -80,12 +82,12 @@ fn visit(
             *count += 1;
             if *id == target {
                 if found.is_some() {
-                    return Err("duplicate TODO checkbox".into());
+                    return Err("duplicate checkbox".into());
                 }
                 let checked = match state {
                     CheckState::Off => false,
                     CheckState::On => true,
-                    CheckState::Mixed => return Err("unexpected mixed TODO checkbox".into()),
+                    CheckState::Mixed => return Err("unexpected mixed checkbox".into()),
                 };
                 *found =
                     Some(Checkbox { id: *id, label: label.clone(), checked, disabled: *disabled });
@@ -218,6 +220,7 @@ mod tests {
     fn frame(owner: &LaunchOwner, checked: bool, disabled: bool) -> Reply {
         let mut state = playbit_api::context::ContextState::default();
         let mut view = state.view();
+        view.scroll_start(1, false);
         view.column_start();
         view.checkbox(
             100,
@@ -226,6 +229,7 @@ mod tests {
             disabled,
         );
         view.column_end();
+        view.scroll_end();
         Reply::Frame {
             instance: owner.instance.id,
             generation: 3,

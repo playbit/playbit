@@ -99,7 +99,7 @@ function page(twoFields = false, nativeMove = true) {
     let surface = surfaceBytes(320, 240, 1, 3);
     let captureSurfaces = false;
     let terminated = 0, recoveryIdentity;
-    const context = vm.createContext({ NativeTextEdits, MAX_TEXT_EVENT_BYTES, encodeId, decodeId, validId, drawCanvas, canvasExtent, TextEncoder, encoder: new TextEncoder(), Uint8Array, console, error, main, app: "todo",
+    const context = vm.createContext({ NativeTextEdits, MAX_TEXT_EVENT_BYTES, encodeId, decodeId, validId, drawCanvas, canvasExtent, TextEncoder, encoder: new TextEncoder(), Uint8Array, console, error, main, app: "note",
         guestFailure: undefined, engineFailure: undefined, pageClosing: false,
         requestAnimationFrame: callback => { frames.set(++nextFrame, callback); return nextFrame; },
         cancelAnimationFrame: id => frames.delete(id),

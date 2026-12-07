@@ -131,7 +131,7 @@ pub fn launch_error(message: &str) {
 }
 
 pub fn update_error(message: &str) {
-    modal_error("Couldn't update Playbit", message);
+    modal_error("Playbit update", message);
 }
 
 fn modal_error(title: &str, message: &str) {

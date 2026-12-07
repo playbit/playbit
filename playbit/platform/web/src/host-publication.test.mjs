@@ -105,6 +105,141 @@ async function storedHost(profile, rowsBySlot) {
     return createHost(profile, initial.stores, () => 1000, imports => imports, false);
 }
 
+test('compiled browsers read former object databases and apply legacy replication while rejecting raw edits', async () => {
+    const fixture = JSON.parse(await readFile(new URL('../tests/retired-object-vectors.json', import.meta.url)));
+    const source = JSON.parse(await readFile(new URL('../../../tests/fixtures/retired-object-entry.json', import.meta.url)));
+    const key = Buffer.from(source.key, 'base64'), value = Buffer.from(source.value, 'base64');
+    const retiredKey = encoder.encode(`retired/${encodeId(key.subarray(7))}`);
+    const rows = snapshot => Object.entries(snapshot).map(row => row.map(bytes => Buffer.from(bytes, 'base64')));
+    const profile = bootstrap(fixture.volume, { personal: true });
+    profile.local = null; profile.root.owner = encodeId(new Uint8Array(16).fill(0x09)); profile.root.share_key_with_service = true;
+
+    for (const appendOnly of [false, true]) {
+        const index = appendOnly ? { ...fixture.index, ...fixture.append_only } : fixture.index;
+        const target = await storedHost(profile, [[1, rows(index)], [65, rows(fixture.backing)]]);
+        target.register(fixture.entry);
+        const backing = target.stores.get(65).handle;
+        const before = backing.bytes.slice();
+        const handle = target.handle(1, 1, fixture.entry);
+
+        const read = key => {
+            const input = new Uint8Array(104 + key.length);
+            input.set(handle, 8);
+            const query = new DataView(input.buffer, 40, 64);
+            query.setUint32(0, 64, true);
+            query.setUint32(16, 4096, true);
+            input.set(key, 104);
+            const result = target.raw('pb_web_kv_read', input, 8, 104, key.length, 40);
+            assert(result instanceof Uint8Array);
+            assert.equal(result[0], 1);
+            return Buffer.from(result.subarray(49));
+        };
+        assert.deepEqual(read(key), value);
+
+        const writeKey = appendOnly ? Uint8Array.of(2) : key;
+        const valueOffset = 40 + writeKey.length;
+        const write = new Uint8Array(valueOffset + 1);
+        write.set(handle, 8);
+        write.set(writeKey, 40);
+        write[valueOffset] = 1;
+        assert.equal(target.raw('pb_web_kv_put', write, 8, 40, writeKey.length, valueOffset, 1), -7);
+        const remove = new Uint8Array(40 + key.length);
+        remove.set(handle, 8);
+        remove.set(key, 40);
+        assert.equal(target.raw('pb_web_kv_delete', remove, 8, 40, key.length), appendOnly ? -2 : -7);
+        assert.deepEqual(backing.bytes, before);
+
+        const apply = encoded => {
+            const delta = Buffer.from(encoded, 'base64');
+            const incoming = new Uint8Array(32 + delta.length);
+            incoming.set(decodeId(fixture.volume, 16));
+            incoming[16] = 2;
+            incoming.set(decodeId(fixture.entry, 15), 17);
+            incoming.set(delta, 32);
+            return target.raw('pb_live_apply', incoming, incoming.length);
+        };
+        assert.deepEqual(apply(fixture.retirement), empty);
+        assert.deepEqual(read(retiredKey), Buffer.from([1]));
+        assert.deepEqual(read(key), value);
+        const afterRetirement = backing.bytes.slice();
+        assert.equal(apply(fixture.invalid_creation_rewrite), -2);
+        assert.deepEqual(backing.bytes, afterRetirement);
+    }
+});
+
+test('browser archive recovery preserves the effective legacy schema and read-only backing', async () => {
+    const fixture = JSON.parse(await readFile(new URL('../tests/retired-object-vectors.json', import.meta.url)));
+    const source = JSON.parse(await readFile(new URL('../../../tests/fixtures/retired-object-entry.json', import.meta.url)));
+    const rows = snapshot => Object.entries(snapshot).map(row => row.map(bytes => Buffer.from(bytes, 'base64')));
+    const profile = bootstrap(fixture.volume, { personal: true });
+    profile.local = null; profile.root.owner = encodeId(new Uint8Array(16).fill(0x09)); profile.root.share_key_with_service = true;
+    const old = await storedHost(profile, [[1, rows({ ...fixture.index, ...fixture.archive_overrides })], [65, rows(fixture.backing)]]);
+    const resources = old.resources, index = old.stores.get(1).handle, backing = old.stores.get(65).handle;
+    const owner = await recoveryOwner(profile, index, resources);
+    const invoke = (name, value) => hostJson(owner, name, value);
+
+    const root = new ArchiveDirectory(), generation = encodeId(new Uint8Array(16).fill(0xb1));
+    const publication = await VolumePublication.open(new File(), resources, () => generation, async () => {});
+    const prepared = publication.prepare(fixture.volume);
+    await publication.create(root, prepared);
+    const directory = await root.getDirectoryHandle(publication.directory(fixture.volume, generation));
+    const archive = await directory.getDirectoryHandle('rejected', { create: true });
+    const cut = { generation, entries: [fixture.entry], bytes: 65536, files: {} };
+    for (const [name, file] of [['index.kvdb', index], [`${fixture.entry}.kvdb`, backing]]) {
+        archive.entries.set(name, archiveFile(file));
+        const hash = hostHash(owner);
+        hash.update(file.bytes);
+        cut.files[name] = { bytes: file.bytes.length, digest: Array.from(Buffer.from(hash.finish(), 'hex')) };
+        hash.close();
+        cut.bytes += file.bytes.length;
+    }
+    const metadata = owner.stores.get(1).begin(true);
+    const cutKey = Buffer.concat([Buffer.from([0x81]), Buffer.from('web-rejected/'), decodeId(generation)]);
+    metadata.put(cutKey, encoder.encode(JSON.stringify(cut))); metadata.end(true);
+    const sealed = invoke('pb_recovery_cut_get', { volume: fixture.volume, cut: generation });
+    owner.stores.set(200, await openRecoveryIndex(root, publication, fixture.volume, sealed, resources,
+        () => hostHash(owner), async () => {}, () => {}));
+    const epoch = publication.epoch(fixture.volume);
+    owner.stores.get(1).attachFence(epoch);
+    const beforeEpoch = epoch.capture();
+    const beforePreparation = owner.stores.get(1).handle.bytes.slice();
+    const recovered = invoke('pb_recovery_begin', { volume: fixture.volume, cut: generation, entry: fixture.entry, name: 'Restored/copy', slot: 200 });
+    assert.notEqual(recovered.entry, fixture.entry);
+    assert.deepEqual(owner.stores.get(1).handle.bytes, beforePreparation);
+    assert.throws(() => epoch.check(beforeEpoch), LocalVolumeChanged);
+    owner.stores.set(201, await openRecoveryDatabase(root, publication, fixture.volume, sealed, `${fixture.entry}.kvdb`, resources,
+        () => hostHash(owner), async () => {}, () => {}));
+    const restored = new File(); owner.stores.set(202, OpfsStore.empty(restored, resources));
+    invoke('pb_recovery_backing', { source: 201, destination: 202, replica_id: 900 });
+    assert.equal(invoke('pb_recovery_copy'), true);
+    assert.equal(invoke('pb_recovery_publish', { generation, blob: null }), recovered.entry);
+
+    const birthKey = Buffer.concat([Buffer.from([0, 1]), decodeId(recovered.entry, 15)]);
+    // Skip the kvdb full leaf header, then find the kind field in the PBR/1 struct.
+    const birth = Buffer.from(owner.stores.get(1).get(birthKey)).subarray(41);
+    assert.equal(birth.subarray(0, 5).toString('hex'), '5042520108');
+    let kind;
+    for (let at = 5; at < birth.length;) {
+        const tag = birth.readUInt16LE(at) & 0x3fff, end = at + 6 + birth.readUInt32LE(at + 2);
+        if (tag === 6) { kind = birth.subarray(at + 6, end); break; }
+        at = end;
+    }
+    assert.deepEqual(kind, Buffer.from(fixture.recovered_kind, 'base64'));
+
+    owner.stores.set(203, await OpfsStore.open(restored, resources, async () => {}));
+    owner.register(recovered.entry, fixture.volume, 203, generation);
+    const key = Buffer.from(source.key, 'base64'), value = Buffer.from(source.value, 'base64');
+    const input = new Uint8Array(104 + key.length);
+    input.set(owner.handle(1, 1, recovered.entry), 8); input.set(key, 104);
+    const query = new DataView(input.buffer, 40, 64);
+    query.setUint32(0, 64, true); query.setUint32(16, value.length, true);
+    const read = owner.raw('pb_web_kv_read', input, 8, 104, key.length, 40);
+    assert(read instanceof Uint8Array);
+    assert.deepEqual(Buffer.from(read.subarray(49)), value);
+    assert.equal(owner.raw('pb_web_kv_put', input, 8, 104, key.length, 40, 1), -7);
+    assert.equal(owner.raw('pb_web_kv_delete', input, 8, 104, key.length), -7);
+});
+
 test('database upload catalog omits read-only backings while retaining writable and appendable entries', async () => {
     const fixture = JSON.parse(await readFile(new URL('../tests/backing-authority-vectors.json', import.meta.url)));
     const profile = bootstrap(fixture.volume, { personal: true });
@@ -155,12 +290,14 @@ test('guest bloblog owns inputs and retains one remote result through Take retri
     let sent = 0, accept;
     const committed = new Promise(resolve => { accept = resolve; });
     const operations = guestOperations({ memory: () => memory, host: () => target.host.exports, events, work, log() {}, submit() {},
-        async logConnection() { return { generation: 1, expires: Date.now() + 30000 }; },
-        async appendLog(prepared, appendId) {
-            sent++;
+        async appendLog(prepared, appendId, submitted) {
+            sent++; submitted();
             assert.deepEqual([...appendId], Array(16).fill(7));
             await committed;
-            assert(target.raw('pb_bloblog_cache_append', prepared, prepared.length) instanceof Uint8Array);
+            const batch = prepared.subarray(32 + prepared[31]), live = new Uint8Array(32 + batch.byteLength);
+            live.set(prepared.subarray(0, 16)); live[16] = 2;
+            live.set(prepared.subarray(16, 31), 17); live.set(batch, 32);
+            assert(target.raw('pb_live_apply', live, live.length) instanceof Uint8Array);
         },
         async readLog(_entry, read) { return read(); },
     });
@@ -318,70 +455,6 @@ async function archivePrepared(target, profile, backings) {
     }, () => hostHash(target), async () => {});
     return { root, publication, operation };
 }
-
-test('object recovery preserves its schema and object identity while publishing a fresh database entry', async () => {
-    const fixture = JSON.parse(await readFile(new URL('../tests/object-authority-vectors.json', import.meta.url)));
-    const profile = bootstrap(fixture.volume, { personal: true });
-    profile.local = null; profile.root.owner = encodeId(new Uint8Array(16).fill(0x09)); profile.root.share_key_with_service = true;
-    const source = await storedHost(profile, [[1, fixture.snapshots.read_only], [65, fixture.backing]]);
-    const target = await storedHost(profile, [[1, fixture.snapshots.read_write], [65, fixture.backing]]);
-    source.register(fixture.entry); target.register(fixture.entry);
-    const read = (host, entry) => {
-        const input = new Uint8Array(72); input.set(host.handle(1, 1, entry), 8);
-        input.fill(1, 40, 56); input.fill(3, 56, 72);
-        assert(host.raw('pb_web_object_read', input, 8, 40, 56, 1) instanceof Uint8Array);
-        const view = new DataView(host.host.exports.memory.buffer), result = host.host.exports.pb_web_result();
-        const values = view.getUint32(result + 40, true);
-        return view.getBigUint64(values + 16, true) === 1n;
-    };
-    assert.equal(read(target, fixture.entry), false);
-    const edit = new Uint8Array(176), view = new DataView(edit.buffer);
-    edit.set(target.handle(1, 1, fixture.entry), 8); edit.fill(1, 40, 56); edit.fill(3, 64, 80);
-    view.setUint32(56, 40, true); view.setUint32(80, 96, true); view.setUint32(84, 1, true);
-    view.setUint32(88, 80, true); view.setUint32(92, 1, true);
-    view.setUint32(96, 80, true); view.setUint32(104, 2, true); view.setBigUint64(112, 1n, true);
-    assert(target.raw('pb_web_object_edit', edit, 8, 40, 56, 1, 40) instanceof Uint8Array);
-    assert.equal(read(target, fixture.entry), true);
-    const original = target.stores.get(65).handle, resources = target.resources;
-    await prepare(target, profile);
-    await pull(source, target, 1, 100, true); await pull(source, target, 2, 101, true);
-    const acceptedBody = await copyBacking(target, 65, 102);
-    target.call('pb_volume_register_backing', { entry: fixture.entry, slot: 102, replica_id: 113 });
-    await pull(source, target, 65, 102, true);
-    assert.equal(target.host.exports.pb_volume_close_backing(), 0);
-    await pull(source, target, 1, 100, true);
-    const qualification = encoder.encode(replicaJSON(receipt()));
-    assert(target.raw('pb_volume_qualify', qualification, qualification.length) instanceof Uint8Array);
-    const { root, publication, operation } = await archivePrepared(target, profile, [[fixture.entry, original]]);
-    const acceptedIndex = target.stores.get(100).handle;
-    publication.publish(operation, () => assert.equal(target.host.exports.pb_volume_validate(), 0),
-        () => assert.equal(target.host.exports.pb_volume_publish(), 0));
-    target.stores.set(220, await OpfsStore.open(acceptedBody, resources, async () => {}));
-    target.register(fixture.entry, fixture.volume, 220, operation.generation);
-    assert.equal(read(target, fixture.entry), false, 'Current entry has the accepted field value');
-    const recovery = await recoveryOwner(profile, acceptedIndex, resources);
-    await exportRecoveryFixture('objects', profile, recovery, root, publication, [[fixture.entry, acceptedBody]]);
-    const invoke = (name, value) => hostJson(recovery, name, value);
-    const cut = invoke('pb_recovery_cut_get', { volume: fixture.volume, cut: operation.generation });
-    recovery.stores.set(200, await openRecoveryIndex(root, publication, fixture.volume, cut, resources,
-        () => hostHash(recovery), async () => {}, () => {}));
-    const prepared = invoke('pb_recovery_begin', { volume: fixture.volume, cut: cut.generation,
-        entry: fixture.entry, name: 'Recovered/objects', slot: 200 });
-    recovery.stores.set(201, await openRecoveryDatabase(root, publication, fixture.volume, cut,
-        `${fixture.entry}.kvdb`, resources, () => hostHash(recovery), async () => {}, () => {}));
-    const fresh = new File(); recovery.stores.set(202, OpfsStore.empty(fresh, resources));
-    invoke('pb_recovery_backing', { source: 201, destination: 202, replica_id: 900 });
-    let complete = false;
-    for (let page = 0; !complete && page < 10; page++) complete = invoke('pb_recovery_copy');
-    assert(complete);
-    invoke('pb_recovery_publish', { generation: cut.generation, blob: null });
-    recovery.stores.set(203, await OpfsStore.open(fresh, resources, async () => {}));
-    recovery.register(prepared.entry, fixture.volume, 203, cut.generation);
-    assert.notEqual(prepared.entry, fixture.entry);
-    assert.equal(read(recovery, prepared.entry), true, 'The same object and Boolean field resolve in the recovered schema');
-    const directory = await root.getDirectoryHandle(publication.directory(fixture.volume, cut.generation));
-    assert.deepEqual((await (await directory.getDirectoryHandle('rejected')).getFileHandle(`${fixture.entry}.kvdb`)).file.bytes, original.bytes);
-});
 
 test('backing-only offline edits are archived, quarantined without Read and never resurrect after Write restoration', async () => {
     const fixture = JSON.parse(await readFile(new URL('../tests/backing-authority-vectors.json', import.meta.url)));
@@ -830,13 +903,13 @@ test('compiled selected capture clears only its entry, denies catalog and preser
     operations.refreshVolumes();
     new Uint8Array(memory.buffer, 8, 32).set(target.handle());
     new Uint8Array(memory.buffer, 40, 16).fill(1);
-    new Uint8Array(memory.buffer, 56, 16).fill(3);
+    const descriptor = new DataView(memory.buffer);
+    descriptor.setUint32(128, 64, true); descriptor.setUint32(144, 1, true);
     new Uint8Array(memory.buffer, 80, 4).set(encoder.encode('data'));
     assert.equal(operations.pb_entry_resolve_begin(1n, 1, 80, 4), -2, 'Mount visibility does not grant catalog Read');
-    const handle = operations.pb_object_read_begin(8, 40, 56, 1); assert(handle > 0n, 'The same mount permits selected content');
+    const handle = operations.pb_kv_read_begin(8, 40, 16, 128); assert(handle > 0n, 'The same mount permits selected content');
     await operations.data.wait();
-    const descriptor = new DataView(memory.buffer); descriptor.setUint32(256, 68, true); descriptor.setUint32(292, 40, true); descriptor.setUint32(308, 80, true);
-    assert.equal(operations.pb_object_read_take(handle >> 32n, Number(handle & 0xffffffffn), 256), -11, 'Selected content reaches its bounded result probe');
+    assert.equal(operations.pb_kv_read_take(handle >> 32n, Number(handle & 0xffffffffn), 256, 1, 320), -11, 'Selected content reaches its bounded result probe');
     operations.data.dispose();
     const name = new Uint8Array(12); name.set(encoder.encode('data'), 8);
     assert(target.raw('pb_web_entry_resolve', name, 1n, 1, 8, 4) < 0, 'Known-ID capture grants no catalog');
@@ -878,6 +951,12 @@ test('detached unknown-entry receipt cannot publish a completed source that lack
 
 test('compiled selected live receipt applies duplicate and reordered content without catalog authority', async () => {
     const { source, target, remote } = await pair();
+    // Acknowledge seed writes already delivered by the fixture's initial sync.
+    for (;;) {
+        const queued = source.raw('pb_live_peek', empty);
+        if (queued.length === 0) break;
+        assert.equal(source.host.exports.pb_live_ack(new DataView(queued.buffer).getBigUint64(32, true)), 0);
+    }
     source.edit(true);
     await captureEntry(source, target, remote);
     target.register(entryId, remote.root.id, 120);
@@ -888,7 +967,7 @@ test('compiled selected live receipt applies duplicate and reordered content wit
         selected.set(bytes.subarray(16, 32), 31); selected.set(bytes.subarray(41), 47);
         return { bytes: selected, ticket: data.getBigUint64(32, true) };
     };
-    const older = pending(); source.host.exports.pb_live_ack(older.ticket);
+    const older = pending(); assert.equal(source.host.exports.pb_live_ack(older.ticket), 0);
     source.edit(false); const newer = pending();
     assert.equal(target.raw('pb_live_apply_entry', newer.bytes, newer.bytes.length).length, 0);
     assert.equal(target.read(), false);

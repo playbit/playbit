@@ -159,7 +159,7 @@ impl Outcome {
                 self.revision.ok_or(HostError::Internal)?;
             }
             let result = self.result.ok_or(HostError::Internal)?;
-            call.validate_result(&result, Default::default())?;
+            call.validate_result(&result)?;
             Ok(result)
         } else if self.result.is_some() || self.status == HostError::WouldBlock as i32 {
             Err(HostError::Internal)
@@ -194,14 +194,10 @@ impl super::Engine {
         {
             let changed = match outcome.context {
                 Context::SessionInstance(context) => {
-                    self.session_instances.descriptor(context.instance).and_then(|instance| {
-                        let volumes = instance_delivery_volumes(&self.services.store, &instance)?;
-                        Ok(read_delivery_revision(
-                            &self.services.store,
-                            outcome.kind,
-                            outcome.revision,
-                            &volumes,
-                        ))
+                    self.session_instances.descriptor_ref(context.instance).and_then(|instance| {
+                        let store = &self.instance_services(instance)?.store;
+                        let volumes = instance_delivery_volumes(store, instance)?;
+                        Ok(read_delivery_revision(store, outcome.kind, outcome.revision, &volumes))
                     })
                 }
                 Context::Tool { .. } => self
@@ -238,7 +234,7 @@ impl super::Engine {
         peer: &std::os::unix::net::UnixStream,
     ) -> HostResult<executor::Ticket> {
         let context = context.into();
-        let (binding, access, session) = match context {
+        let (binding, access, session, store, blobs) = match context {
             Context::SessionInstance(context) => {
                 if call.operation.tool_only() {
                     return Err(HostError::Unsupported);
@@ -247,6 +243,17 @@ impl super::Engine {
                     .session_instances
                     .authorize(context, peer)
                     .map_err(|_| HostError::StaleHandle)?;
+                let services =
+                    self.instance_services(&instance).map_err(|_| HostError::StaleHandle)?;
+                let store = services.store.clone();
+                let blobs = if let Some((blobs, _)) = &services.private_io {
+                    if call.operation.network() {
+                        return Err(HostError::Unavailable);
+                    }
+                    blobs.clone()
+                } else {
+                    self.network.blobs.clone()
+                };
                 if call.operation.network() {
                     let requested = match &call.operation {
                         crate::runtime::host::DataOperation::ChannelEvents { instance }
@@ -264,7 +271,7 @@ impl super::Engine {
                         crate::store::Id::from_bytes(call.volume),
                         call.operation.rights(),
                         automatic_instance_rights(
-                            &self.services.store,
+                            &store,
                             &instance,
                             crate::store::Id::from_bytes(call.volume),
                         )?,
@@ -276,7 +283,7 @@ impl super::Engine {
                     &instance.build,
                 );
                 let session = instance.session.clone();
-                (executor::Binding::SessionInstance(instance), access, session)
+                (executor::Binding::SessionInstance(instance), access, session, store, blobs)
             }
             Context::Tool { .. } => {
                 let binding = self.tool_contexts.authorize(context, peer)?;
@@ -286,7 +293,13 @@ impl super::Engine {
                 let access = binding.access();
                 let session =
                     binding.session.as_ref().map_or_else(String::new, |session| session.id.clone());
-                (executor::Binding::Tool(binding), access, session)
+                (
+                    executor::Binding::Tool(binding),
+                    access,
+                    session,
+                    self.services.store.clone(),
+                    self.network.blobs.clone(),
+                )
             }
         };
         let registry = &self.session_instances;
@@ -303,11 +316,11 @@ impl super::Engine {
         )?;
         let host = super::host::LocalHost {
             data: super::data_host::DataHost {
-                store: self.services.store.clone(),
+                store,
                 access,
                 changed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
-            blobs: self.network.blobs.clone(),
+            blobs,
             session,
         };
         self.service_executor.begin(
@@ -388,16 +401,19 @@ pub(super) fn automatic_instance_rights(
 ) -> HostResult<Option<crate::runtime::host::VolumeRights>> {
     use crate::runtime::store_bridge::error;
     let session = store.session(&instance.session).map_err(error)?;
-    let Some(addresses) = store.automatic_volume_addresses(&session).map_err(error)? else {
+    let scopes = store.guest_scopes(&session).map_err(error)?;
+    let address = scopes.address(volume);
+    // Ordinary invited Root and personal mounts keep their worker-side build check.
+    if matches!(scopes, crate::store::GuestScopes::Invited(_)) && address.is_none() {
         return Ok(None);
-    };
+    }
     if instance.account != store.account().id
         || session.resolved_build_id != instance.build
         || session.root_volume != instance.root
     {
         return Err(HostError::StaleHandle);
     }
-    let Some(address) = addresses.iter().find(|address| address.volume == volume) else {
+    let Some(address) = address else {
         return Ok(None);
     };
     super::session_context::automatic_rights(
@@ -427,7 +443,9 @@ pub(super) fn instance_delivery_volumes(
         return Err("Session-instance root binding changed".into());
     }
     let mut volumes = instance.delivery_volumes();
-    if let Some(addresses) = store.automatic_volume_addresses(&session)? {
+    let scopes = store.guest_scopes(&session)?;
+    let addresses = scopes.addresses();
+    if !addresses.is_empty() {
         volumes.extend(addresses.iter().map(|address| address.volume));
         volumes.sort_unstable();
         volumes.dedup();
@@ -541,7 +559,7 @@ mod tests {
         fn with_replication(share_key_with_service: bool) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let mut engine = Engine::open(directory.path()).unwrap();
-            let root = crate::engine::tests::object_volume(
+            let root = crate::engine::tests::kv_volume(
                 &engine.services.store,
                 "Service fixture",
                 share_key_with_service,
@@ -557,7 +575,7 @@ mod tests {
             let engine = Engine::open(directory.path()).unwrap();
             let store = &engine.services.store;
             let initializers = VolumeInitializers::from_json(include_bytes!(
-                "../../../guests/todo/playbit-volumes.json"
+                "../../../guests/scorekeeper/playbit-volumes.json"
             ))
             .unwrap();
             let package = crate::package::signature::testing::signed(
@@ -702,44 +720,18 @@ mod tests {
             }
             self.engine.service_executor.take(ticket).unwrap()
         }
-        fn establish(&mut self) {
-            assert_eq!(
-                self.run(DataOperation::SchemaEstablish {
-                    entry_id: [5; 15],
-                    schema: Schema {
-                        types: vec![TypeDeclaration {
-                            id: [1; 16],
-                            name: "Task".into(),
-                            deprecated: false,
-                            fields: vec![FieldDeclaration {
-                                id: [2; 16],
-                                name: "Title".into(),
-                                value_type: ValueType::Text,
-                                repeated: false,
-                                deprecated: false
-                            }],
-                        }]
-                    }
-                }),
-                Ok(DataResult::SchemaEstablished)
-            );
-        }
-        fn create(&mut self) -> [u8; 16] {
-            let DataResult::Created(id) = self
-                .run(DataOperation::Create {
-                    entry_id: [5; 15],
-                    type_id: [1; 16],
-                    fields: title("Created"),
-                })
-                .unwrap()
-            else {
-                panic!("creation result")
-            };
-            id
-        }
     }
-    fn title(text: &str) -> Vec<FieldChange> {
-        vec![FieldChange { field_id: [2; 16], values: Some(vec![Value::Text(text.into())]) }]
+    fn write_value(value: &[u8]) -> DataOperation {
+        DataOperation::KvPut { entry_id: [5; 15], key: b"key".to_vec(), value: value.to_vec() }
+    }
+    fn read_value() -> DataOperation {
+        DataOperation::KvRead {
+            entry_id: [5; 15],
+            key: b"key".to_vec(),
+            offset: 0,
+            limit: 64,
+            root: None,
+        }
     }
 
     fn qualify_selected_root(f: &Fixture) {
@@ -820,8 +812,7 @@ mod tests {
     #[test]
     fn selected_capture_admits_native_binding_and_service_without_catalog_access() {
         let mut f = Fixture::new();
-        f.establish();
-        let object = f.create();
+        f.run(write_value(b"selected")).unwrap();
         let root = f.admission.instance.root;
         let store = f.engine.services.store.clone();
         let owner = Access::owner(store.account().id);
@@ -830,7 +821,7 @@ mod tests {
                 &owner,
                 root,
                 "sibling",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: Default::default() },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap()
             .id;
@@ -844,27 +835,21 @@ mod tests {
         )
         .unwrap();
         assert!(binding.refresh().is_ok());
-        assert!(matches!(
-            f.run(DataOperation::Read {
-                entry_id: [5; 15],
-                object_id: object,
-                fields: vec![[2; 16]]
-            }),
-            Ok(DataResult::Object(_))
-        ));
+        assert!(matches!(f.run(read_value()), Ok(DataResult::KvRead(_))));
         assert_eq!(
-            f.run(DataOperation::SchemaRead { entry_id: *sibling.as_bytes() }),
+            f.run(DataOperation::KvKeys {
+                entry_id: *sibling.as_bytes(),
+                root: None,
+                after: None,
+                limit: 1
+            }),
             Err(HostError::AccessDenied)
         );
         let access =
             Access::session_version(store.account().id, &session.id, &session.resolved_build_id);
         assert!(store.entries(&access, root, None, 64).is_err());
         assert!(store.resolve_entry(&access, root, "data").is_err());
-        let (ticket, call) = f.begin(DataOperation::Read {
-            entry_id: [5; 15],
-            object_id: object,
-            fields: vec![[2; 16]],
-        });
+        let (ticket, call) = f.begin(read_value());
         let retained = f.finish(ticket, &call).unwrap();
         let host = crate::engine::host::LocalHost {
             data: crate::engine::data_host::DataHost {
@@ -939,6 +924,27 @@ mod tests {
     }
 
     #[test]
+    fn offline_inspector_accepts_the_empty_local_log_on_its_first_read() {
+        let mut f = Fixture::with_replication(true);
+        let volume = f.admission.instance.root;
+        let store = &f.engine.services.store;
+        let log =
+            store.create_bloblog(&Access::owner(store.account().id), volume, "History").unwrap().id;
+        let context =
+            f.engine.tool_contexts.open(store, ToolScope::Volume(volume), &f.peer).unwrap();
+        let call = DataCall {
+            volume: *volume.as_bytes(),
+            operation: DataOperation::InspectBloblog { log: *log.as_bytes(), cursor: None },
+        };
+        let ticket = f.engine.begin_service(context, 1, 0, call.clone(), &f.peer).unwrap();
+        let outcome = f.retained(ticket);
+        assert_eq!(outcome.take(context, 1, 0, &call).unwrap(), DataResult::BloblogCachedEnd);
+        assert_eq!(
+            f.run(DataOperation::BloblogRead { log: *log.as_bytes(), cursor: None }),
+            Err(HostError::Unavailable)
+        );
+    }
+    #[test]
     fn closing_channels_delivers_the_cancelled_receive_and_preserves_bloblog_reads() {
         let mut f = Fixture::with_replication(true);
         let store = f.engine.services.store.clone();
@@ -967,7 +973,7 @@ mod tests {
 
     #[test]
     fn guest_bloblog_uses_authorized_storage_and_scoped_cursors() {
-        // Offline appends fail; verified cached entries remain readable with scoped cursors.
+        // An offline append stays pending while cached reads retain their scoped cursors.
         let mut f = Fixture::with_replication(true);
         let store = f.engine.services.store.clone();
         let owner = Access::owner(store.account().id);
@@ -979,7 +985,9 @@ mod tests {
             log: *log.as_bytes(),
             blobs: vec![vec![0, 255, 128], vec![]],
         };
-        assert_eq!(f.run(append), Err(HostError::Unavailable));
+        let (pending, pending_call) = f.begin(append);
+        f.engine.maintain_service().unwrap();
+        assert!(!pending.ready());
         let cursor = store.bloblog_put(&owner, volume, log, &[vec![0, 255, 128], vec![]]).unwrap();
         let DataResult::BloblogPage(page) =
             f.run(DataOperation::BloblogRead { log: *log.as_bytes(), cursor: None }).unwrap()
@@ -1016,6 +1024,8 @@ mod tests {
             Err(HostError::InvalidArgument)
         );
         assert_eq!(store.bloblog_get(&owner, volume, log, None).unwrap().entries.len(), 2);
+        pending.append_drain.as_ref().unwrap().send_replace(true);
+        assert_eq!(f.finish(pending, &pending_call), Err(HostError::Closed));
 
         let mut f = Fixture::automatic();
         let store = f.engine.services.store.clone();
@@ -1061,16 +1071,9 @@ mod tests {
                 &f.peer,
             )
             .unwrap();
-        let entry = f
-            .engine
-            .services
-            .store
-            .resolve_entry(&Access::owner(f.engine.services.store.account().id), volume, "data")
-            .unwrap()
-            .id;
         let call = DataCall {
             volume: *volume.as_bytes(),
-            operation: DataOperation::SchemaRead { entry_id: *entry.as_bytes() },
+            operation: DataOperation::ResolveEntry { name: "data".into() },
         };
         let ticket = f.engine.begin_service(context, 1, 0, call.clone(), &f.peer).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1087,7 +1090,7 @@ mod tests {
     fn tool_read_delivery_keeps_unrelated_commits_and_rejects_target_changes() {
         let mut f = Fixture::new();
         let root = f.admission.instance.root;
-        let other = crate::engine::tests::object_volume(
+        let other = crate::engine::tests::kv_volume(
             &f.engine.services.store,
             "Unrelated tool scope",
             false,
@@ -1095,20 +1098,10 @@ mod tests {
         .id;
         let (context, call, mut outcome) = held_tool_read(&mut f, None, root);
         let access = Access::owner(f.admission.instance.account);
-        let schema = crate::store::object_contract::Schema {
-            types: BTreeMap::from([(
-                Id::from_bytes([8; 16]),
-                crate::store::object_contract::TypeDeclaration {
-                    name: "Other".into(),
-                    deprecated: false,
-                    fields: Default::default(),
-                },
-            )]),
-        };
         f.engine
             .services
             .store
-            .establish_schema(&access, crate::engine::tests::object_address(other), &schema)
+            .kv_put(&access, crate::engine::tests::kv_address(other), b"key", b"changed")
             .unwrap();
         assert_ne!(outcome.revision, f.engine.services.store.delivery_revision());
         f.engine.fence_service(&mut outcome);
@@ -1118,7 +1111,7 @@ mod tests {
         f.engine
             .services
             .store
-            .establish_schema(&access, crate::engine::tests::object_address(root), &schema)
+            .kv_put(&access, crate::engine::tests::kv_address(root), b"key", b"changed")
             .unwrap();
         f.engine.fence_service(&mut outcome);
         assert_eq!(outcome.take(context, 1, 0, &call), Err(HostError::Unavailable));
@@ -1262,35 +1255,19 @@ mod tests {
             store.automatic_volume_id(&session.app, Some(&session.id), Role::Session).unwrap();
         assert!(matches!(store.volume(shared), Err(crate::store::Error::NotFound(_))));
         let DataResult::EntryResolved(entry) =
-            f.run_on(shared, DataOperation::ResolveEntry { name: "data".into() }).unwrap()
+            f.run_on(shared, DataOperation::ResolveEntry { name: "scores".into() }).unwrap()
         else {
             panic!("lazy Shared entry")
         };
         assert_eq!(store.volume(shared).unwrap().name, "Shared");
-        let DataResult::Created(object) = f
-            .run_on(
+        let query = DataOperation::ResolveEntry { name: "scores".into() };
+        assert_eq!(
+            f.run_on(
                 shared,
-                DataOperation::Create {
-                    entry_id: entry,
-                    type_id: [1; 16],
-                    fields: title("Created through automatic Shared"),
-                },
-            )
-            .unwrap()
-        else {
-            panic!("created object")
-        };
-        let query = DataOperation::Query {
-            entry_id: entry,
-            type_id: [1; 16],
-            after: None,
-            limit: 64,
-            projection: Some(vec![[2; 16]]),
-        };
-        let DataResult::Page(page) = f.run_on(shared, query.clone()).unwrap() else {
-            panic!("Shared page")
-        };
-        assert!(page.objects.contains(&object));
+                DataOperation::KvPut { entry_id: entry, key: b"score".to_vec(), value: vec![1] }
+            ),
+            Ok(DataResult::KvWritten)
+        );
 
         let other = store
             .create_session_binding(SessionCreation {
@@ -1306,7 +1283,7 @@ mod tests {
             store.automatic_volume_id(&other.app, Some(&other.id), Role::Session).unwrap();
         let denied = DataCall {
             volume: *stranger.as_bytes(),
-            operation: DataOperation::ResolveEntry { name: "data".into() },
+            operation: DataOperation::ResolveEntry { name: "scores".into() },
         };
         assert!(matches!(
             f.engine.begin_service(f.admission.context, f.operation + 1, 0, denied, &f.peer),
@@ -1318,13 +1295,14 @@ mod tests {
         let mut outcome = f.retained(ticket);
         assert_eq!(outcome.status, 0);
         store
-            .create_object(
+            .kv_put(
                 &Access::owner(store.account().id),
                 EntryAddress {
                     volume: shared,
                     entry: crate::store::EntryId::from_bytes(entry).unwrap(),
                 },
-                Id::from_bytes([1; 16]),
+                b"score",
+                &[2],
             )
             .unwrap();
         f.engine.fence_service(&mut outcome);
@@ -1374,46 +1352,18 @@ mod tests {
     #[test]
     fn independent_service_results_preserve_admitted_mutation_order() {
         let mut f = Fixture::new();
-        f.establish();
-        let object_id = f.create();
-        let (first, first_call) =
-            f.begin(DataOperation::Edit { entry_id: [5; 15], object_id, fields: title("First") });
-        let (second, second_call) =
-            f.begin(DataOperation::Edit { entry_id: [5; 15], object_id, fields: title("Second") });
-        assert_eq!(f.finish(second, &second_call), Ok(DataResult::Edited));
-        assert_eq!(f.finish(first, &first_call), Ok(DataResult::Edited));
-        let DataResult::Object(object) = f
-            .run(DataOperation::Read { entry_id: [5; 15], object_id, fields: vec![[2; 16]] })
-            .unwrap()
-        else {
-            panic!("read result")
-        };
-        assert_eq!(object.fields, title("Second"));
-        let DataResult::Page(page) = f
-            .run(DataOperation::Query {
-                entry_id: [5; 15],
-                type_id: [1; 16],
-                after: None,
-                limit: 64,
-                projection: Some(vec![[2; 16]]),
-            })
-            .unwrap()
-        else {
-            panic!("page result")
-        };
-        assert_eq!(page.objects, vec![object_id]);
-        assert_eq!(page.records.unwrap()[0].fields, title("Second"));
+        let (first, first_call) = f.begin(write_value(b"First"));
+        let (second, second_call) = f.begin(write_value(b"Second"));
+        assert_eq!(f.finish(second, &second_call), Ok(DataResult::KvWritten));
+        assert_eq!(f.finish(first, &first_call), Ok(DataResult::KvWritten));
+        let DataResult::KvRead(chunk) = f.run(read_value()).unwrap() else { panic!("KV read") };
+        assert_eq!(chunk.bytes, b"Second");
         assert!(!f.engine.service_executor.pending());
     }
     #[test]
     fn abandoned_delivery_commits_once_and_shutdown_retains_accepted_work() {
         let mut f = Fixture::new();
-        f.establish();
-        let (ticket, call) = f.begin(DataOperation::Create {
-            entry_id: [5; 15],
-            type_id: [1; 16],
-            fields: title("Accepted"),
-        });
+        let (ticket, call) = f.begin(write_value(b"Accepted"));
         let operation = ticket.operation;
         let mutation = ticket.mutation;
         drop(ticket);
@@ -1431,87 +1381,49 @@ mod tests {
             .engine
             .services
             .store
-            .query_objects(
+            .kv_keys(
                 &crate::store::Access::owner(f.engine.services.store.account().id),
-                crate::engine::tests::object_address(f.admission.instance.root),
-                crate::store::Id::from_bytes([1; 16]),
+                crate::engine::tests::kv_address(f.admission.instance.root),
+                None,
                 None,
                 8,
             )
             .unwrap();
-        assert_eq!(page.objects.len(), 1);
-        assert_eq!(
-            page.objects[0].fields[&crate::store::Id::from_bytes([2; 16])].values,
-            Some(vec![crate::store::object_contract::Value::Text("Accepted".into())])
-        );
-    }
-    #[test]
-    fn rejected_mutation_has_no_partial_object_and_does_not_revoke_context() {
-        let mut f = Fixture::new();
-        f.establish();
-        assert_eq!(
-            f.run(DataOperation::Create {
-                entry_id: [5; 15],
-                type_id: [1; 16],
-                fields: vec![FieldChange {
-                    field_id: [2; 16],
-                    values: Some(vec![Value::Boolean(true)])
-                }]
-            }),
-            Err(HostError::InvalidArgument)
-        );
-        let DataResult::Page(page) = f
-            .run(DataOperation::Query {
-                entry_id: [5; 15],
-                type_id: [1; 16],
-                after: None,
-                limit: 8,
-                projection: None,
-            })
-            .unwrap()
-        else {
-            panic!("page result")
-        };
-        assert!(page.objects.is_empty());
-        f.create();
+        assert_eq!(page.keys.len(), 1);
+        assert_eq!(page.keys[0].bytes, b"key");
     }
     #[test]
     fn denied_extra_volume_is_contained_and_stale_context_is_rejected() {
         let mut f = Fixture::new();
         let call = DataCall {
             volume: [99; 16],
-            operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+            operation: DataOperation::ResolveEntry { name: "data".into() },
         };
         assert!(matches!(
             f.engine.begin_service(f.admission.context, 1, 0, call, &f.peer),
             Err(HostError::AccessDenied)
         ));
         f.operation = 1;
-        f.establish();
+        f.run(write_value(b"seed")).unwrap();
         let mut stale = f.admission.context;
         stale.owner_generation += 1;
         let call = DataCall {
             volume: *f.admission.instance.root.as_bytes(),
-            operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+            operation: DataOperation::ResolveEntry { name: "data".into() },
         };
         assert!(matches!(
             f.engine.begin_service(stale, 3, 0, call, &f.peer),
             Err(HostError::StaleHandle)
         ));
         assert!(matches!(
-            f.run(DataOperation::SchemaRead { entry_id: [5; 15] }),
-            Ok(DataResult::Schema(_))
+            f.run(DataOperation::ResolveEntry { name: "data".into() }),
+            Ok(DataResult::EntryResolved(_))
         ));
     }
     #[test]
     fn revocation_before_worker_admission_prevents_a_durable_creation() {
         let mut f = Fixture::new();
-        f.establish();
-        let (ticket, call) = f.begin(DataOperation::Create {
-            entry_id: [5; 15],
-            type_id: [1; 16],
-            fields: title("Denied"),
-        });
+        let (ticket, call) = f.begin(write_value(b"Denied"));
         f.engine
             .services
             .store
@@ -1525,22 +1437,21 @@ mod tests {
             .engine
             .services
             .store
-            .query_objects(
+            .kv_keys(
                 &crate::store::Access::owner(f.engine.services.store.account().id),
-                crate::engine::tests::object_address(f.admission.instance.root),
-                crate::store::Id::from_bytes([1; 16]),
+                crate::engine::tests::kv_address(f.admission.instance.root),
+                None,
                 None,
                 64,
             )
             .unwrap();
-        assert!(page.objects.is_empty());
+        assert!(page.keys.is_empty());
     }
     #[test]
-    fn retained_reads_and_identity_pages_recheck_the_databases_current_acl() {
+    fn retained_reads_and_key_pages_recheck_the_databases_current_acl() {
         use crate::store::{Access, Id, object_contract::Acl};
         let mut f = Fixture::new();
-        f.establish();
-        let object_id = f.create();
+        f.run(write_value(b"first")).unwrap();
         let root = f.admission.instance.root;
         let store = f.engine.services.store.clone();
         let owner = Access::owner(store.account().id);
@@ -1555,19 +1466,11 @@ mod tests {
             blobs: f.engine.network.blobs.clone(),
             session: f.admission.instance.session.clone(),
         };
-        let object = f
-            .run(DataOperation::Read { entry_id: [5; 15], object_id, fields: vec![[2; 16]] })
-            .unwrap();
+        let value = f.run(read_value()).unwrap();
         let page = f
-            .run(DataOperation::Query {
-                entry_id: [5; 15],
-                type_id: [1; 16],
-                after: None,
-                limit: 64,
-                projection: None,
-            })
+            .run(DataOperation::KvKeys { entry_id: [5; 15], after: None, limit: 64, root: None })
             .unwrap();
-        assert_eq!(check_result(&host, root, Some([5; 15]), &object), Ok(()));
+        assert_eq!(check_result(&host, root, Some([5; 15]), &value), Ok(()));
         assert_eq!(check_result(&host, root, Some([5; 15]), &page), Ok(()));
         let before = store.delivery_revision().unwrap();
         store
@@ -1581,13 +1484,13 @@ mod tests {
         assert_ne!(store.delivery_revision().unwrap(), before);
         // Catalog access remains while this database and its records are denied.
         assert!(store.admit_catalog_read(&Access::owner(reader), root).is_ok());
-        assert_eq!(check_result(&host, root, Some([5; 15]), &object), Err(HostError::AccessDenied));
+        assert_eq!(check_result(&host, root, Some([5; 15]), &value), Err(HostError::AccessDenied));
         assert_eq!(check_result(&host, root, Some([5; 15]), &page), Err(HostError::AccessDenied));
     }
     #[test]
     fn policy_change_after_worker_completion_discards_read_without_replaying_it() {
         let mut f = Fixture::new();
-        let (ticket, call) = f.begin(DataOperation::SchemaRead { entry_id: [5; 15] });
+        let (ticket, call) = f.begin(DataOperation::ResolveEntry { name: "data".into() });
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ticket.ready() {
             f.engine.maintain_service().unwrap();
@@ -1618,15 +1521,11 @@ mod tests {
         // Only the original correlated write receipt may cross that retirement.
         for mutation in [false, true] {
             let mut f = Fixture::new();
-            f.establish();
+            f.run(write_value(b"seed")).unwrap();
             let operation = if mutation {
-                DataOperation::Create {
-                    entry_id: [5; 15],
-                    type_id: [1; 16],
-                    fields: title("Committed once"),
-                }
+                write_value(b"Committed once")
             } else {
-                DataOperation::SchemaRead { entry_id: [5; 15] }
+                DataOperation::ResolveEntry { name: "data".into() }
             };
             let (ticket, call) = f.begin(operation);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1641,20 +1540,20 @@ mod tests {
             f.engine.fence_service(&mut outcome);
             let result = outcome.take(f.admission.context, 2, u64::from(mutation) * 2, &call);
             if mutation {
-                assert!(matches!(result, Ok(DataResult::Created(_))));
+                assert!(matches!(result, Ok(DataResult::KvWritten)));
                 let page = f
                     .engine
                     .services
                     .store
-                    .query_objects(
+                    .kv_keys(
                         &Access::owner(f.admission.instance.account),
-                        crate::engine::tests::object_address(f.admission.instance.root),
-                        Id::from_bytes([1; 16]),
+                        crate::engine::tests::kv_address(f.admission.instance.root),
+                        None,
                         None,
                         64,
                     )
                     .unwrap();
-                assert_eq!(page.objects.len(), 1);
+                assert_eq!(page.keys.len(), 1);
             } else {
                 assert_eq!(result, Err(HostError::StaleHandle));
             }
@@ -1671,7 +1570,7 @@ mod tests {
         }
     }
     #[test]
-    fn closed_tool_context_preserves_its_exact_successful_schema_receipt() {
+    fn closed_tool_context_preserves_its_exact_successful_write_receipt() {
         // Closing a tool releases authority, not the outcome of accepted work.
         let mut f = Fixture::new();
         let context = f
@@ -1681,10 +1580,7 @@ mod tests {
             .unwrap();
         let call = DataCall {
             volume: *f.admission.instance.root.as_bytes(),
-            operation: DataOperation::SchemaEstablish {
-                entry_id: [5; 15],
-                schema: Default::default(),
-            },
+            operation: write_value(b"accepted"),
         };
         let ticket = f.engine.begin_service(context, 1, 1, call.clone(), &f.peer).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1696,7 +1592,7 @@ mod tests {
         let mut outcome = f.engine.service_executor.take(ticket).unwrap();
         f.engine.tool_contexts.close(context, &f.peer).unwrap();
         f.engine.fence_service(&mut outcome);
-        assert_eq!(outcome.take(context, 1, 1, &call), Ok(DataResult::SchemaEstablished));
+        assert_eq!(outcome.take(context, 1, 1, &call), Ok(DataResult::KvWritten));
         assert!(matches!(
             f.engine.begin_service(context, 2, 2, call, &f.peer),
             Err(HostError::StaleHandle)
@@ -1706,8 +1602,8 @@ mod tests {
     fn unrelated_volume_commit_after_worker_completion_preserves_the_read() {
         let mut f = Fixture::new();
         let other =
-            crate::engine::tests::object_volume(&f.engine.services.store, "Unrelated read", false);
-        let (ticket, call) = f.begin(DataOperation::SchemaRead { entry_id: [5; 15] });
+            crate::engine::tests::kv_volume(&f.engine.services.store, "Unrelated read", false);
+        let (ticket, call) = f.begin(DataOperation::ResolveEntry { name: "data".into() });
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ticket.ready() {
             f.engine.maintain_service().unwrap();
@@ -1720,20 +1616,7 @@ mod tests {
         f.engine
             .services
             .store
-            .establish_schema(
-                &owner,
-                crate::engine::tests::object_address(other.id),
-                &crate::store::object_contract::Schema {
-                    types: BTreeMap::from([(
-                        Id::from_bytes([91; 16]),
-                        crate::store::object_contract::TypeDeclaration {
-                            name: "Unrelated".into(),
-                            deprecated: false,
-                            fields: Default::default(),
-                        },
-                    )]),
-                },
-            )
+            .kv_put(&owner, crate::engine::tests::kv_address(other.id), b"key", b"other")
             .unwrap();
         assert_ne!(outcome.revision, f.engine.services.store.delivery_revision());
         f.engine.fence_service(&mut outcome);
@@ -1831,7 +1714,7 @@ mod tests {
         // This increment relaxes only root-bound KV reads, not other contracts.
         let mut f = Fixture::new();
         let address = f.kv_entry();
-        let (ticket, call) = f.begin(DataOperation::SchemaRead { entry_id: [5; 15] });
+        let (ticket, call) = f.begin(DataOperation::ResolveEntry { name: "data".into() });
         let mut outcome = f.retained(ticket);
         assert_eq!(outcome.status, 0);
         let store = &f.engine.services.store;
@@ -1845,24 +1728,22 @@ mod tests {
         let mut tickets = Vec::new();
         for _ in 0..64 {
             tickets.push(
-                f.begin(DataOperation::Query {
+                f.begin(DataOperation::KvKeys {
                     entry_id: [5; 15],
-                    type_id: [1; 16],
                     after: None,
                     limit: 1,
-                    projection: None,
+                    root: None,
                 })
                 .0,
             );
         }
         let call = DataCall {
             volume: *f.admission.instance.root.as_bytes(),
-            operation: DataOperation::Query {
+            operation: DataOperation::KvKeys {
                 entry_id: [5; 15],
-                type_id: [1; 16],
                 after: None,
                 limit: 1,
-                projection: None,
+                root: None,
             },
         };
         assert!(matches!(
@@ -1878,8 +1759,8 @@ mod tests {
         // The rejected operation ID is consumed; no automatic retry is admitted.
         f.operation = 65;
         assert!(matches!(
-            f.run(DataOperation::SchemaRead { entry_id: [5; 15] }),
-            Ok(DataResult::Schema(_))
+            f.run(DataOperation::ResolveEntry { name: "data".into() }),
+            Ok(DataResult::EntryResolved(_))
         ));
     }
 }

@@ -343,7 +343,7 @@ fn scoped_creation_and_failure_keep_the_original_directory_identity(cx: &mut gpu
         directory.retained_readable = false;
         browser.details = Some(Arc::new(directory.clone()));
         while requests.try_recv().is_ok() {}
-        browser.create_entry_in(Some(entry(1).id), EntryKind::KvDb {}, cx);
+        browser.create_kv_in(Some(entry(1).id), cx);
         browser.import_selected(
             volume(1).id,
             Some(entry(1).id),
@@ -360,7 +360,7 @@ fn scoped_creation_and_failure_keep_the_original_directory_identity(cx: &mut gpu
                 |item| matches!(item, crate::runtime::MenuEntry::Action { disabled: false, .. })
             )
         );
-        browser.create_entry_in(Some(entry(1).id), EntryKind::KvDb {}, cx);
+        browser.create_kv_in(Some(entry(1).id), cx);
         assert!(matches!(requests.try_recv().unwrap(), Message::Request(QueuedRequest {
             request: Request::CreateDatabaseIn { parent, name, .. }, ..
         }) if parent == entry(1).id && name == "Untitled 2"));
@@ -373,15 +373,15 @@ fn scoped_creation_and_failure_keep_the_original_directory_identity(cx: &mut gpu
             kind: Box::new(EntryKind::KvDb {}),
         };
         browser.failed(Failure::for_request(&wrong).unwrap(), "Other folder failed", cx);
-        assert!(browser.creating_entry.is_some());
+        assert!(browser.creating_name.is_some());
         let mut committed = entry(9);
         committed.info.name = "Untitled 2".into();
         committed.info.namespace.parent = Some(entry(2).id);
         browser.receive(Reply::VolumeEntry { volume: volume(1).id, entry: committed.clone() }, cx);
-        assert!(browser.creating_entry.is_some());
+        assert!(browser.creating_name.is_some());
         committed.info.namespace.parent = Some(entry(1).id);
         browser.receive(Reply::VolumeEntry { volume: volume(1).id, entry: committed }, cx);
         assert_eq!(browser.selected, Some(entry(9).id));
-        assert!(browser.creating_entry.is_none());
+        assert!(browser.creating_name.is_none());
     });
 }

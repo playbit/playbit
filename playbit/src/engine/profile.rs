@@ -14,6 +14,7 @@ use std::{
 
 const CHANNEL_BYTES_MAX: u64 = 7;
 pub(crate) const PROFILE_MARKER: &str = "channel";
+const PUBLIC_PROFILE_STATE: &str = "public-profile";
 const CONFLICT: &str = "Another Playbit process is using a different channel. Close Playbit apps and commands before switching channels. Your profiles have been preserved.";
 static CURRENT: OnceLock<Mutex<Option<Selection>>> = OnceLock::new();
 
@@ -25,17 +26,38 @@ pub(super) fn default_path(home: &Path, channel: ReleaseChannel) -> PathBuf {
     })
 }
 
-#[cfg(feature = "desktop-ui")]
-pub(crate) fn testing_profile_directory_exists() -> bool {
-    dirs::home_dir().is_some_and(|home| default_path(&home, ReleaseChannel::Testing).is_dir())
-}
-
 pub(crate) struct Selection {
     pub(crate) channel: ReleaseChannel,
     pub(crate) path: PathBuf,
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    home: PathBuf,
     #[cfg(any(feature = "desktop", test))]
-    switchable: bool,
-    active: Option<Lease>,
+    mode: LaunchMode,
+    _lease: Lease,
+}
+
+#[cfg(any(feature = "desktop", test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Default,
+    LegacyPublic,
+    ExplicitProfile,
+}
+
+#[cfg(all(not(target_os = "ios"), feature = "desktop"))]
+pub(crate) const REOPEN_DEFAULT_PROFILE: &str = "--reopen-default-profile";
+
+/// The updater may be waiting for several clients of the same installation.
+/// Reopen the account and launch mode of the GUI that requested it.
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateReopen {
+    pub(crate) home: PathBuf,
+    pub(crate) path: PathBuf,
+    pub(crate) channel: ReleaseChannel,
+    pub(crate) explicit: bool,
+    pub(crate) testing_credentials_file: Option<PathBuf>,
 }
 
 // A concurrent fork must not extend the owner's lock lifetime until exec.
@@ -74,29 +96,40 @@ fn installation_preference(home: &Path, executable: &Path) -> Result<PathBuf> {
 }
 
 // Installation location supplies defaults, never authority to reinterpret data.
-fn launch_default(home: &Path, installation: &Path) -> Result<(PathBuf, ReleaseChannel)> {
+fn launch_default(
+    home: &Path,
+    installation: &Path,
+    remembered: Option<ReleaseChannel>,
+) -> Result<(PathBuf, ReleaseChannel)> {
     #[cfg(target_os = "macos")]
-    if installation != Path::new("/Applications/Playbit.app")
-        && installation != home.join("Applications/Playbit.app")
+    let home_app = installation == home.join("Applications/Playbit.app");
+    #[cfg(target_os = "macos")]
+    if installation != Path::new("/Applications/Playbit.app") && (!home_app || remembered.is_none())
     {
         let testing = default_path(home, ReleaseChannel::Testing);
         match fs::metadata(&testing) {
             Ok(metadata) if metadata.is_dir() => {
-                if let Some(channel) = read(&testing.join(PROFILE_MARKER))? {
+                if matches_default_profile(home, &testing, ReleaseChannel::Public)? {
+                    return Ok((
+                        default_path(home, ReleaseChannel::Public),
+                        ReleaseChannel::Public,
+                    ));
+                }
+                let channel = match read(&testing.join(PROFILE_MARKER))? {
+                    Some(channel) => channel,
+                    None if has_profile_data(&testing)? => ReleaseChannel::Public,
+                    None => ReleaseChannel::Testing,
+                };
+                // The former standard locations always used the ordinary Public profile.
+                // Other locations can retain an existing Public store at the Testing path.
+                let use_testing_path = if channel == ReleaseChannel::Public {
+                    !home_app
+                } else {
+                    !installation.starts_with("/Applications")
+                };
+                if use_testing_path {
                     return Ok((testing, channel));
                 }
-                // Unmarked account/database state is Public. Only a fresh
-                // directory can adopt Testing without reinterpreting its data.
-                for name in
-                    [crate::paths::PROFILE_DB, "instance.json", "account.kvdb", "volumes", "blobs"]
-                {
-                    match fs::symlink_metadata(testing.join(name)) {
-                        Ok(_) => return Ok((testing, ReleaseChannel::Public)),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                return Ok((testing, ReleaseChannel::Testing));
             }
             Ok(_) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -104,7 +137,7 @@ fn launch_default(home: &Path, installation: &Path) -> Result<(PathBuf, ReleaseC
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = installation;
+    let _ = (installation, remembered);
     Ok((default_path(home, ReleaseChannel::Public), ReleaseChannel::Public))
 }
 
@@ -114,6 +147,7 @@ fn resolve_selection(
     profile: Option<&Path>,
     explicit: Option<ReleaseChannel>,
     remembered: Option<ReleaseChannel>,
+    public_profile: Option<ReleaseChannel>,
 ) -> Result<(PathBuf, ReleaseChannel)> {
     if profile.is_none() && explicit.is_some_and(ReleaseChannel::is_personal) {
         return Err("Personal Testing requires an explicit isolated PLAYBIT_PROFILE".into());
@@ -126,11 +160,23 @@ fn resolve_selection(
         {
             return Err("Profile belongs to another channel".into());
         }
-        (profile.to_path_buf(), explicit.or(recorded).unwrap_or_default())
+        let channel = match explicit.or(recorded) {
+            Some(channel) => channel,
+            None if cfg!(target_os = "macos")
+                && default_profile_channel(home, profile)? == Some(ReleaseChannel::Testing)
+                && !has_profile_data(profile)? =>
+            {
+                ReleaseChannel::Testing
+            }
+            None => ReleaseChannel::Public,
+        };
+        (profile.to_path_buf(), channel)
     } else if let Some(channel) = explicit {
         (default_path(home, channel), channel)
+    } else if let Some(slot) = public_profile {
+        (default_path(home, slot), ReleaseChannel::Public)
     } else {
-        let (path, default) = launch_default(home, &installation_path(executable)?)?;
+        let (path, default) = launch_default(home, &installation_path(executable)?, remembered)?;
         let channel = remembered.unwrap_or(default);
         if channel.is_personal() {
             return Err("Personal Testing requires an explicit isolated PLAYBIT_PROFILE".into());
@@ -142,6 +188,19 @@ fn resolve_selection(
         require_personal_profile(home, &path)?;
     }
     Ok((path, channel))
+}
+
+fn read_public_profile(
+    state: &Path,
+    remembered: Option<ReleaseChannel>,
+) -> Result<Option<ReleaseChannel>> {
+    if !cfg!(target_os = "macos") || remembered != Some(ReleaseChannel::Public) {
+        return Ok(None);
+    }
+    match read(&state.join(PUBLIC_PROFILE_STATE))? {
+        slot @ (None | Some(ReleaseChannel::Public | ReleaseChannel::Testing)) => Ok(slot),
+        Some(_) => Err("Invalid remembered Public profile".into()),
+    }
 }
 
 // The state beside a custom profile survives removal of the profile itself.
@@ -196,13 +255,17 @@ pub(super) fn default_runtime_path(home: &Path, channel: ReleaseChannel) -> Path
     }
 }
 
-fn default_runtime(home: &Path, profile: &Path) -> Result<Option<PathBuf>> {
+fn default_profile_channel(home: &Path, profile: &Path) -> Result<Option<ReleaseChannel>> {
     for channel in [ReleaseChannel::Public, ReleaseChannel::Testing] {
         if matches_default_profile(home, profile, channel)? {
-            return Ok(Some(default_runtime_path(home, channel)));
+            return Ok(Some(channel));
         }
     }
     Ok(None)
+}
+
+fn default_runtime(home: &Path, profile: &Path) -> Result<Option<PathBuf>> {
+    Ok(default_profile_channel(home, profile)?.map(|channel| default_runtime_path(home, channel)))
 }
 
 fn selection_state(home: &Path, executable: &Path, profile: Option<&Path>) -> Result<PathBuf> {
@@ -501,39 +564,71 @@ fn lock_admission(state: &Path) -> Result<Lease> {
     }
 }
 
+fn prepare_requested_path(
+    home: &Path,
+    requested: &Path,
+    explicit: Option<ReleaseChannel>,
+) -> Result<PathBuf> {
+    let path = canonical_profile(requested)?;
+    #[cfg(target_os = "macos")]
+    require_unreserved_profile_name(home, &path)?;
+    if explicit.is_some_and(ReleaseChannel::is_personal) {
+        require_personal_profile(home, &path)?;
+    }
+    fs::create_dir_all(path.parent().ok_or("Profile requires a parent directory")?)?;
+    let path = canonical_profile(&path)?;
+    #[cfg(target_os = "macos")]
+    let path = register_profile_name(home, &path)?;
+    Ok(path)
+}
+
 impl Selection {
     pub fn open(
         home: &Path,
         profile: Option<&Path>,
         explicit: Option<ReleaseChannel>,
     ) -> Result<Self> {
+        Self::open_at(home, profile, explicit, profile.is_none())
+    }
+
+    // A normal GUI can restore its exact physical profile while retaining
+    // both the installation preference and the profile's admission lease.
+    fn open_at(
+        home: &Path,
+        requested: Option<&Path>,
+        explicit: Option<ReleaseChannel>,
+        default_launch: bool,
+    ) -> Result<Self> {
         let home = home.canonicalize()?;
-        let profile = profile
-            .map(|path| -> Result<PathBuf> {
-                let path = canonical_profile(path)?;
-                #[cfg(target_os = "macos")]
-                require_unreserved_profile_name(&home, &path)?;
-                if explicit.is_some_and(ReleaseChannel::is_personal) {
-                    require_personal_profile(&home, &path)?;
-                }
-                fs::create_dir_all(path.parent().ok_or("Profile requires a parent directory")?)?;
-                let path = canonical_profile(&path)?;
-                #[cfg(target_os = "macos")]
-                let path = register_profile_name(&home, &path)?;
-                Ok(path)
-            })
-            .transpose()?;
-        let switchable = profile.is_none();
+        let profile =
+            requested.map(|path| prepare_requested_path(&home, path, explicit)).transpose()?;
         let executable = std::env::current_exe()?;
-        let state = selection_state(&home, &executable, profile.as_deref())?;
-        if switchable {
+        let state = if default_launch {
             private_directory(&home.join(".playbit-installations"))?;
-        }
+            installation_preference(&home, &executable)?
+        } else {
+            selection_state(&home, &executable, profile.as_deref())?
+        };
         private_directory(&state)?;
         let _admission = lock_admission(&state)?;
         let remembered = read(&state.join("selected"))?;
-        let (path, channel) =
-            resolve_selection(&home, &executable, profile.as_deref(), explicit, remembered)?;
+        let public_profile = if default_launch && explicit != Some(ReleaseChannel::Testing) {
+            let slot = read_public_profile(&state, remembered);
+            if explicit.is_some() { slot.unwrap_or(None) } else { slot? }
+        } else {
+            None
+        };
+        let (path, channel) = resolve_selection(
+            &home,
+            &executable,
+            profile.as_deref(),
+            explicit,
+            remembered,
+            public_profile,
+        )?;
+        if default_launch && requested.is_some_and(|previous| previous != path) {
+            return Err("The selected default Playbit profile moved. Reopen Playbit.".into());
+        }
         if channel == ReleaseChannel::Testing
             && matches_default_profile(&home, &path, ReleaseChannel::Public)?
         {
@@ -545,29 +640,64 @@ impl Selection {
         // admits the selected profile. Bound helpers only need the profile lock.
         let runtime;
         let _profile_admission;
-        let (active_state, active_channel) = if switchable {
-            runtime = selection_state(&home, &executable, Some(&path))?;
+        let (active_state, active_channel) = if default_launch {
+            runtime = default_runtime(&home, &path)?
+                .ok_or("The selected default Playbit profile moved. Reopen Playbit.")?;
             private_directory(&runtime)?;
             _profile_admission = lock_admission(&runtime)?;
             (&runtime, read(&runtime.join("selected"))?)
         } else {
             (&state, remembered)
         };
-        let active = admit(active_state, &path, channel, active_channel.unwrap_or_default())?;
-        if switchable && remembered != Some(channel) {
+        let active =
+            admit(&home, active_state, &path, channel, active_channel.unwrap_or_default())?;
+        if cfg!(target_os = "macos") && default_launch && channel == ReleaseChannel::Public {
+            // The two names can temporarily be aliases. Keep the recorded name on
+            // ordinary launches and on an exact relaunch of its physical store.
+            let keep_slot = if let Some(slot) = public_profile
+                && requested.is_some()
+            {
+                matches_default_profile(&home, &path, slot)?
+            } else {
+                public_profile.is_some() && explicit.is_none()
+            };
+            if !keep_slot {
+                let slot = if active_state == &default_runtime_path(&home, ReleaseChannel::Public) {
+                    ReleaseChannel::Public
+                } else {
+                    ReleaseChannel::Testing
+                };
+                // Save the admitted slot before publishing a change to the Public channel.
+                if public_profile != Some(slot) {
+                    write_state(&state, PUBLIC_PROFILE_STATE, slot.name().as_bytes())?;
+                }
+            }
+        }
+        if default_launch && remembered != Some(channel) {
             write_state(&state, "selected", channel.name().as_bytes())?;
         }
         Ok(Self {
             channel,
             path,
             #[cfg(any(feature = "desktop", test))]
-            switchable,
-            active: Some(active),
+            mode: if !default_launch {
+                LaunchMode::ExplicitProfile
+            } else if channel == ReleaseChannel::Public
+                && active_state != &default_runtime_path(&home, channel)
+            {
+                LaunchMode::LegacyPublic
+            } else {
+                LaunchMode::Default
+            },
+            #[cfg(all(target_os = "macos", feature = "desktop"))]
+            home,
+            _lease: active,
         })
     }
 }
 
 fn admit(
+    home: &Path,
     state: &Path,
     path: &Path,
     channel: ReleaseChannel,
@@ -591,11 +721,34 @@ fn admit(
     // Admission serializes profile preparation even when same-channel clients
     // retain leases. A deleted profile must be recreated, not interpreted as
     // Public solely because its channel marker disappeared.
-    prepare(path, channel)?;
+    prepare_at(path, channel, Some(home))?;
     if exclusive && (channel != remembered || !state.join("selected").exists()) {
         write_state(state, "selected", channel.name().as_bytes())?;
     }
     Ok(active)
+}
+
+/// Use the same Launch Services arguments that admitted this GUI bundle.
+#[cfg(all(not(target_os = "ios"), feature = "desktop"))]
+pub(crate) fn initialize_gui_with_arguments(args: &[std::ffi::OsString]) -> Result<()> {
+    if args.is_empty() {
+        return initialize_gui();
+    }
+    let [flag, path] = args else {
+        return Err("Invalid Playbit profile relaunch".into());
+    };
+    if flag != REOPEN_DEFAULT_PROFILE || std::env::var_os("PLAYBIT_PROFILE").is_some() {
+        return Err("Invalid Playbit profile relaunch".into());
+    }
+    let channel = channel_from_environment()?.ok_or("Missing Playbit relaunch channel")?;
+    let home = dirs::home_dir().ok_or("Home directory is unavailable")?.canonicalize()?;
+    let current = CURRENT.get_or_init(|| Mutex::new(None));
+    let mut current = current.lock().expect("profile selection lock");
+    if current.is_some() {
+        return Err("Playbit already selected a profile before relaunch".into());
+    }
+    *current = Some(reopen_default_profile(&home, Path::new(path), channel)?);
+    Ok(())
 }
 
 /// Recover an orphan for the selected profile before acquiring the GUI lease.
@@ -605,6 +758,32 @@ pub fn initialize_gui() -> Result<()> {
     let home = dirs::home_dir().ok_or("Home directory is unavailable")?;
     recover_gui_profile(&home.canonicalize()?, &path, channel)?;
     initialize()
+}
+
+#[cfg(all(not(target_os = "ios"), feature = "desktop"))]
+fn reopen_default_profile(home: &Path, path: &Path, channel: ReleaseChannel) -> Result<Selection> {
+    validate_default_reopen(home, path, channel)?;
+    recover_gui_profile(home, path, channel)?;
+    Selection::open_at(home, Some(path), Some(channel), true)
+}
+
+#[cfg(all(not(target_os = "ios"), feature = "desktop"))]
+pub(crate) fn validate_default_reopen(
+    home: &Path,
+    path: &Path,
+    channel: ReleaseChannel,
+) -> Result<()> {
+    let default = default_profile_channel(home, path)?;
+    if path.canonicalize()? != path
+        || for_profile(path)? != channel
+        || !(default == Some(channel)
+            || (default == Some(ReleaseChannel::Testing) && channel == ReleaseChannel::Public))
+    {
+        return Err(
+            "The selected default Playbit profile moved or changed channel. Reopen Playbit.".into(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(all(not(target_os = "ios"), feature = "process"))]
@@ -698,12 +877,8 @@ fn macos_path_for_directory(path: &Path) -> Result<PathBuf> {
 pub fn initialize() -> Result<()> {
     let mut current =
         CURRENT.get_or_init(|| Mutex::new(None)).lock().expect("profile selection lock");
-    if let Some(selected) = current.as_ref() {
-        return if selected.active.is_some() {
-            Ok(())
-        } else {
-            Err("Profile ownership is changing; reopen Playbit if the switch fails".into())
-        };
+    if current.is_some() {
+        return Ok(());
     }
     let explicit = channel_from_environment()?;
     let profile = profile_from_environment()?;
@@ -725,14 +900,7 @@ pub(super) fn initialize_agent(channel: ReleaseChannel, isolated: Option<&Path>)
         }
         let path = path.canonicalize()?;
         let os_home = credential_home()?.canonicalize()?;
-        if matches_default_profile(&os_home, &path, ReleaseChannel::Public)?
-            || matches_default_profile(&os_home, &path, ReleaseChannel::Testing)?
-            || for_profile(&path)? != channel
-        {
-            return Err(
-                "Background engine profile or channel does not match the isolated request".into()
-            );
-        }
+        validate_isolated_agent_profile(&os_home, &path, channel)?;
         path
     } else {
         if channel.is_personal() {
@@ -748,8 +916,7 @@ pub(super) fn initialize_agent(channel: ReleaseChannel, isolated: Option<&Path>)
     let mut current =
         CURRENT.get_or_init(|| Mutex::new(None)).lock().expect("profile selection lock");
     if let Some(selected) = current.as_ref() {
-        return if selected.active.is_some() && selected.path == path && selected.channel == channel
-        {
+        return if selected.path == path && selected.channel == channel {
             Ok(())
         } else {
             Err("This process is already using another profile or channel".into())
@@ -758,6 +925,30 @@ pub(super) fn initialize_agent(channel: ReleaseChannel, isolated: Option<&Path>)
     // Join like a bound guest, without overwriting the installation's remembered
     // GUI channel.
     *current = Some(Selection::open(&home, Some(&path), Some(channel))?);
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "process"))]
+fn validate_isolated_agent_profile(
+    home: &Path,
+    profile: &Path,
+    channel: ReleaseChannel,
+) -> Result<()> {
+    let isolated = match default_profile_channel(home, profile)? {
+        None => true,
+        // A Public store at the historical Testing path has no default service.
+        // Join only after the launcher has admitted Public under this path's lease.
+        Some(ReleaseChannel::Testing) if channel == ReleaseChannel::Public => {
+            read(&default_runtime_path(home, ReleaseChannel::Testing).join("selected"))?
+                == Some(channel)
+        }
+        Some(_) => false,
+    };
+    if !isolated || for_profile(profile)? != channel {
+        return Err(
+            "Background engine profile or channel does not match the isolated request".into()
+        );
+    }
     Ok(())
 }
 
@@ -784,7 +975,12 @@ pub fn resolve_environment() -> Result<(PathBuf, ReleaseChannel)> {
     let executable = std::env::current_exe()?;
     let state = selection_state(&home, &executable, profile.as_deref())?;
     let remembered = read(&state.join("selected"))?;
-    resolve_selection(&home, &executable, profile.as_deref(), explicit, remembered)
+    let public_profile = if profile.is_none() && explicit.is_none() {
+        read_public_profile(&state, remembered)?
+    } else {
+        None
+    };
+    resolve_selection(&home, &executable, profile.as_deref(), explicit, remembered, public_profile)
 }
 
 pub fn channel_from_environment() -> Result<Option<ReleaseChannel>> {
@@ -798,11 +994,9 @@ pub fn channel_from_environment() -> Result<Option<ReleaseChannel>> {
 pub fn initialize_selected(path: &Path, channel: ReleaseChannel) -> Result<()> {
     let mut selected =
         CURRENT.get_or_init(|| Mutex::new(None)).lock().expect("profile selection lock");
+    let path = canonical_profile(path)?;
     if let Some(current) = selected.as_ref() {
-        return if current.active.is_some()
-            && current.path == canonical_profile(path)?
-            && current.channel == channel
-        {
+        return if current.path == path && current.channel == channel {
             Ok(())
         } else {
             Err("This process is already using another profile or channel".into())
@@ -811,54 +1005,15 @@ pub fn initialize_selected(path: &Path, channel: ReleaseChannel) -> Result<()> {
     let home = dirs::home_dir().ok_or("Home directory is unavailable")?;
     let normal = !channel.is_personal()
         && std::env::var_os("PLAYBIT_PROFILE").is_none()
-        && matches_default_profile(&home.canonicalize()?, &canonical_profile(path)?, channel)?;
-    *selected =
-        Some(Selection::open(&home, if normal { None } else { Some(path) }, Some(channel))?);
-    Ok(())
-}
-
-/// The GUI has retired its worker and any engine its installation owns before
-/// this call. Other clients and guests retain their existing profile bindings.
-/// Disk work occurs on a background lane, outside the short current-state lock.
-#[cfg(feature = "desktop")]
-pub(crate) fn switch_to(channel: ReleaseChannel) -> Result<()> {
-    let home = dirs::home_dir().ok_or("Home directory is unavailable")?.canonicalize()?;
-    let (previous, active) = {
-        let mut current = CURRENT
-            .get()
-            .ok_or("Profile selection is not initialized")?
-            .lock()
-            .expect("profile selection lock");
-        let current = current.as_mut().ok_or("Profile selection is not initialized")?;
-        if current.channel == channel {
-            return Ok(());
-        }
-        if !current.switchable {
-            return Err("An explicit PLAYBIT_PROFILE cannot change environment. \
-                Launch the other channel with its own isolated profile."
-                .into());
-        }
-        (current.channel, current.active.take())
+        && matches_default_profile(&home.canonicalize()?, &path, channel)?;
+    // A channel override deliberately selects its conventional name. Otherwise
+    // admit the physical path the caller already resolved, including aliased names.
+    let requested = if normal && std::env::var_os("PLAYBIT_CHANNEL").is_some() {
+        None
+    } else {
+        Some(path.as_path())
     };
-    drop(active);
-    let result = Selection::open(&home, None, Some(channel));
-    let incoming = match result {
-        Ok(incoming) => incoming,
-        Err(error) => {
-            let restored = Selection::open(&home, None, Some(previous));
-            let restored = restored.map_err(|restore| {
-                format!(
-                    "{error}; could not restore profile ownership: {restore}. \
-                     Reopen Playbit to recover."
-                )
-            })?;
-            *CURRENT.get().expect("initialized profile").lock().expect("profile selection lock") =
-                Some(restored);
-            return Err(error);
-        }
-    };
-    *CURRENT.get().expect("initialized profile").lock().expect("profile selection lock") =
-        Some(incoming);
+    *selected = Some(Selection::open_at(&home, requested, Some(channel), normal)?);
     Ok(())
 }
 
@@ -876,32 +1031,84 @@ pub fn current() -> (PathBuf, ReleaseChannel) {
     (selected.path.clone(), selected.channel)
 }
 
-/// Preserve the selected launch mode as well as its channel. An ordinary GUI
-/// must remain switchable after reopening; an explicit profile remains bound.
+/// Preserve the selected launch mode as well as its channel.
 #[cfg(feature = "desktop")]
 pub(crate) fn configure_relaunch(command: &mut std::process::Command) -> Result<()> {
+    with_selection(|selection| {
+        selection.configure_relaunch(command);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "desktop")]
+fn with_selection<T>(f: impl FnOnce(&Selection) -> Result<T>) -> Result<T> {
     let selected = CURRENT
         .get()
         .ok_or("Profile selection is not initialized")?
         .lock()
         .expect("profile selection lock");
-    let selected = selected.as_ref().ok_or("Profile selection is not initialized")?;
-    selected.configure_relaunch(command)
+    f(selected.as_ref().ok_or("Profile selection is not initialized")?)
+}
+
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+pub(crate) fn configure_update_handoff(
+    command: &mut std::process::Command,
+    testing_credentials_file: Option<&Path>,
+) -> Result<UpdateReopen> {
+    with_selection(|selection| {
+        selection.configure_update_handoff(command, testing_credentials_file)
+    })
+}
+
+#[cfg(all(not(target_os = "ios"), feature = "desktop"))]
+pub(crate) fn gui_relaunch_command() -> Result<std::process::Command> {
+    with_selection(Selection::gui_relaunch_command)
 }
 
 impl Selection {
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    pub(crate) fn configure_update_handoff(
+        &self,
+        command: &mut std::process::Command,
+        testing_credentials_file: Option<&Path>,
+    ) -> Result<UpdateReopen> {
+        self.configure_relaunch(command);
+        // This child is a headless worker. Bind it to the physical profile even
+        // if a different GUI changes the installation's selected environment.
+        command.env("HOME", &self.home).env("PLAYBIT_PROFILE", &self.path);
+        // The detached waiter may have a different working directory. Keep the
+        // reference absolute without following a symlink to a credential file.
+        let testing_credentials_file =
+            testing_credentials_file.map(std::path::absolute).transpose()?;
+        Ok(UpdateReopen {
+            home: self.home.clone(),
+            path: self.path.clone(),
+            channel: self.channel,
+            explicit: self.mode == LaunchMode::ExplicitProfile,
+            testing_credentials_file,
+        })
+    }
+
+    // The default name may point to a different account by the time the new
+    // GUI starts. Carry the admitted physical path and retain normal launch mode.
+    #[cfg(all(not(target_os = "ios"), feature = "desktop"))]
+    fn gui_relaunch_command(&self) -> Result<std::process::Command> {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        self.configure_relaunch(&mut command);
+        if self.mode != LaunchMode::ExplicitProfile {
+            command.env_remove("PLAYBIT_PROFILE").arg(REOPEN_DEFAULT_PROFILE).arg(&self.path);
+        }
+        Ok(command)
+    }
     #[cfg(any(feature = "desktop", test))]
     #[allow(
         unsafe_code,
         reason = "The child restores ordinary process signal delivery before exec."
     )]
-    fn configure_relaunch(&self, command: &mut std::process::Command) -> Result<()> {
+    fn configure_relaunch(&self, command: &mut std::process::Command) {
         use std::os::unix::process::CommandExt;
-        if self.active.is_none() {
-            return Err("Cannot reopen while profile ownership is changing".into());
-        }
         command.env("PLAYBIT_CHANNEL", self.channel.name());
-        if self.switchable {
+        if self.mode == LaunchMode::Default {
             command.env_remove("PLAYBIT_PROFILE");
         } else {
             command.env("PLAYBIT_PROFILE", &self.path);
@@ -920,7 +1127,6 @@ impl Selection {
                 Ok(())
             });
         }
-        Ok(())
     }
 }
 
@@ -948,8 +1154,7 @@ pub fn initialize_at(path: &Path) -> Result<()> {
         let mut selected =
             CURRENT.get_or_init(|| Mutex::new(None)).lock().expect("profile selection lock");
         if let Some(current) = selected.as_ref() {
-            return if current.path == path && current.channel == channel && current.active.is_some()
-            {
+            return if current.path == path && current.channel == channel {
                 Ok(())
             } else {
                 Err("This process is already using another profile".into())
@@ -963,7 +1168,12 @@ pub fn initialize_at(path: &Path) -> Result<()> {
 
 /// Called under exclusive selection or store admission. Never
 /// reinterpret an existing ordinary profile as testing, even when signed out.
+#[cfg(any(test, feature = "connected-engine"))]
 pub(crate) fn prepare(profile: &Path, channel: ReleaseChannel) -> Result<()> {
+    prepare_at(profile, channel, None)
+}
+
+fn prepare_at(profile: &Path, channel: ReleaseChannel, home: Option<&Path>) -> Result<()> {
     if let Some(existing) = read(&profile.join(PROFILE_MARKER))? {
         if existing != channel {
             return Err("Profile belongs to another channel".into());
@@ -979,23 +1189,45 @@ pub(crate) fn prepare(profile: &Path, channel: ReleaseChannel) -> Result<()> {
         }
         return Ok(());
     }
-    for name in [crate::paths::PROFILE_DB, "instance.json", "account.kvdb", "volumes", "blobs"] {
-        match fs::symlink_metadata(profile.join(name)) {
-            Ok(_) => {
-                return Err(
-                    "Testing requires its own profile; public data has been preserved".into()
-                );
+    if has_profile_data(profile)? {
+        return Err("Testing requires its own profile; public data has been preserved".into());
+    }
+    #[cfg(all(target_os = "macos", feature = "process"))]
+    if let Some(home) = home
+        && channel == ReleaseChannel::Testing
+        && profile.parent() == Some(home)
+        && macos_names_equal(profile, Path::new(".playbit-testing"))
+    {
+        let default = default_path(home, channel);
+        match fs::symlink_metadata(&default) {
+            Ok(metadata) if metadata.is_dir() && matches_profile_path(profile, &default)? => {
+                super::installation::repair_legacy_profile(&default)?;
             }
+            Ok(_) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
     }
+    #[cfg(not(all(target_os = "macos", feature = "process")))]
+    let _ = home;
     private_directory(profile)?;
     let mut file = private_file(&profile.join(PROFILE_MARKER))?;
     file.write_all(channel.name().as_bytes())?;
     file.sync_all()?;
     File::open(profile)?.sync_all()?;
     Ok(())
+}
+
+// Without a channel marker, existing account or database state belongs to Public.
+fn has_profile_data(profile: &Path) -> Result<bool> {
+    for name in [crate::paths::PROFILE_DB, "instance.json", "account.kvdb", "volumes", "blobs"] {
+        match fs::symlink_metadata(profile.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
 }
 
 #[allow(unsafe_code, reason = "getuid takes no arguments and returns this process's real UID.")]
@@ -1110,13 +1342,15 @@ mod tests {
                     &executable,
                     Some(&home.join(reserved)),
                     Some(ReleaseChannel::Julia),
-                    None
+                    None,
+                    None,
                 )
                 .is_err()
             );
         }
         assert!(
-            resolve_selection(home, &executable, None, Some(ReleaseChannel::Julia), None).is_err()
+            resolve_selection(home, &executable, None, Some(ReleaseChannel::Julia), None, None)
+                .is_err()
         );
         let julia = Selection::open(home, Some(&profile), Some(ReleaseChannel::Julia))
             .expect("personal profile");
@@ -1124,7 +1358,8 @@ mod tests {
         assert_eq!(julia.channel.ap_hostname(), "ap.julia.testing.playbit.app");
         for other in [ReleaseChannel::Public, ReleaseChannel::Testing, ReleaseChannel::Edward] {
             assert!(
-                resolve_selection(home, &executable, Some(&profile), Some(other), None).is_err()
+                resolve_selection(home, &executable, Some(&profile), Some(other), None, None)
+                    .is_err()
             );
             assert!(Selection::open(home, Some(&profile), Some(other)).is_err());
         }
@@ -1222,7 +1457,7 @@ mod tests {
         private_directory(&state).expect("legacy state");
         // An older process holds this legacy lease. The first new selection
         // uses that identity even when the existing directory is opened by alias.
-        let old = admit(&state, &profile, ReleaseChannel::Public, ReleaseChannel::Public)
+        let old = admit(&home, &state, &profile, ReleaseChannel::Public, ReleaseChannel::Public)
             .expect("legacy Public selection");
         let same_volume_name = alias.is_dir();
         let requested = if same_volume_name { &alias } else { &profile };
@@ -1289,25 +1524,29 @@ mod tests {
         // Inspect disposable locations and retained markers/data; defaults must never reinterpret them.
         let home = tempfile::tempdir().expect("home");
         let home = home.path().canonicalize().expect("canonical home");
-        let installed = home.join("Applications/Playbit.app");
-        let downloaded = home.join("Downloads/Playbit.app");
+        let user_app = home.join("Applications/Playbit.app");
+        let installed = Path::new("/Applications/Playbit.app");
+        let nested = Path::new("/Applications/Tools/Playbit Debug.app");
+        let default_for = |installation: &Path| {
+            launch_default(&home, installation, None).expect("valid launch default")
+        };
         let public = (home.join(".playbit"), ReleaseChannel::Public);
-        assert_eq!(launch_default(&home, &downloaded).expect("no testing profile"), public);
+        assert_eq!(default_for(&user_app), public);
         let testing = home.join(".playbit-testing");
+        fs::write(&testing, b"not a directory").expect("testing path file");
+        assert_eq!(default_for(&user_app), public);
+        fs::remove_file(&testing).expect("remove testing path file");
         private_directory(&testing).expect("fresh testing directory");
-        assert_eq!(
-            launch_default(&home, &downloaded).expect("fresh directory"),
-            (testing.clone(), ReleaseChannel::Testing)
-        );
-        for installation in [&installed, Path::new("/Applications/Playbit.app")] {
-            assert_eq!(launch_default(&home, installation).expect("installed default"), public);
+        for installation in [user_app.as_path(), Path::new("/Applications-backup/Playbit.app")] {
+            assert_eq!(default_for(installation), (testing.clone(), ReleaseChannel::Testing));
+        }
+        for installation in [installed, nested] {
+            assert_eq!(default_for(installation), public);
         }
         let retained = testing.join(crate::paths::PROFILE_DB);
         fs::write(&retained, b"unmarked Public state").expect("existing state");
-        assert_eq!(
-            launch_default(&home, &downloaded).expect("existing Public state"),
-            (testing.clone(), ReleaseChannel::Public)
-        );
+        assert_eq!(default_for(&user_app), public);
+        assert_eq!(default_for(nested), (testing.clone(), ReleaseChannel::Public));
         assert!(Selection::open(&home, None, Some(ReleaseChannel::Testing)).is_err());
         assert_eq!(fs::read(&retained).expect("preserved state"), b"unmarked Public state");
         let selected = Selection::open(&home, None, None).expect("existing Public selection");
@@ -1316,44 +1555,221 @@ mod tests {
             (testing.clone(), ReleaseChannel::Public)
         );
         drop(selected);
-        for channel in [ReleaseChannel::Public, ReleaseChannel::Testing] {
-            fs::write(testing.join(PROFILE_MARKER), channel.name()).expect("retained channel");
-            assert_eq!(
-                launch_default(&home, &downloaded).expect("remembered profile"),
-                (testing.clone(), channel)
-            );
-        }
+        fs::write(testing.join(PROFILE_MARKER), b"public").expect("Public channel marker");
+        assert_eq!(default_for(&user_app), public);
+        assert_eq!(default_for(nested), (testing.clone(), ReleaseChannel::Public));
+        fs::write(testing.join(PROFILE_MARKER), b"testing").expect("Testing channel marker");
+        assert_eq!(default_for(&user_app), (testing.clone(), ReleaseChannel::Testing));
+        assert_eq!(default_for(nested), public);
         fs::write(testing.join(PROFILE_MARKER), b"invalid").expect("corrupt marker");
-        assert!(launch_default(&home, &downloaded).is_err());
-        assert_eq!(launch_default(&home, &installed).expect("unrelated installed profile"), public);
+        assert!(launch_default(&home, &user_app, None).is_err());
+        assert_eq!(default_for(installed), public);
     }
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn macos_default_selection_keeps_environment_overrides_and_switches_isolated() {
-        // Resolve each override and remembered switch, then prove conflicting admission preserves state.
+    fn remembered_public_launch_keeps_its_admitted_profile() {
+        for legacy in [false, true] {
+            let home = tempfile::tempdir().expect("home");
+            let home = home.path().canonicalize().expect("canonical home");
+            let public = home.join(".playbit");
+            let testing = home.join(".playbit-testing");
+            let executable = std::env::current_exe().expect("test executable");
+            let state = installation_preference(&home, &executable).expect("installation state");
+            if legacy {
+                private_directory(&testing).expect("legacy directory");
+                fs::write(testing.join(crate::paths::PROFILE_DB), b"legacy Public")
+                    .expect("legacy store");
+                private_directory(&home.join(".playbit-installations")).expect("preferences");
+                private_directory(&state).expect("installation state");
+                write_state(&state, "selected", b"public").expect("older channel-only choice");
+            }
+            let expected = if legacy { &testing } else { &public };
+            let other = if legacy { &public } else { &testing };
+            let first = Selection::open(&home, None, None).expect("first admission");
+            assert_eq!(&first.path, expected);
+            drop(first);
+            if legacy {
+                std::os::unix::fs::symlink(&testing, &public).expect("Public name aliases legacy");
+                let aliased = Selection::open(&home, None, None).expect("reopen aliased store");
+                assert_eq!(aliased.path, testing);
+                drop(aliased);
+                let exact =
+                    Selection::open_at(&home, Some(&testing), Some(ReleaseChannel::Public), true)
+                        .expect("exact relaunch through temporarily aliased names");
+                assert_eq!(exact.path, testing);
+                drop(exact);
+                fs::remove_file(&public).expect("remove alias");
+            }
+            let alternate = Selection::open(&home, Some(other), Some(ReleaseChannel::Public))
+                .expect("separate Public profile");
+            fs::write(alternate.path.join(crate::paths::PROFILE_DB), b"another Public store")
+                .expect("distinct data");
+            drop(alternate);
+
+            let reopened = Selection::open(&home, None, None).expect("reopen selected store");
+            assert_eq!(&reopened.path, expected);
+            assert_eq!(reopened.channel, ReleaseChannel::Public);
+            drop(reopened);
+            let overridden = Selection::open(&home, None, Some(ReleaseChannel::Public))
+                .expect("explicit default Public selection");
+            assert_eq!(overridden.path, public);
+            drop(overridden);
+            assert_eq!(
+                Selection::open(&home, None, None).expect("remember new choice").path,
+                public
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", feature = "process"))]
+    fn explicit_testing_profile_and_helper_agree_on_fresh_and_legacy_channels() {
+        use std::os::unix::fs::PermissionsExt;
+        // A fresh Testing directory uses its service. A legacy Public database at the
+        // same path keeps its data and joins its GUI through the isolated helper.
+        let home = tempfile::tempdir().expect("temporary home");
+        let home = home.path().canonicalize().expect("canonical home");
+        let testing = home.join(".playbit-testing");
+        let other = home.join("other-directory");
+        fs::create_dir(&other).expect("unrelated profile directory");
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).expect("ordinary mode");
+        std::os::unix::fs::symlink(&other, &testing).expect("Testing alias");
+        assert!(Selection::open(&home, Some(&testing), None).is_err());
+        assert_eq!(fs::metadata(&other).expect("untouched target").mode() & 0o777, 0o755);
+        fs::remove_file(&testing).expect("remove alias");
+
+        let physical = if case_insensitive(&File::open(&home).expect("home")).expect("case mode") {
+            home.join(".PLAYBIT-TESTING")
+        } else {
+            testing.clone()
+        };
+        fs::create_dir(&physical).expect("user-created Testing directory");
+        fs::set_permissions(&testing, fs::Permissions::from_mode(0o775)).expect("unsafe mode");
+        assert!(Selection::open(&home, Some(&testing), None).is_err());
+        assert_eq!(fs::metadata(&testing).expect("unchanged directory").mode() & 0o777, 0o775);
+        fs::set_permissions(&testing, fs::Permissions::from_mode(0o755)).expect("mkdir mode");
+        let fresh = Selection::open(&home, Some(&testing), None).expect("fresh Testing profile");
+        assert_eq!(fs::metadata(&testing).expect("private directory").mode() & 0o777, 0o700);
+        assert_eq!(fresh.channel, ReleaseChannel::Testing);
+        assert_eq!(for_profile(&testing).expect("recorded channel"), fresh.channel);
+        assert!(validate_isolated_agent_profile(&home, &testing, fresh.channel).is_err());
+        drop(fresh);
+
+        fs::remove_file(testing.join(PROFILE_MARKER)).expect("fixture has no channel marker");
+        let store = testing.join(crate::paths::PROFILE_DB);
+        fs::write(&store, b"retained Public data").expect("legacy Public database");
+        assert!(validate_isolated_agent_profile(&home, &testing, ReleaseChannel::Public).is_err());
+        let alias = home.join("relocated-profile");
+        std::os::unix::fs::symlink(&testing, &alias).expect("profile alias");
+        let legacy = Selection::open(&home, Some(&alias), None).expect("legacy Public profile");
+        assert_eq!(legacy.channel, ReleaseChannel::Public);
+        validate_isolated_agent_profile(&home, &legacy.path, legacy.channel)
+            .expect("join the admitted Public profile");
+        assert_eq!(fs::read(&store).expect("preserved database"), b"retained Public data");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn public_default_precedes_an_alias_from_the_testing_name() {
+        // Either explicit spelling and the package's location default share the Public lease.
+        let home = tempfile::tempdir().expect("temporary home");
+        let home = home.path().canonicalize().expect("canonical home");
+        let public = home.join(".playbit");
+        let testing = home.join(".playbit-testing");
+        private_directory(&public).expect("empty Public profile");
+        std::os::unix::fs::symlink(&public, &testing).expect("Testing alias to Public");
+        for path in [Some(public.as_path()), Some(testing.as_path()), None] {
+            let selected = Selection::open(&home, path, None).expect("Public selection");
+            assert_eq!(selected.path, public);
+            assert_eq!(selected.channel, ReleaseChannel::Public);
+        }
+        assert!(Selection::open(&home, Some(&testing), Some(ReleaseChannel::Testing)).is_err());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    fn legacy_public_gui_reopens_its_physical_profile() {
+        // A subprocess owns CURRENT and the two default-profile leases in an isolated home.
+        const CHILD: &str = "PLAYBIT_TEST_LEGACY_PUBLIC_RELAUNCH";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir_in("/tmp").expect("temporary home");
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "engine::profile::tests::legacy_public_gui_reopens_its_physical_profile",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env_remove("PLAYBIT_PROFILE")
+                .env_remove("PLAYBIT_CHANNEL")
+                .status()
+                .expect("test child");
+            assert!(status.success());
+            return;
+        }
+        let home = dirs::home_dir().expect("fixture home").canonicalize().expect("canonical home");
+        let public = home.join(".playbit");
+        let legacy = home.join(".playbit-testing");
+        for (path, data) in [(&public, b"first"), (&legacy, b"other")] {
+            private_directory(path).expect("profile directory");
+            fs::write(path.join(crate::paths::PROFILE_DB), data).expect("distinct Public database");
+        }
+        let original = Selection::open(&home, None, None).expect("normal developer launch");
+        assert_eq!(original.path, legacy);
+        let command = original.gui_relaunch_command().expect("Sign Out relaunch");
+        let mut args = command.get_args();
+        assert_eq!(args.next(), Some(std::ffi::OsStr::new(REOPEN_DEFAULT_PROFILE)));
+        let path = Path::new(args.next().expect("captured physical path"));
+        assert_eq!(path, legacy);
+        assert_eq!(args.next(), None);
+        let preference =
+            installation_preference(&home, &std::env::current_exe().expect("test binary"))
+                .expect("preference");
+        write_state(&preference, "selected", b"testing").expect("intervening preference change");
+        let reopened = reopen_default_profile(&home, path, ReleaseChannel::Public)
+            .expect("ordinary GUI relaunch");
+        assert_eq!(reopened.path, legacy);
+        assert!(reopened.mode == LaunchMode::LegacyPublic);
+        drop(original);
+        *CURRENT.get_or_init(|| Mutex::new(None)).lock().expect("selection") = Some(reopened);
+        assert_eq!(current(), (legacy.clone(), ReleaseChannel::Public));
+        let runtime = default_runtime_path(&home, ReleaseChannel::Testing);
+        let lock = private_file(&runtime.join("active.lock")).expect("profile lease");
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        assert_eq!(
+            read(&preference.join("selected")).expect("restored preference"),
+            Some(ReleaseChannel::Public)
+        );
+        assert_eq!(fs::read(public.join(crate::paths::PROFILE_DB)).expect("other store"), b"first");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_default_selection_keeps_overrides_and_remembered_choices_isolated() {
+        // Resolve override and remembered choices, then check conflicting admission.
         let home = tempfile::tempdir().expect("home");
         let home = home.path().canonicalize().expect("canonical home");
-        let executable = home.join("Downloads/Playbit.app/Contents/MacOS/Playbit");
+        let executable = home.join("Applications/Playbit.app/Contents/MacOS/Playbit");
         fs::create_dir_all(executable.parent().expect("parent")).expect("bundle");
         fs::write(&executable, b"fixture executable").expect("executable");
         let testing = home.join(".playbit-testing");
         private_directory(&testing).expect("testing profile");
         prepare(&testing, ReleaseChannel::Testing).expect("bind Testing");
         assert_eq!(
-            resolve_selection(&home, &executable, None, None, None).expect("default"),
+            resolve_selection(&home, &executable, None, None, None, None).expect("default"),
             (testing.clone(), ReleaseChannel::Testing)
         );
         for channel in [ReleaseChannel::Public, ReleaseChannel::Testing] {
             let expected = (default_path(&home, channel), channel);
             assert_eq!(
-                resolve_selection(&home, &executable, None, Some(channel), None)
+                resolve_selection(&home, &executable, None, Some(channel), None, None)
                     .expect("channel override"),
                 expected
             );
             assert_eq!(
-                resolve_selection(&home, &executable, None, None, Some(channel))
-                    .expect("remembered switch"),
+                resolve_selection(&home, &executable, None, None, Some(channel), None)
+                    .expect("remembered choice"),
                 expected
             );
         }
@@ -1364,7 +1780,8 @@ mod tests {
                 &executable,
                 Some(&custom),
                 None,
-                Some(ReleaseChannel::Testing)
+                Some(ReleaseChannel::Testing),
+                None,
             )
             .expect("profile override"),
             (custom.clone(), ReleaseChannel::Public)
@@ -1375,7 +1792,8 @@ mod tests {
                 &executable,
                 Some(&custom),
                 Some(ReleaseChannel::Testing),
-                None
+                None,
+                None,
             )
             .expect("both overrides"),
             (custom, ReleaseChannel::Testing)
@@ -1389,6 +1807,21 @@ mod tests {
             read(&testing.join(PROFILE_MARKER)).expect("preserved authority"),
             Some(ReleaseChannel::Testing)
         );
+        for marker in ["public", "invalid"] {
+            fs::write(testing.join(PROFILE_MARKER), marker).expect("other profile marker");
+            assert_eq!(
+                resolve_selection(
+                    &home,
+                    &executable,
+                    None,
+                    None,
+                    Some(ReleaseChannel::Public),
+                    None
+                )
+                .expect("remembered Public installation"),
+                (home.join(".playbit"), ReleaseChannel::Public)
+            );
+        }
     }
 
     #[test]
@@ -1432,7 +1865,7 @@ mod tests {
                 Ok(())
             });
         }
-        selected.configure_relaunch(&mut child).expect("relaunch configuration");
+        selected.configure_relaunch(&mut child);
         assert!(child.status().expect("relaunch child").success());
     }
 
@@ -1491,7 +1924,7 @@ mod tests {
         let remembered = Selection::open(home.path(), None, None).expect("Finder launch");
         assert_eq!(remembered.channel, ReleaseChannel::Testing);
         let mut reopen = std::process::Command::new("fixture");
-        remembered.configure_relaunch(&mut reopen).expect("normal relaunch");
+        remembered.configure_relaunch(&mut reopen);
         let environment: Vec<_> = reopen.get_envs().collect();
         assert!(environment.contains(&(std::ffi::OsStr::new("PLAYBIT_PROFILE"), None)));
         assert!(environment.contains(&(
@@ -1549,7 +1982,7 @@ mod tests {
         let isolated = Selection::open(home.path(), Some(&root), Some(ReleaseChannel::Testing))
             .expect("isolated testing");
         let mut reopen = std::process::Command::new("fixture");
-        isolated.configure_relaunch(&mut reopen).expect("isolated relaunch");
+        isolated.configure_relaunch(&mut reopen);
         assert!(reopen.get_envs().any(|(key, value)| {
             key == "PLAYBIT_PROFILE" && value == Some(isolated.path.as_os_str())
         }));
@@ -1633,9 +2066,25 @@ mod tests {
         let public = Selection::open(home.path(), None, None).expect("GUI");
         let helper = Selection::open(home.path(), Some(&public.path), Some(ReleaseChannel::Public))
             .expect("helper");
+        #[cfg(all(target_os = "macos", feature = "desktop"))]
+        {
+            let command = public.gui_relaunch_command().expect("GUI relaunch");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(
+                args,
+                [std::ffi::OsStr::new(REOPEN_DEFAULT_PROFILE), public.path.as_os_str()]
+            );
+            let link = home.path().join(".playbit");
+            let other = home.path().join("second-account");
+            private_directory(&other).expect("other profile");
+            fs::remove_file(&link).expect("unlink default");
+            std::os::unix::fs::symlink(other, link).expect("retarget default");
+            assert!(
+                reopen_default_profile(home.path(), Path::new(args[1]), public.channel).is_err()
+            );
+        }
         // A concurrent fork retains this file description until exec.
-        let inherited =
-            helper.active.as_ref().expect("helper lease").0.try_clone().expect("inherited lease");
+        let inherited = helper._lease.0.try_clone().expect("inherited lease");
         let peer = private_file(&home.path().join(".playbit-runtime/active.lock")).expect("lease");
         drop(public);
         assert!(matches!(peer.try_lock(), Err(TryLockError::WouldBlock)));

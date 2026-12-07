@@ -19,6 +19,7 @@ const HEADER_BYTES: usize = 1 + 32;
 #[derive(Clone, Debug)]
 pub struct VolumeListing {
     pub volumes: Vec<Volume>,
+    pub trashed_volumes: Vec<Volume>,
     pub invitations: Vec<Id>,
     pub owners: BTreeMap<Id, String>,
 }
@@ -73,7 +74,7 @@ fn context(owner: Id, recipient: Id, volume: Id, clock: u64) -> [u8; 56] {
 }
 
 impl LocalStore {
-    fn volume_offer_key(&self, volume: Id) -> String {
+    pub(super) fn volume_offer_key(&self, volume: Id) -> String {
         format!("volume-inbox/{}/{volume}", self.account.id)
     }
     pub(super) fn volume_decision_key(&self, volume: Id) -> String {
@@ -154,7 +155,8 @@ impl LocalStore {
         withdrawal_owner: Option<Id>,
     ) -> Result<()> {
         let tombstone = format!("deleted-volume/{volume}");
-        let previous = tx.get(tombstone.as_bytes())?;
+        let withdrew =
+            tx.get(tombstone.as_bytes())?.map(|value| value.as_ref() == self.account.id.as_bytes());
         if let Some(owner) = withdrawal_owner {
             if owner != self.account.id {
                 return Err(Error::AccessDenied(
@@ -169,15 +171,21 @@ impl LocalStore {
                     ));
                 }
             }
-            if !previous.as_ref().is_some_and(|value| value.as_ref() == owner.as_bytes()) {
-                drop(previous);
+            if withdrew != Some(true) {
                 tx.put(tombstone.as_bytes(), owner.as_bytes())?;
                 tx.put(self.withdrawal_key(volume).as_bytes(), &[])?;
             }
-        } else if previous.is_none() {
-            drop(previous);
+        } else if withdrew.is_none() {
             tx.put(tombstone.as_bytes(), &[])?;
         }
+        if withdrew.is_none() {
+            // A legacy device may be the first to delete this volume. Protect
+            // local reclamation state even if this profile never saw a trash mark.
+            profile_format::stage_requirement(self, tx, profile::format::VOLUME_TRASH)?;
+            tx.put(volume_reclamation::intent(volume).as_bytes(), &[])?;
+        }
+        tx.del(format!("trash-volume/{volume}").as_bytes())?;
+        tx.del(recovery_catalog::world_handoff_key(volume).as_bytes())?;
         Ok(())
     }
 
@@ -224,6 +232,7 @@ impl LocalStore {
         if clock != VolumeInvitationPublication::WITHDRAWAL_CLOCK {
             return Ok(());
         }
+        let _profile = self.lock_profile()?;
         let mut tx = self.metadata.begin_write(now_unix_secs())?;
         if tx.del(self.withdrawal_key(volume).as_bytes())? {
             tx.commit()?;
@@ -596,10 +605,11 @@ impl LocalStore {
         Ok(())
     }
 
-    /// All three sidebar projections describe the same account snapshot.
+    /// All sidebar projections describe the same account snapshot.
     pub fn volume_listing(&self) -> Result<VolumeListing> {
         let snapshot = self.metadata.begin_read()?;
         let mut volumes = Vec::new();
+        let mut trashed_volumes = Vec::new();
         let mut invitations = Vec::new();
         let mut owners = BTreeMap::new();
         for entry in snapshot.iter_from(b"volume/") {
@@ -609,6 +619,10 @@ impl LocalStore {
             }
             let volume: Volume = decode(&value)?;
             if snapshot.has(format!("deleted-volume/{}", volume.id).as_bytes())? {
+                continue;
+            }
+            if snapshot.has(format!("trash-volume/{}", volume.id).as_bytes())? {
+                trashed_volumes.push(volume);
                 continue;
             }
             if volume.personal && volume.owner != self.account.id {
@@ -634,7 +648,7 @@ impl LocalStore {
             }
             volumes.push(volume);
         }
-        Ok(VolumeListing { volumes, invitations, owners })
+        Ok(VolumeListing { volumes, trashed_volumes, invitations, owners })
     }
 }
 

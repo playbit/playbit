@@ -60,7 +60,7 @@ self.onmessage = async ({ data }) => {
                 const volume = id => ({id,owner:account,name:'Benchmark',share_key_with_service:true, personal: true});
                 const rootVolume=volume(encodeId(new Uint8Array(16).fill(0x02))),version=encodeId(new Uint8Array(32).fill(0x04));
                 call('pb_initialize',encoder.encode(JSON.stringify({account,installation:encodeId(new Uint8Array(16).fill(0x2a)),root:rootVolume,
-                    session:{id:encodeId(new Uint8Array(32).fill(0x05)),app:{publisher:account,app_id:'todo'},selector:{kind:'exact',build_id:version},resolved_build_id:version,
+                    session:{id:encodeId(new Uint8Array(32).fill(0x05)),app:{publisher:account,app_id:'shared-note'},selector:{kind:'exact',build_id:version},resolved_build_id:version,
                         root_volume:rootVolume.id,creator:account,update_authority:'creator'},
                     root_key:key,replica_ids:[1,2],local:null})));
                 for (let index=0;index<30 && samples.length<count;index++) {

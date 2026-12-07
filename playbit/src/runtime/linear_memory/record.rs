@@ -13,7 +13,7 @@ pub(crate) struct Layout {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outputs(regions: &[Region]) -> HostResult<()> {
     let bytes = regions.iter().skip(1).map(|region| region.len()).sum::<usize>();
-    if bytes > playbit_api::abi::syscall::MAX_QUERY_SCRATCH_BYTES {
+    if bytes > playbit_api::abi::syscall::MAX_RECORD_ARRAY_BYTES {
         return Err(Error::LimitExceeded);
     }
     disjoint(regions)
@@ -103,7 +103,7 @@ impl Memory<'_> {
             return Err(Error::InvalidArgument);
         }
         let records = self.input(pointer, count, stride, layout.alignment, limit, excluded)?;
-        if records.len() > playbit_api::abi::syscall::MAX_QUERY_SCRATCH_BYTES {
+        if records.len() > playbit_api::abi::syscall::MAX_RECORD_ARRAY_BYTES {
             return Err(Error::LimitExceeded);
         }
         for index in 0..count {

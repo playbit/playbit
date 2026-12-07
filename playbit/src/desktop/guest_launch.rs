@@ -22,6 +22,7 @@ const MAX_ARGUMENTS: usize = 4;
 
 pub(super) struct Intent {
     pub instance: Option<crate::store::Id>,
+    pub incognito: bool,
     pub focus_window: bool,
     pub fuel_limit: Option<NonZeroU64>,
 }
@@ -45,7 +46,7 @@ pub(super) fn intent(args: &[OsString], focus_window: bool) -> crate::engine::Re
     };
     let instance = match args {
         [] => None,
-        [flag, id] if flag == "--session-instance" => {
+        [flag, id] if flag == "--session-instance" || flag == "--incognito-instance" => {
             Some(crate::store::Id::parse(id.to_str().ok_or("Invalid session instance argument")?)?)
         }
         _ => {
@@ -57,15 +58,18 @@ pub(super) fn intent(args: &[OsString], focus_window: bool) -> crate::engine::Re
     if fuel_limit.is_some() && instance.is_none() {
         return Err("A positive fuel limit requires a prepared session instance".into());
     }
-    Ok(Intent { instance, focus_window, fuel_limit })
+    let incognito = args.first().is_some_and(|flag| flag == "--incognito-instance");
+    Ok(Intent { instance, incognito, focus_window, fuel_limit })
 }
 
 fn launch_arguments(
     instance: crate::store::Id,
     focus_window: bool,
     fuel_limit: Option<NonZeroU64>,
+    incognito: bool,
 ) -> Vec<String> {
-    let mut args = vec!["--session-instance".into(), instance.to_string()];
+    let flag = if incognito { "--incognito-instance" } else { "--session-instance" };
+    let mut args = vec![flag.into(), instance.to_string()];
     if let Some(limit) = fuel_limit {
         args.push(format!("--gas-limit={limit}"));
     }
@@ -120,10 +124,11 @@ pub(super) fn submit(
     instance: crate::store::Id,
     focus_window: bool,
     fuel_limit: Option<NonZeroU64>,
+    incognito: bool,
 ) -> Result<Completion, String> {
     let _submission = crate::trace::Span::new("guest.launch.submit");
     let path = bundle.to_str().ok_or("The app bundle path is not UTF-8")?;
-    let arguments = launch_arguments(instance, focus_window, fuel_limit);
+    let arguments = launch_arguments(instance, focus_window, fuel_limit, incognito);
     let (send, receive) = mpsc::sync_channel(1);
     // SAFETY: the pool retains configuration inputs until dispatch; AppKit copies
     // the heap block and retains its inputs. Completion copies the borrowed error
@@ -230,7 +235,7 @@ mod tests {
             for limit in
                 [None, NonZeroU64::new(1), NonZeroU64::new(1_000_000), NonZeroU64::new(u64::MAX)]
             {
-                let args = launch_arguments(instance, focus, limit);
+                let args = launch_arguments(instance, focus, limit, false);
                 assert!(args.len() <= MAX_ARGUMENTS);
                 let args: Vec<_> = args.into_iter().map(OsString::from).collect();
                 let parsed = intent(&args, true).expect("generated launch arguments");

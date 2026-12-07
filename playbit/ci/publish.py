@@ -82,7 +82,7 @@ def products(root):
         allowed = relative in ['macos-arm64.zip', 'web-experimental.zip'] or (
             relative.startswith('web/') and len(path.relative_to(root).parts) == 2 and
             (path.suffix in ['.js', '.css', '.wasm', '.ttf', '.svg', '.json'] or path.name in ['index.html', 'LICENSE.txt', 'QUALIFICATION.txt']))
-        allowed |= relative in {'web/todo.pbapp', 'web/micro-kart.pbapp', 'web/shared-note.pbapp'}
+        allowed |= relative in {'web/micro-kart.pbapp', 'web/shared-note.pbapp'}
         allowed |= relative in {'fuzz/manifest.json', 'fuzz/Cargo.lock'} | {
             f'fuzz/{target}-{kind}.zip' for target in TARGETS for kind in ('corpus', 'crashes')}
         if not allowed or path.is_symlink():

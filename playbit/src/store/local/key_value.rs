@@ -27,13 +27,16 @@ impl LocalStore {
         snapshot.authorize(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), address.entry, permission)?,
             address.entry,
             permission,
         )?;
         let entry = snapshot.entry_policy(address.entry)?;
         if entry.kind != EntryType::KvDb || entry.protocol != Some(DatabaseProtocol::Kvdb) {
             return Err(Error::InvalidInput("entry is not an ordinary KV database"));
+        }
+        if entry.legacy_object && permission != Permission::Read {
+            return Err(Error::Unsupported("former object databases are read-only"));
         }
         if !snapshot.backing_ready(address.entry)? {
             return Err(Error::NotFound("KV database content is pending"));
@@ -132,6 +135,13 @@ impl LocalStore {
             }
         }
         let mut tx = database.begin_write_with_delta(now_unix_secs(), MAX_REPLICA_DELTA_BYTES)?;
+        #[cfg(test)]
+        {
+            let hook = self.before_kv_commit.lock().expect("fixture hook lock").clone();
+            if let Some(hook) = hook {
+                hook(address.volume);
+            }
+        }
         tx.put(key, value)?;
         if append
             && let Some(id) = access.session_id()

@@ -1,10 +1,11 @@
 //! Detached, bounded-cache bootstrap receipt for every named database.
 use super::initialization::sync_directory;
 use super::*;
-use crate::store::{DatabaseId, EntryId, object_database, volume_index};
+use crate::store::{DatabaseId, EntryId, volume_index};
 mod namespace;
 mod publication;
 pub(super) mod rejected;
+mod world_recovery;
 use publication::{PendingPublication, ReceivedDirectory};
 use std::sync::atomic::{AtomicUsize, Ordering};
 const STAGED_CACHE_BYTES: usize = 512 * 1024;
@@ -277,9 +278,18 @@ impl LocalStore {
     }
 
     pub fn prepare_received_volume(&self, volume: Id) -> Result<ReceivedVolume> {
-        let credit = ReceiveCredit::enter(&self.received)?;
         let database_key = self.local_database_key(volume)?;
         let identity = self.volume(volume)?;
+        self.prepare_received_with_key(identity, database_key)
+    }
+
+    fn prepare_received_with_key(
+        &self,
+        identity: Volume,
+        database_key: [u8; 32],
+    ) -> Result<ReceivedVolume> {
+        let volume = identity.id;
+        let credit = ReceiveCredit::enter(&self.received)?;
         let operation = Id::generate()?;
         let parent = self.path.join(crate::paths::RECEIVED);
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&parent).map_err(io)?;
@@ -438,6 +448,9 @@ impl LocalStore {
         let operations = self.access_operations(access, volume)?;
         let gate = self.volume_operation(volume)?;
         let _guards = operations.lock_for_publication(&gate)?;
+        if gate.publication_fenced() && self.world_install_pending(volume)? {
+            return Err(Error::LocalContention("World credential installation is pending"));
+        }
         let owner_policy = received.identity.owner == self.account.id && received.identity.personal;
         let tied_acl = if owner_policy {
             let index = self.db(volume, DatabaseId::Index)?;
@@ -989,11 +1002,8 @@ fn validate_named_backing(
     merge_replica(scratch, database, checked.database(), resolver, |_| {
         rejected.borrow_mut().take().map_or(Ok(()), Err)
     })?;
-    if matches!(
-        policy.entry.as_ref().map(|entry| entry.kind),
-        Some(crate::store::EntryType::ObjectDb)
-    ) {
-        object_database::validate_all(&database.begin_write(now_unix_secs())?)?;
+    if policy.is_legacy_object() {
+        policy.validate_legacy_objects(&database.begin_write(now_unix_secs())?, None)?;
     }
     Ok(())
 }
@@ -1010,7 +1020,7 @@ fn merge_append_log(
     let mut cursor = None;
     loop {
         let page = from.get(cursor.as_ref())?;
-        to.apply(&page.entries, false)?;
+        to.merge_entries(&from, &page.entries)?;
         if !page.more {
             break;
         }
@@ -1042,13 +1052,7 @@ fn merge_named_replica(
     };
     merge_replica(scratch, source, target, resolver, |tx| {
         rejected.borrow_mut().take().map_or(Ok(()), Err)?;
-        if matches!(
-            policy.entry.as_ref().map(|entry| entry.kind),
-            Some(crate::store::EntryType::ObjectDb)
-        ) {
-            object_database::validate_all(tx)?;
-        }
-        Ok(())
+        policy.validate_legacy_objects(tx, None)
     })
 }
 

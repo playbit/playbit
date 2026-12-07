@@ -68,7 +68,7 @@ impl Fields {
 }
 
 /// Identity checks read only the qualified birth and direct deletion. Name,
-/// content, additive schema, and ancestor visibility cannot grant or deny them.
+/// content and ancestor visibility cannot grant or deny them.
 pub(super) fn identity(tx: &impl Sources, id: EntryId) -> Result<(EntryInfo, bool)> {
     Identity::read(tx, id)?.ok_or(Error::NotFound("qualified entry"))?.decode(id, 0)
 }
@@ -92,7 +92,12 @@ impl Identity {
     pub fn source_bytes(&self) -> usize {
         self.birth.1.len() + self.deletion.as_ref().map_or(0, |(_, bytes)| bytes.len())
     }
-    pub fn decode(&self, id: EntryId, retained: usize) -> Result<(EntryInfo, bool)> {
+    pub(super) fn header(&self, id: EntryId, retained: usize) -> Result<EntryHeader> {
+        let (birth, deleted) = self.decode(id, retained)?;
+        EntryHeader::from_birth(id, birth, &self.birth.1, deleted)
+    }
+
+    fn decode(&self, id: EntryId, retained: usize) -> Result<(EntryInfo, bool)> {
         let birth = (self.birth.0, self.birth.1.as_slice());
         let deletion = self.deletion.as_ref().map(|(clock, bytes)| (*clock, bytes.as_slice()));
         let (_, charged) = source_charge(&[Some(birth), deletion])?;
@@ -118,7 +123,7 @@ impl Identity {
 }
 
 /// Read the exact qualified body without names, ancestor traversal, or additive
-/// ObjectDb schema. Retained readiness is meaningful even after direct deletion.
+/// additive metadata. Retained readiness is meaningful even after direct deletion.
 pub(super) fn body(tx: &impl Sources, id: EntryId) -> Result<EntryKind> {
     let selected = Record::read(tx, id)?.ok_or(Error::NotFound("qualified entry"))?;
     let birth = selected.birth.read(tx)?;
@@ -333,6 +338,13 @@ impl<S: Storage> IndexSnapshot<'_, S> {
         self.entry_fields(id, Fields::current(&self.tx, id)?)
     }
 
+    #[cfg(any(feature = "local-store", test))]
+    pub(crate) fn entry_and_legacy_object(&self, id: EntryId) -> Result<(VolumeEntry, bool)> {
+        let fields = Fields::current(&self.tx, id)?;
+        let legacy_object = stored_kind(&fields.birth.1)?.0 == LEGACY_DATABASE_TAG;
+        Ok((self.entry_fields(id, fields)?, legacy_object))
+    }
+
     /// Inspect unqualified source registers for detached staging or explicit
     /// rejected-state recovery. This never grants app access or a current body.
     pub fn source_entry(&self, id: EntryId) -> Result<VolumeEntry> {
@@ -341,10 +353,6 @@ impl<S: Storage> IndexSnapshot<'_, S> {
 
     fn entry_fields(&self, id: EntryId, fields: Fields) -> Result<VolumeEntry> {
         let mut entry = fields.assemble(id)?;
-        if matches!(entry.info.kind, EntryKind::ObjectDb { .. }) {
-            let (schema, _, _) = schema::read(&self.tx, id, (fields.birth.0, &fields.birth.1))?;
-            entry.info.kind = EntryKind::ObjectDb { schema };
-        }
         entry.name_conflict = if let Some(selected) = fields.selected {
             selected.name_conflict
         } else {

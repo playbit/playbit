@@ -51,7 +51,6 @@ and control-state opacity. The popup glyph uses a full 16-point slot.
 | `entry-directory.svg` | `folder.svg` |
 | `entry-file.svg` | `file.svg` |
 | `entry-kv-db.svg` | `table-1d.svg` |
-| `entry-object-db.svg` | `table-2d.svg` |
 | `menu-avatar.svg` | `avatar.svg` |
 | `menu-copy.svg` | `copy.svg` |
 | `menu-exit-right.svg` | `exit-east.svg` |

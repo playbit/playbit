@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, reason = "Integration fixtures assert successful operations.")]
 use playbit::store::{
     Access, BuildSelector, DatabaseId, EntryId, Id, LocalStore, ReceivedVolume, Volume,
-    object_contract::{Acl, EntryAcl, Grant, Permission, Principal, Subject, Value},
+    object_contract::{Acl, EntryAcl, Grant, Permission, Principal, Subject},
     volume_index::{EntryAddress, EntryKind},
 };
 use std::collections::BTreeMap;
@@ -12,7 +12,6 @@ type WebAuthorityRows = Vec<(Vec<u8>, Vec<u8>)>;
 #[derive(Clone, Copy)]
 enum WebBacking {
     Kv,
-    Objects,
     Log,
 }
 
@@ -68,24 +67,6 @@ fn backing_authority_fixture(kind: WebBacking) -> serde_json::Value {
     )
     .unwrap();
     policy.write(&index, 1000).unwrap();
-    let schema = if matches!(kind, WebBacking::Objects) {
-        let root: serde_json::Value = serde_json::to_value(
-            playbit::package::VolumeInitializers::from_json(include_bytes!(
-                "../../guests/todo/playbit-volumes.json"
-            ))
-            .unwrap()
-            .for_role(playbit::package::AutomaticVolumeRole::Session),
-        )
-        .unwrap();
-        Some(
-            serde_json::from_value::<playbit::store::object_contract::Schema>(
-                root["databases"][0]["kind"]["schema"].clone(),
-            )
-            .unwrap(),
-        )
-    } else {
-        None
-    };
     let mut tx = index.begin_write(1000).unwrap();
     volume_index::create(
         &mut tx,
@@ -98,9 +79,7 @@ fn backing_authority_fixture(kind: WebBacking) -> serde_json::Value {
             },
             name: "settings".into(),
             created_revision: EntryId::from_bytes([0x82; 15]).unwrap(),
-            kind: schema
-                .clone()
-                .map_or(EntryKind::KvDb {}, |schema| EntryKind::ObjectDb { schema }),
+            kind: EntryKind::KvDb {},
             protocol: Some(if matches!(kind, WebBacking::Log) {
                 DatabaseProtocol::BlobLog
             } else {
@@ -146,19 +125,7 @@ fn backing_authority_fixture(kind: WebBacking) -> serde_json::Value {
         Some(page)
     } else {
         let mut tx = backing.begin_write(1000).unwrap();
-        if let Some(schema) = schema {
-            playbit::store::object_database::create(
-                &mut tx,
-                &schema,
-                Id::from_bytes([1; 16]),
-                Id::from_bytes([1; 16]),
-                account,
-                &BTreeMap::from([(Id::from_bytes([3; 16]), Some(vec![Value::Boolean(false)]))]),
-            )
-            .unwrap();
-        } else {
-            tx.put(b"key", b"accepted").unwrap();
-        }
+        tx.put(b"key", b"accepted").unwrap();
         tx.commit().unwrap();
         None
     };
@@ -170,7 +137,6 @@ fn backing_authority_fixture(kind: WebBacking) -> serde_json::Value {
 fn native_backing_authority_vectors_match_the_compiled_web_fixture() {
     for (kind, name) in [
         (WebBacking::Kv, "backing-authority-vectors.json"),
-        (WebBacking::Objects, "object-authority-vectors.json"),
         (WebBacking::Log, "log-authority-vectors.json"),
     ] {
         let expected = backing_authority_fixture(kind);
@@ -622,7 +588,7 @@ fn fixture() -> (tempfile::TempDir, LocalStore, Volume, Access, EntryAddress) {
     let directory = tempfile::tempdir().unwrap();
     let store = LocalStore::open(directory.path()).unwrap();
     let declaration = playbit::package::VolumeInitializers::from_json(include_bytes!(
-        "../../guests/todo/playbit-volumes.json"
+        "../../guests/scorekeeper/playbit-volumes.json"
     ))
     .unwrap()
     .for_role(playbit::package::AutomaticVolumeRole::Session);
@@ -632,13 +598,9 @@ fn fixture() -> (tempfile::TempDir, LocalStore, Volume, Access, EntryAddress) {
     let address = EntryAddress { volume: volume.id, entry: declaration.databases[0].id };
     (directory, store, volume, access, address)
 }
-fn title(text: &str) -> BTreeMap<Id, Option<Vec<Value>>> {
-    BTreeMap::from([(Id::from_bytes([2; 16]), Some(vec![Value::Text(text.into())]))])
-}
-
 #[test]
 fn ordinary_kv_is_independent_by_id_and_append_never_replaces_or_revives() {
-    let (directory, store, volume, owner, object) = fixture();
+    let (directory, store, volume, owner, _) = fixture();
     store.set_permissions(&owner, volume.id, Acl::default()).unwrap();
     let entry = store.create_database(&owner, volume.id, "settings", EntryKind::KvDb {}).unwrap();
     let address = EntryAddress { volume: volume.id, entry: entry.id };
@@ -681,7 +643,6 @@ fn ordinary_kv_is_independent_by_id_and_append_never_replaces_or_revives() {
     assert!(store.kv_delete(&append, address, b"new").is_err());
     store.kv_delete(&writer, address, b"new").unwrap();
     assert!(store.kv_put(&append, address, b"new", b"once").is_err());
-    assert!(store.kv_put(&writer, object, b"bad", b"value").is_err());
     let log = store.create_bloblog(&owner, volume.id, "log").unwrap();
     assert!(
         store
@@ -798,53 +759,6 @@ fn pair() -> (tempfile::TempDir, LocalStore, tempfile::TempDir, LocalStore, Volu
 }
 
 #[test]
-fn rename_preserves_schema_objects_backing_and_complete_references() {
-    let (directory, store, volume, owner, address) = fixture();
-    let record = store
-        .query_objects(&owner, address, Id::from_bytes([1; 16]), None, 64)
-        .unwrap()
-        .objects
-        .remove(0);
-    let schema = store.schema(&owner, address).unwrap();
-    let before = store.replica_root(volume.id, DatabaseId::Entry(address.entry)).unwrap();
-    store.rename_entry(&owner, volume.id, address.entry, "work/tasks").unwrap();
-    assert_eq!(store.resolve_entry(&owner, volume.id, "work/tasks").unwrap().id, address.entry);
-    assert!(store.resolve_entry(&owner, volume.id, "data").is_err());
-    assert_eq!(store.read_object(&owner, address, record.object_id).unwrap(), record);
-    assert_eq!(store.schema(&owner, address).unwrap(), schema);
-    assert_eq!(store.replica_root(volume.id, DatabaseId::Entry(address.entry)).unwrap(), before);
-    drop(store);
-    let reopened = LocalStore::open(directory.path()).unwrap();
-    assert_eq!(reopened.read_object(&owner, address, record.object_id).unwrap(), record);
-}
-
-#[test]
-fn databases_own_separate_content_even_with_equal_type_ids() {
-    let (_directory, store, volume, owner, first) = fixture();
-    let second = store
-        .create_database(
-            &owner,
-            volume.id,
-            "second",
-            EntryKind::ObjectDb { schema: store.schema(&owner, first).unwrap() },
-        )
-        .unwrap();
-    let second = EntryAddress { volume: volume.id, entry: second.id };
-    let a = store
-        .create_object_with_fields(&owner, first, Id::from_bytes([1; 16]), &title("first"))
-        .unwrap();
-    let b = store
-        .create_object_with_fields(&owner, second, Id::from_bytes([1; 16]), &title("second"))
-        .unwrap();
-    assert!(store.read_object(&owner, first, b.object_id).is_err());
-    assert!(store.read_object(&owner, second, a.object_id).is_err());
-    assert_eq!(
-        store.query_objects(&owner, second, Id::from_bytes([1; 16]), None, 64).unwrap().objects,
-        [b]
-    );
-}
-
-#[test]
 fn offline_competing_names_converge_without_losing_entries() {
     let (_a, alice, b_dir, bob, volume, owner, participant) = pair();
     let a = alice.create_database(&owner, volume.id, "notes", EntryKind::KvDb {}).unwrap();
@@ -911,15 +825,15 @@ fn overrides_replace_owner_content_access_without_hiding_conflicts() {
     store
         .set_entry_permissions(&owner, volume.id, address.entry, EntryAcl::Replace(Acl::default()))
         .unwrap();
-    assert!(store.schema(&owner, address).is_err());
-    assert!(store.resolve_entry(&owner, volume.id, "data").is_err());
+    assert!(store.kv_keys(&owner, address, None, None, 1).is_err());
+    assert!(store.resolve_entry(&owner, volume.id, "scores").is_err());
     let details = store.entry_details(&owner, volume.id, address.entry).unwrap();
     assert!(details.manage_permissions);
     assert!(!details.readable);
     assert!(!details.writable);
     assert_eq!(store.entries(&owner, volume.id, None, 64).unwrap().entries.len(), 1);
     store.set_entry_permissions(&owner, volume.id, address.entry, EntryAcl::Inherit).unwrap();
-    store.schema(&owner, address).unwrap();
+    store.kv_keys(&owner, address, None, None, 1).unwrap();
 }
 
 #[test]
@@ -944,7 +858,7 @@ fn independent_blob_content_history_and_shared_pins_survive_restart() {
 }
 
 #[test]
-fn write_only_entry_edits_return_only_changed_fields() {
+fn write_only_entry_accepts_a_kv_put_without_read_access() {
     let (_directory, store, volume, owner, address) = fixture();
     let writer = Id::from_bytes([8; 16]);
     store
@@ -959,11 +873,6 @@ fn write_only_entry_edits_return_only_changed_fields() {
             },
         )
         .unwrap();
-    let record = store
-        .query_objects(&owner, address, Id::from_bytes([1; 16]), None, 64)
-        .unwrap()
-        .objects
-        .remove(0);
     store
         .set_entry_permissions(
             &owner,
@@ -978,13 +887,8 @@ fn write_only_entry_edits_return_only_changed_fields() {
         )
         .unwrap();
     let writer = Access::owner(writer);
-    let edited = store.edit_fields(&writer, address, record.object_id, &title("mine")).unwrap();
-    assert_eq!(edited.fields.len(), 1);
-    assert_eq!(
-        edited.fields[&Id::from_bytes([2; 16])].values,
-        title("mine")[&Id::from_bytes([2; 16])]
-    );
-    assert!(store.read_object(&writer, address, record.object_id).is_err());
+    store.kv_put(&writer, address, b"key", b"mine").unwrap();
+    assert!(store.kv_read(&writer, address, b"key", 0, 4, None).is_err());
 }
 
 #[test]

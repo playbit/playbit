@@ -133,7 +133,7 @@ volume invalidates its handle; regranting it produces a new handle. Reordering
 volumes cannot redirect handles, and current rights still apply to each use.
 
 `PBEntryHandle` contains a volume handle, a stable 15-byte entry ID and a zero
-reserved byte. Schema, object and KV calls take a pointer to this record.
+reserved byte. KV calls take a pointer to this record.
 Bloblog calls use the volume handle scalar and a fixed 15-byte entry ID span.
 `PBFileReference` has the same fields and identifies a named blob entry for
 stored references, copy, and selection. `PBFileHandle` and `PBFileListHandle`
@@ -228,7 +228,7 @@ entry permissions in addition to volume rights.
   1 MiB of text storage, with a coherent `revision:u64` in `PBVolumes`.
   Each 80-byte `PBVolume` contains its volume handle, ID, name/tag ranges,
   rights, flags, a fresh owned directory `PBFileHandle`, and a 16-byte grant ID.
-  Rights are read=1, write=2, schema=4. Flag bit 0 marks the app root;
+  Rights are read=1, write=2. Flag bit 0 marks the app root;
   `flags & 0xff00` is Playbit=0x100 or host filesystem=0x200.
   Discovery copies cached metadata and reserves aliases without I/O. Dispose
   every returned File that is not transferred to another owner. Names, tags,
@@ -254,10 +254,10 @@ entry permissions in addition to volume rights.
   instance replacement or process restart and does not grant data access.
 - **host.platform** returns a platform value directly: Other=0, macOS=1, iOS=2,
   Web=3, ESP32=4. This describes the host, independently of the app's target.
-- **host.limit** returns a positive per-instance ceiling directly. Kinds are
-  QueryRecords=1, QueryValueBytes=2 and ViewBytes=3. Unknown kinds return
+- **host.limit** returns a positive per-instance ceiling directly. The supported kind is
+  ViewBytes=3. Unknown kinds return
   `Unsupported`. Limits are fixed for the instance; discover operation
-  availability separately. Query value bytes exclude record framing and scratch.
+  availability separately.
 - **lifecycle.quit-on-last-window** declares immutable Boolean intent: 1 starts
   Quit after the last window closes; 0 retains the same owner without windows.
   Other values are invalid. Repeating the same declaration succeeds; changing
@@ -267,7 +267,7 @@ entry permissions in addition to volume rights.
 ### Events
 
 Event kind numbers are Started=1, Click=2, Submit=3, DataChanged=4,
-PresenceChanged=5, UpdateAvailable=6, ObjectCreationReady=7, FileCopyReady=8,
+PresenceChanged=5, UpdateAvailable=6, FileCopyReady=8,
 FileSelectionReady=9, Wake=10, Pointer=11, Key=12, Frame=13, TextChanged=14,
 SurfaceChanged=15, DataReady=16, VolumesChanged=17, ChannelMessage=18,
 ChannelStatus=19, TraceConfig=20, WindowPointer=22, WindowKeyboard=23,
@@ -359,10 +359,9 @@ is eight little-endian bytes: `slot:u32, generation:u32`.
 
 | Operation family | Ready event |
 | --- | --- |
-| Object creation | `ObjectCreationReady` (7) |
 | File copy | `FileCopyReady` (8) |
 | File selection | `FileSelectionReady` (9) |
-| Entry resolution, schemas, object reads/edits/queries, authenticated fields, File/FileList operations, KV, bloblog | `DataReady` (16) |
+| Entry resolution, File/FileList operations, KV, bloblog | `DataReady` (16) |
 
 Take/Poll copies one retained completion; it never repeats I/O.
 `WouldBlock` retains pending work, and `BufferTooSmall` retains the completed
@@ -408,114 +407,6 @@ Resolve a named entry in a readable volume. Paths contain 1–4096 UTF-8 bytes i
 with no control characters, empty path segments, `.` or `..` segments.
 Take returns the retained entry capability. A name lookup does not create an
 entry or broaden its permissions.
-
-## Schemas
-
-| Opcode | Capability | C wrapper | Slots starting at a |
-| --- | --- | --- | --- |
-| `0x102` | `object.schema.read.begin` | `pb_schema_read_begin` | `PBEntryHandle* entry` |
-| `0x103` | `object.schema.read.take` | `pb_schema_read_take` | `operation:H, PBSchema* output` |
-| `0x104` | `object.schema.establish.begin` | `pb_schema_establish_begin` | `PBEntryHandle* entry, PBSchemaTypeInput* types, count:u32, stride:u32` |
-| `0x105` | `object.schema.establish.take` | `pb_schema_establish_take` | `operation:H` |
-
-Read requires read rights; establish requires schema rights on the object
-database entry. Establish owns all nested type/field/name inputs. Declarations
-must agree with existing identities and type constraints. Its Take returns
-only status.
-
-Schema limits are 256 types, 256 fields per type, 4,096 total fields, 255 bytes
-per name and 1 MiB of aggregate name storage. `PBSchema` returns flat type and
-field arrays plus UTF-8 byte storage. Flags are deprecated=1 for types/fields
-and repeated=2 for fields. Value kinds use `PB_TEXT` through `PB_FILE`; only
-references have a nonzero `reference_type`. Reserved and unused members are zero.
-Type and field IDs are nonzero and distinct across the schema. Names must
-contain non-whitespace text and no control characters.
-
-## Objects
-
-| Opcode | Capability | C wrapper | Slots starting at a |
-| --- | --- | --- | --- |
-| `0x114` | `object.create.begin` | `pb_object_create_begin` | `PBEntryHandle* entry, PBId* type_id, PBFieldInput* changes, count:u32, stride:u32` |
-| `0x115` | `object.create.poll` | `pb_object_create_poll` | `operation:H, PBId* output` |
-| `0x130` | `object.read.begin` | `pb_object_read_begin` | `PBEntryHandle* entry, PBId* object, PBId* fields, count:u32` |
-| `0x131` | `object.read.take` | `pb_object_read_take` | `operation:H, PBObject* output` |
-| `0x132` | `object.edit.begin` | `pb_object_edit_begin` | `PBEntryHandle* entry, PBId* object, PBFieldInput* changes, count:u32, stride:u32` |
-| `0x133` | `object.edit.take` | `pb_object_edit_take` | `operation:H` |
-| `0x134` | `object.query.begin` | `pb_object_query_begin` | `PBEntryHandle* entry, PBQuery* query` |
-| `0x135` | `object.query.take` | `pb_object_query_take` | `operation:H, PBPage* output` |
-
-Create/edit require write rights; read/query require read rights, with current
-object authorization enforced by the host. Creation atomically publishes the
-object and all initial fields, then Poll returns its ID. Empty initial fields
-are allowed. Edit requires at least one change and leaves unmentioned fields
-unchanged. Its Take returns only status. Read selects 1–256 distinct field IDs
-and returns the type ID, fields, values and bytes in `PBObject`.
-
-### Field values
-
-`PBFieldInput` supplies an ID, a value array, a count and a canonical
-`present` flag. `present=0` deletes the field and requires zero values;
-`present=1` sets its values and permits an empty list. Changes contain at most
-256 distinct field IDs and 4,096 total values, sharing a 1 MiB logical payload
-ceiling. Malformed nested inputs fail before mutation.
-
-| Kind | Value | Members used in PBValueInput |
-| --- | --- | --- |
-| 1 | Text | `data/length`, UTF-8 bytes |
-| 2 | Boolean | `scalar`, 0 or 1 |
-| 3 | Integer | `scalar`, signed 64-bit bits |
-| 4 | Float | `scalar`, finite IEEE-754 binary64 bits |
-| 5 | Bytes | `data/length` |
-| 6 | Reference | `id1` volume ID, `entry_id` database ID, `id2` object ID |
-| 7 | File | `id1` volume ID, `entry_id` blob ID |
-
-Unused members and reserved bytes must be zero. References identify data without
-granting access. A file value references a blob entry; create/edit can set that
-reference, while file-content replacement uses the file-write operations.
-Output `PBValue` uses the same scalar/identity fields and a byte range instead
-of an input pointer. Unstored fields are omitted; stored tombstones have
-`present=0`. A stored empty list has `present=1` and zero values.
-Field ordering carries no meaning.
-
-### Queries
-
-`PBQuery` supplies a type ID, optional exclusive `after` ID, positive row
-limit and optional projection. Flags are after-present=1 and projection-present=2.
-An absent cursor has a zero ID; an absent projection has zero count. A present
-projection contains 1–256 distinct field IDs. Unknown flags, nonzero reserved
-fields and malformed projections are invalid. Omit projection for IDs only.
-
-Query limits come from `host.limit`; the shared maxima are 64 objects and
-1 MiB of logical value payload per page. `PBPage` returns object records,
-field records, values and byte storage in separate arrays. Ranges index those
-arrays. Objects have increasing IDs and the requested type; projected fields
-belong to the requested projection. `has_next` and `next` identify the next
-exclusive cursor: when present, `next` is the last returned ID. Pages may end
-early to meet resource bounds; no individual record is silently truncated.
-Output capacity does not determine page selection.
-
-Maximum output capacities are 64 objects, 16,384 fields, 211,136 values and
-1 MiB of bytes, together below the 16 MiB query storage budget.
-Take retries retain the selected page. To obtain a fresh snapshot, start a new
-query. Subsequent pages are separate operations with current authorization.
-
-## Authenticated field reads
-
-| Opcode | Capability | C wrapper | Slots starting at a |
-| --- | --- | --- | --- |
-| `0x136` | `object.field.read-authenticated.begin` | `pb_object_field_read_authenticated_begin` | `PBEntryHandle* entry, PBId* object, PBId* field` |
-| `0x137` | `object.field.read-authenticated.take` | `pb_object_field_read_authenticated_take` | `operation:H, PBAuthenticatedField* output` |
-
-Requires read rights. Begin obtains one authorized atomic snapshot of values,
-opaque 32-byte revision and provenance. Take returns retained metadata/values
-from that snapshot, with capacities of at most 4,096 values and 1 MiB of bytes.
-
-Metadata state is absent=0 (all metadata zero), tombstone=1 or values present=2
-(possibly empty). Provenance is unproven=0, application edit=1 or rekey writer=2;
-a rekey writer is not the original author. Principal kind is none=0, human=1 or
-service=2. Unproven results have zero principal/device IDs. Present metadata
-identifies the volume, entry, object, type and field. Revision bytes are not a
-timestamp or sequence. An absent or tombstoned field succeeds with zero counts.
 
 ## Files
 
@@ -679,12 +570,22 @@ has no semantic meaning; initialize it to zero. A payload is at most
 32 KiB, and `4 + sum(59 + payload_length)` must not exceed 64 KiB. All payloads
 and the caller's 16-byte append ID are validated and copied before begin returns
 its operation handle. Append take returns at most 104 UTF-8 cursor bytes without
-a terminator, after AP durably commits the complete batch. Each invocation sends
-at most one publication. Offline admission returns `Unavailable`; lost responses
-or unresolved commit results return `Uncertain`. Keep the ID and exact ordered
-payloads to resolve uncertainty with an explicit repeat. Within the authenticated
-account, volume and log, the same ID and payload return the original logical
-success; changed payloads return `Conflict`. Different IDs create distinct batches.
+a terminator, after AP durably commits the complete batch.
+The host queues the ID, ordered payloads and admitted authority in the client
+profile. Begin starts this local write asynchronously. Local storage
+errors and a full queue (1,024 pending batches per account) can fail admission.
+Once saved, the account uploader continues after handle disposal or guest exit
+and resumes after the client restarts. Disconnects and lost AP receipts leave
+a live handle pending. The host retries with the original ID and bytes.
+
+Up to 16 uploads may overlap. Each client's fresh batches commit in local
+admission order on each log. Other clients may interleave. An explicit AP
+refusal completes the handle with the corresponding error. After `AccessDenied`,
+the client keeps the batch and retries it in place so a later grant can restore
+delivery. A handle that observed the refusal keeps its error. If AP already
+bound the ID to different bytes, the client keeps the submitted batch in the
+profile for recovery. Its handle returns `Conflict` and the next batch can
+proceed. Reusing a locally known ID with different bytes also returns `Conflict`.
 This release-candidate ABI uses the previously unused sixth scalar slot. The ID
 pointer must be nonzero; older five-slot calls fail rather than append locally.
 

@@ -1,12 +1,12 @@
 //! Permanent per-type tags for the client-record boundary. These declarations
 //! are independent of Rust field order and JSON representation.
 use super::*;
+use crate::store::volume_index::legacy_schema::{
+    FieldDeclaration, Schema, TypeDeclaration, ValueType,
+};
 use crate::store::{
     Volume,
-    object_contract::{
-        Acl, EditStamp, EntryAcl, FieldCell, FieldDeclaration, Grant, ObjectFields, Permission,
-        Principal, Schema, Subject, TypeDeclaration, Value, ValueType,
-    },
+    object_contract::{Acl, EntryAcl, Grant, Permission, Principal, Subject},
     volume_index::{DatabaseProtocol, EntryChange, EntryInfo, EntryKind, EntryRevision, namespace},
 };
 
@@ -16,9 +16,6 @@ fields!(Grant { 1 => subject, 2 => permissions });
 fields!(Schema { 1 => types });
 fields!(TypeDeclaration { 1 => name, 2 => deprecated, 3 => fields });
 fields!(FieldDeclaration { 1 => name, 2 => value_type, 3 => repeated, 4 => deprecated });
-fields!(EditStamp { 1 => clock, 2 => device_id });
-fields!(FieldCell { 1 => stamp, 2 => values });
-fields!(ObjectFields { 1 => object_id, 2 => type_id, 3 => fields });
 fields!(namespace::Origin { 1 => installation, 2 => label });
 fields!(namespace::Birth { 1 => creation_context, 2 => parent, 3 => automatic,
     4 => deletions, 5 => departures, 6 => observed });
@@ -151,7 +148,6 @@ impl Codec for EntryKind {
         match self {
             Self::Directory {} => unit(out, 1),
             Self::KvDb {} => unit(out, 2),
-            Self::ObjectDb { schema } => payload(out, 3, schema),
             Self::Blob { len_bytes, digest, encrypted_key, published_at_micros } => {
                 variant(out, 4);
                 put(out, 1, len_bytes)?;
@@ -168,7 +164,13 @@ impl Codec for EntryKind {
                 body.fields(mode, &[])?;
                 if tag == 1 { Ok(Self::Directory {}) } else { Ok(Self::KvDb {}) }
             }
-            3 => Ok(Self::ObjectDb { schema: body.fields(mode, &[1])?.required(1, mode)? }),
+            // Retired named object databases used the ordinary KV backing. Validate the
+            // old declaration, then expose its original entry for raw KV inspection.
+            // Admission still checks the immutable tag before allowing local writes.
+            crate::store::volume_index::LEGACY_DATABASE_TAG => {
+                body.fields(mode, &[1])?.required::<Schema>(1, mode)?.validate()?;
+                Ok(Self::KvDb {})
+            }
             4 => {
                 let fields = body.fields(mode, &[1, 2, 3, 4])?;
                 Ok(Self::Blob {
@@ -194,7 +196,7 @@ impl Codec for EntryChange {
             }
             Self::Delete {} => unit(out, 4),
             Self::Content { kind } => payload(out, 5, kind),
-            Self::Schema { declaration } => payload(out, 6, declaration),
+            Self::LegacySchema {} => Err(Error::InvalidInput("legacy schema history is read-only")),
         }
     }
     fn read(value: View<'_>, mode: Mode) -> Result<Self> {
@@ -214,66 +216,10 @@ impl Codec for EntryChange {
                 Ok(Self::Delete {})
             }
             5 => Ok(Self::Content { kind: body.fields(mode, &[1])?.required(1, mode)? }),
-            6 => Ok(Self::Schema { declaration: body.fields(mode, &[1])?.required(1, mode)? }),
-            _ => Err(unknown()),
-        }
-    }
-}
-impl Codec for Value {
-    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
-        match self {
-            Self::Text(value) => payload(out, 1, value),
-            Self::Boolean(value) => payload(out, 2, value),
-            Self::Integer(value) => payload(out, 3, value),
-            Self::Float(value) => payload(out, 4, value),
-            Self::Bytes(value) => {
-                variant(out, 5);
-                out.extend_from_slice(&(1 | REQUIRED).to_le_bytes());
-                out.extend_from_slice(
-                    &u32::try_from(value.len() + 1)
-                        .map_err(|_| Error::LimitExceeded)?
-                        .to_le_bytes(),
-                );
-                raw(out, BYTES, value)
+            6 => {
+                body.fields(mode, &[1])?.required::<Schema>(1, mode)?.validate()?;
+                Ok(Self::LegacySchema {})
             }
-            Self::File { volume_id, entry_id } => {
-                variant(out, 6);
-                put(out, 1, volume_id)?;
-                put(out, 2, entry_id)
-            }
-            Self::Reference { volume_id, database_id, object_id } => {
-                variant(out, 7);
-                put(out, 1, volume_id)?;
-                put(out, 2, database_id)?;
-                put(out, 3, object_id)
-            }
-        }
-    }
-    fn read(value: View<'_>, mode: Mode) -> Result<Self> {
-        let (tag, body) = value.variant()?;
-        let fields = body.fields(
-            mode,
-            match tag {
-                6 => &[1, 2],
-                7 => &[1, 2, 3],
-                _ => &[1],
-            },
-        )?;
-        match tag {
-            1 => Ok(Self::Text(fields.required(1, mode)?)),
-            2 => Ok(Self::Boolean(fields.required(1, mode)?)),
-            3 => Ok(Self::Integer(fields.required(1, mode)?)),
-            4 => Ok(Self::Float(fields.required(1, mode)?)),
-            5 => Ok(Self::Bytes(fields.get(1)?.body(BYTES)?.to_vec())),
-            6 => Ok(Self::File {
-                volume_id: fields.required(1, mode)?,
-                entry_id: fields.required(2, mode)?,
-            }),
-            7 => Ok(Self::Reference {
-                volume_id: fields.required(1, mode)?,
-                database_id: fields.required(2, mode)?,
-                object_id: fields.required(3, mode)?,
-            }),
             _ => Err(unknown()),
         }
     }

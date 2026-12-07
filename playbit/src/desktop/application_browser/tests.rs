@@ -522,8 +522,22 @@ fn ready_shared_browser_keeps_session_only_on_the_selected_route(cx: &mut gpui::
         };
         inspect(Some(id));
         let scoped = host.browser.clone().expect("Shared browser");
+        let app = &host.applications.catalog[0].app;
+        assert_eq!(scoped.read(cx).docdb_app.as_ref(), Some(app));
         assert!(host.select_volume(volume, cx));
-        assert_ne!(host.browser.as_ref().expect("volume browser").entity_id(), scoped.entity_id());
+        let browser = host.browser.as_ref().expect("volume browser");
+        assert_ne!(browser.entity_id(), scoped.entity_id());
+        assert_eq!(browser.read(cx).docdb_app.as_ref(), Some(&host.applications.catalog[0].app));
+        let mut other = host.applications.catalog[0].clone();
+        other.app.app_id = "another-app".into();
+        other.id = crate::identifier::encode(&[10; 32]);
+        let mut sessions = host.applications.catalog.clone();
+        sessions.push(other);
+        host.apply_application_catalog(sessions, cx);
+        assert!(
+            host.browser.as_ref().expect("volume browser").read(cx).docdb_app.is_none(),
+            "the volume route must not choose between two app schemas"
+        );
         inspect(None);
     });
 }

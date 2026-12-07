@@ -539,7 +539,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(directory.path()).unwrap();
         let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../guests/todo/playbit-volumes.json"
+            "../../../guests/scorekeeper/playbit-volumes.json"
         ))
         .unwrap()
         .for_role(crate::package::AutomaticVolumeRole::Session);
@@ -583,7 +583,7 @@ mod tests {
         // Reject incomplete/corrupt installations before publishing a fresh root.
         let directory = tempfile::tempdir().unwrap();
         let resources = tempfile::tempdir().unwrap();
-        let bundle = resources.path().join("todo.pbapp");
+        let bundle = resources.path().join("fixture.pbapp");
         let mut engine = Engine::open(directory.path()).unwrap();
         let mut remote = engine.remote.take().unwrap();
         let package = crate::engine::tests::button_package();

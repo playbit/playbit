@@ -70,6 +70,8 @@ export function validateStorageFormat(value: unknown, identity: string): void {
         || !Array.isArray(descriptor.required_write_features)) throw incompatibleStorage(identity === 'playbit.web.installation');
     const reads = descriptor.required_read_features, writes = descriptor.required_write_features;
     if (reads.length === 0 && writes.length === 0) return;
+    if (identity === 'playbit.web.ap-credentials' && reads.length === 1 && writes.length === 1
+        && reads[0] === 'bloblog-outbox.v1' && writes[0] === reads[0]) return;
     if (identity !== 'playbit.web.profile' || reads.length !== 1 || writes.length !== 1
         || reads[0] !== 'shared-session.v1' || writes[0] !== 'shared-session.v1') throw incompatibleStorage(identity === 'playbit.web.installation');
 }
@@ -78,18 +80,39 @@ export function openMetadata(name: string, store: string, identity: string,
     return new Promise((resolve, reject) => {
         requireStorageFormat();
         let failure: unknown, abandoned = false;
-        const request = indexedDB.open(name, METADATA_VERSION);
+        const ap = identity === 'playbit.web.ap-credentials';
+        const request = indexedDB.open(name, ap ? 2 : METADATA_VERSION);
         request.onupgradeneeded = event => {
             const database = request.result, tx = request.transaction!;
             // A markerless pre-release database is retained, including empty or
             // damaged identity stores. There is no implicit adoption/migration.
-            if (abandoned || event.oldVersion !== 0) {
+            if (abandoned || (event.oldVersion !== 0 && !(ap && event.oldVersion === 1))) {
                 failure = incompatibleStorage(name === INSTALLATION_DATABASE); tx.abort(); return;
             }
             try {
-                const data = database.createObjectStore(store);
-                database.createObjectStore(FORMAT_STORE).add(storageFormat(identity), FORMAT_KEY);
-                initialize?.(data);
+                const descriptor = storageFormat(identity);
+                if (ap) {
+                    descriptor.required_read_features = ['bloblog-outbox.v1'];
+                    descriptor.required_write_features = ['bloblog-outbox.v1'];
+                }
+                if (event.oldVersion === 0) {
+                    const data = database.createObjectStore(store);
+                    database.createObjectStore(FORMAT_STORE).add(descriptor, FORMAT_KEY);
+                    if (ap) database.createObjectStore('appends');
+                    initialize?.(data);
+                } else {
+                    if (!database.objectStoreNames.contains(store) || database.objectStoreNames.length !== 2) throw incompatibleStorage();
+                    const format = tx.objectStore(FORMAT_STORE);
+                    const prior = format.get(FORMAT_KEY);
+                    prior.onsuccess = () => {
+                        try {
+                            validateStorageFormat(prior.result, identity);
+                            if (prior.result.required_write_features.length || prior.result.required_read_features.length) throw incompatibleStorage();
+                            database.createObjectStore('appends');
+                            format.put(descriptor, FORMAT_KEY);
+                        } catch (error) { failure = error; tx.abort(); }
+                    };
+                }
             } catch (error) { failure = error; tx.abort(); }
         };
         request.onblocked = () => {
@@ -108,7 +131,9 @@ export function openMetadata(name: string, store: string, identity: string,
                 tx.oncomplete = () => {
                     try {
                         requireStorageFormat();
-                        validateStorageFormat(read.result, identity); resolve(database);
+                        validateStorageFormat(read.result, identity);
+                        if (ap && (read.result.required_read_features[0] !== 'bloblog-outbox.v1' || !database.objectStoreNames.contains('appends'))) throw incompatibleStorage();
+                        resolve(database);
                     }
                     catch (error) { database.close(); reject(error); }
                 };

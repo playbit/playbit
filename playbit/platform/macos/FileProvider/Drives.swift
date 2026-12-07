@@ -3,7 +3,7 @@ import FileProvider
 import PushKit
 import AppKit
 
-/// One background coordinator per engine. Readiness comes from its change wait,
+/// One background coordinator per engine. Readiness comes from its engine snapshot stream,
 /// never a timer; no filesystem or remote work runs on Playbit's UI thread.
 final class Drives: NSObject, PKPushRegistryDelegate {
     var registry: PKPushRegistry!
@@ -28,6 +28,7 @@ final class Drives: NSObject, PKPushRegistryDelegate {
         NSLog("File Provider push credentials requested")
         process.executableURL = bridge
         process.arguments = ["--watch"]
+        process.standardInput = FileHandle.standardInput
         process.standardOutput = input
         process.standardError = FileHandle.standardError
         input.fileHandleForReading.readabilityHandler = { handle in

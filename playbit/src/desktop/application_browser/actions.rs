@@ -60,6 +60,32 @@ impl Shell {
             self.applications.pending_scope = None;
         }
         match target {
+            Target::Trash => {
+                if !self.prepare_browser_navigation(cx) {
+                    return false;
+                }
+                self.cancel_invitation_restoration();
+                self.leave_invitation();
+                self.selected = None;
+                self.sidebar_session = None;
+                self.opening = None;
+                self.browser = None;
+                self.new_session = None;
+                self.personal = None;
+                self.joining = false;
+                self.error.clear();
+                self.applications.clear_selection();
+                self.trash_open = true;
+                self.refresh_logs(cx);
+            }
+            Target::TrashedVolume(id) => {
+                let Some(volume) = self.trashed_volumes.iter().find(|row| row.id == id).cloned()
+                else {
+                    return false;
+                };
+                let app = self.applications.schema_app_for_volume(id).cloned();
+                return self.select_volume_in(volume, None, app, cx);
+            }
             Target::Volume(id) => {
                 let Some(volume) = self.catalog_volume(id).cloned() else {
                     return false;
@@ -88,7 +114,9 @@ impl Shell {
                     }
                 }
                 self.applications.clear_selection();
+                self.trash_open = false;
                 self.applications.selected = Some(identity);
+                self.applications.details.recheck_source_on_selection();
                 self.sidebar_session = None;
                 self.selected = None;
                 self.browser = None;
@@ -172,7 +200,15 @@ impl Shell {
                 if slot.state == AutomaticVolumeState::Unavailable {
                     return false;
                 }
-                let ready = (slot.state == AutomaticVolumeState::Ready)
+                // A received World can lose its last admitted room after the row was drawn.
+                let invited_world = !session
+                    && role == Role::Root
+                    && self
+                        .applications
+                        .selected
+                        .as_ref()
+                        .is_some_and(|app| app.publisher != self.account.id);
+                let ready = (slot.state == AutomaticVolumeState::Ready && !invited_world)
                     .then(|| self.catalog_volume(volume).cloned())
                     .flatten();
                 let Some(volume) = ready else {
@@ -214,7 +250,11 @@ impl Shell {
                 binding = Some(id);
             }
         }
-        let selected = self.select_volume_in(volume, binding, cx);
+        let selected =
+            self.select_volume_in(volume, binding, self.applications.selected.clone(), cx);
+        if selected {
+            self.trash_open = false;
+        }
         if selected && self.applications.selected_role != Some(role) {
             self.applications.did_navigate();
         }

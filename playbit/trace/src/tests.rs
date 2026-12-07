@@ -52,13 +52,18 @@ fn clean_controls_preserve_other_instances_and_apply_to_start_and_stop() {
     }
     initialize(8, &[]).expect("trace bootstrap");
     let profile = std::env::temp_dir().join(format!("pt-clean-{}", std::process::id()));
+    // A deep incognito root exceeds Darwin's socket address while its private
+    // directory and all three recorder endpoints remain valid filesystem paths.
+    #[cfg(target_os = "macos")]
+    let profile = profile.with_file_name(format!("pt-clean-{:0104}", std::process::id()));
     std::fs::create_dir(&profile).expect("profile");
     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))
         .expect("private profile");
     let names = [(AppNameKind::Mark, "test.point")];
     let mut a = AppScope::new("A", AppIdentity::default(), &names, [1; 16]);
     let mut b = AppScope::new("B", AppIdentity::default(), &names, [2; 16]);
-    let recorder = Recorder::start(&profile, &profile.join("traces"), false).expect("recorder");
+    let recorder = Recorder::private(&profile, &profile.join("traces")).expect("private recorder");
+    assert!(!command(&profile, control::Command::Observe, None).expect("status").recording);
     command(&profile, control::Command::Start, None).expect("start profile");
     let point =
         |timestamp| event(TraceEvent { timestamp, kind: wire::INSTANT, ..Default::default() }, &[]);

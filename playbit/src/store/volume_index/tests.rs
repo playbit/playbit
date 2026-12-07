@@ -1,9 +1,31 @@
 use super::*;
 use kvdb::{CommittedDelta, CreateOptions, Db, DeltaReceiver, storage::mem::MemStorage};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const WALL: u64 = kvdb::clock::EPOCH_UNIX_SECS + 1000;
+
+pub(super) fn write_large_birth(
+    tx: &mut WriteTxn<'_, impl Storage>,
+    entry: EntryId,
+    info: &EntryInfo,
+) {
+    use crate::store::object_contract::{Grant, Subject};
+    let mut info = info.clone();
+    let grants = (1u64..=400)
+        .map(|number| {
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&number.to_le_bytes());
+            Grant {
+                subject: Subject::Principal(Principal::Human(Id::from_bytes(bytes))),
+                permissions: vec![Permission::Read],
+            }
+        })
+        .collect();
+    info.initial_permissions = EntryAcl::Replace(Acl { grants });
+    assert!(info.canonical().unwrap().len() > MAX_ENTRY_PAGE_BYTES / MAX_ENTRY_PAGE);
+    create(tx, entry, &info).unwrap();
+}
 
 fn id(byte: u8) -> EntryId {
     EntryId::from_bytes([byte; 15]).unwrap()
@@ -231,10 +253,8 @@ fn immutable_initial_permission_replay_requires_current_authority_and_an_existin
 }
 
 #[test]
-fn policy_admission_ignores_mutable_schema_and_rechecks_acl_and_retirement() {
-    use crate::store::object_contract::{
-        FieldDeclaration, Grant, Subject, TypeDeclaration, ValueType,
-    };
+fn policy_admission_rechecks_acl_and_retirement() {
+    use crate::store::object_contract::{Grant, Subject};
     use crate::store::{DatabaseId, DatabasePolicy, EntryType, MetadataPolicy};
     let database = db();
     let volume = Volume {
@@ -254,53 +274,10 @@ fn policy_admission_ignores_mutable_schema_and_rechecks_acl_and_retirement() {
     .unwrap()
     .write(&database, WALL)
     .unwrap();
-    let type_id = Id::from_bytes([4; 16]);
-    let declaration = |fields| Schema {
-        types: BTreeMap::from([(
-            type_id,
-            TypeDeclaration { name: "Row".into(), deprecated: false, fields },
-        )]),
-    };
-    let mut birth = record("objects", 20);
-    birth.kind = EntryKind::ObjectDb { schema: declaration(BTreeMap::new()) };
-    put(&database, 10, birth, WALL);
-    for batch in 0..32u64 {
-        let fields = (batch * 32..(batch + 1) * 32)
-            .map(|number| {
-                let mut bytes = [0; 16];
-                bytes[8..].copy_from_slice(&(number + 1).to_be_bytes());
-                (
-                    Id::from_bytes(bytes),
-                    FieldDeclaration {
-                        name: format!("f{number}"),
-                        value_type: ValueType::Text,
-                        repeated: false,
-                        deprecated: false,
-                    },
-                )
-            })
-            .collect();
-        let mut tx = database.begin_write(WALL + batch + 1).unwrap();
-        establish_schema(
-            &mut tx,
-            id(10),
-            &declaration(fields),
-            id(30 + batch as u8),
-            &namespace::Origin { installation: Id::from_bytes([42; 16]), label: None },
-        )
-        .unwrap();
-        tx.commit().unwrap();
-    }
-    schema::MATERIALIZATION_VISITS.with(|visits| visits.set(0));
-    let entry = snapshot(&database).live_entry(id(10)).unwrap();
-    let EntryKind::ObjectDb { schema: current } = entry.info.kind else { panic!() };
-    assert_eq!(current.types[&type_id].fields.len(), 1024);
-    assert_eq!(schema::MATERIALIZATION_VISITS.with(|visits| visits.get()), 1024);
-    schema::MATERIALIZATION_VISITS.with(|visits| visits.set(0));
+    put(&database, 10, record("data", 20), WALL);
     let policy = DatabasePolicy::read(&database, DatabaseId::Entry(id(10))).unwrap();
-    assert_eq!(policy.entry.unwrap().kind, EntryType::ObjectDb);
+    assert_eq!(policy.entry.unwrap().kind, EntryType::KvDb);
     policy.authorize(Principal::Human(reader), Permission::Read).unwrap();
-    assert_eq!(schema::MATERIALIZATION_VISITS.with(|visits| visits.get()), 0);
     let mut tx = database.begin_write(WALL + 40).unwrap();
     set_permissions(
         &mut tx,
@@ -314,21 +291,17 @@ fn policy_admission_ignores_mutable_schema_and_rechecks_acl_and_retirement() {
     )
     .unwrap();
     tx.commit().unwrap();
-    schema::MATERIALIZATION_VISITS.with(|visits| visits.set(0));
     let policy = DatabasePolicy::read(&database, DatabaseId::Entry(id(10))).unwrap();
     assert!(policy.authorize(Principal::Human(reader), Permission::Read).is_err());
     policy.authorize(Principal::Human(reader), Permission::Write).unwrap();
     assert!(policy.authorize(Principal::Human(volume.owner), Permission::Read).is_err());
-    assert_eq!(schema::MATERIALIZATION_VISITS.with(|visits| visits.get()), 0);
     let mut tx = database.begin_write(WALL + 41).unwrap();
     retire(&mut tx, id(10), id(250), &record("origin", 1).origin).unwrap();
     tx.commit().unwrap();
-    schema::MATERIALIZATION_VISITS.with(|visits| visits.set(0));
     assert!(matches!(
         DatabasePolicy::read(&database, DatabaseId::Entry(id(10))),
         Err(Error::NotFound(_))
     ));
-    assert_eq!(schema::MATERIALIZATION_VISITS.with(|visits| visits.get()), 0);
 }
 
 fn put(db: &Db<MemStorage>, entry: u8, info: EntryInfo, wall: u64) -> CommittedDelta {
@@ -380,7 +353,7 @@ fn revision_name(revision: &EntryRevision) -> Option<&str> {
         EntryChange::Created { info } => Some(&info.name),
         EntryChange::Name { name } => Some(name),
         EntryChange::Move { name, .. } => name.as_deref(),
-        EntryChange::Content { .. } | EntryChange::Delete {} | EntryChange::Schema { .. } => None,
+        EntryChange::Content { .. } | EntryChange::Delete {} | EntryChange::LegacySchema {} => None,
     }
 }
 
@@ -391,7 +364,7 @@ fn revision_kind(revision: &EntryRevision) -> &EntryKind {
         EntryChange::Name { .. }
         | EntryChange::Move { .. }
         | EntryChange::Delete {}
-        | EntryChange::Schema { .. } => {
+        | EntryChange::LegacySchema {} => {
             panic!("revision has no content metadata")
         }
     }
@@ -745,399 +718,6 @@ fn rename_preserves_concurrent_blob_content_in_both_delivery_orders() {
             assert_eq!(current.info.kind, updated.kind);
             assert_invariants(database);
         }
-    }
-}
-
-#[test]
-fn rename_preserves_concurrent_schema_update_without_rewriting_declaration() {
-    use crate::store::object_contract::TypeDeclaration;
-    for reverse in [false, true] {
-        let a = db();
-        let b = db();
-        let mut initial = record("notes", 7);
-        initial.kind = EntryKind::ObjectDb { schema: Schema::default() };
-        let creation = put(&a, 10, initial, WALL);
-        receive(&b, &creation, 1);
-        let before = a
-            .begin_read()
-            .unwrap()
-            .get_with_clock(&entry_key(id(10)))
-            .map(|record| record.map(|(clock, bytes)| (clock, bytes.to_vec())))
-            .unwrap();
-        rename_db(&a, 10, "work", 2, WALL + 1000);
-        let mut schema = Schema::default();
-        schema.types.insert(
-            Id::from_bytes([8; 16]),
-            TypeDeclaration { name: "Note".into(), deprecated: false, fields: Default::default() },
-        );
-        let mut tx = b.begin_write_with_delta(WALL + 1, 64 * 1024).unwrap();
-        establish_schema(
-            &mut tx,
-            id(10),
-            &schema,
-            id(3),
-            &namespace::Origin { installation: Id::from_bytes([42; 16]), label: None },
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        replicate(&a, &b, reverse);
-        replicate(&b, &a, !reverse);
-        for database in [&a, &b] {
-            let current = snapshot(database).live_entry(id(10)).unwrap();
-            assert_eq!(current.info.name, "work");
-            assert_eq!(current.info.kind, EntryKind::ObjectDb { schema: schema.clone() });
-            assert_eq!(current.name_revision, id(2));
-            assert_eq!(current.content_revision, id(7));
-            assert_eq!(current.info.created_revision, id(7));
-            let after = database
-                .begin_read()
-                .unwrap()
-                .get_with_clock(&entry_key(id(10)))
-                .map(|record| record.map(|(clock, bytes)| (clock, bytes.to_vec())))
-                .unwrap();
-            assert_eq!(before, after);
-            assert_invariants(database);
-        }
-    }
-}
-
-fn object_schema(fields: &[(u8, &str, bool)]) -> Schema {
-    use crate::store::object_contract::{FieldDeclaration, TypeDeclaration, ValueType};
-    Schema {
-        types: [(
-            Id::from_bytes([1; 16]),
-            TypeDeclaration {
-                name: "Note".into(),
-                deprecated: false,
-                fields: fields
-                    .iter()
-                    .map(|(field, name, deprecated)| {
-                        (
-                            Id::from_bytes([*field; 16]),
-                            FieldDeclaration {
-                                name: (*name).into(),
-                                value_type: ValueType::Text,
-                                repeated: false,
-                                deprecated: *deprecated,
-                            },
-                        )
-                    })
-                    .collect(),
-            },
-        )]
-        .into(),
-    }
-}
-
-fn schema_db(
-    database: &Db<MemStorage>,
-    schema: &Schema,
-    revision: u8,
-    wall: u64,
-) -> CommittedDelta {
-    let mut tx = database.begin_write_with_delta(wall, 64 * 1024).unwrap();
-    establish_schema(
-        &mut tx,
-        id(10),
-        schema,
-        id(revision),
-        &namespace::Origin { installation: Id::from_bytes([42; 16]), label: None },
-    )
-    .unwrap();
-    tx.commit_with_delta().unwrap()
-}
-
-#[test]
-fn offline_schema_additions_and_deprecations_converge_without_losing_name_conflicts() {
-    for reverse in [false, true] {
-        let a = db();
-        let b = db();
-        let mut initial = record("notes", 7);
-        initial.kind = EntryKind::ObjectDb { schema: object_schema(&[(2, "title", false)]) };
-        receive(&b, &put(&a, 10, initial, WALL), 1);
-        schema_db(&a, &object_schema(&[(2, "title", true), (3, "body", false)]), 8, WALL + 1);
-        schema_db(&b, &object_schema(&[(4, "body", false)]), 9, WALL + 2);
-        replicate(&a, &b, reverse);
-        replicate(&b, &a, !reverse);
-        for database in [&a, &b] {
-            let EntryKind::ObjectDb { schema } =
-                snapshot(database).live_entry(id(10)).unwrap().info.kind
-            else {
-                panic!()
-            };
-            let type_id = Id::from_bytes([1; 16]);
-            let fields = &schema.types[&type_id].fields;
-            assert_eq!(fields.len(), 3);
-            assert!(fields[&Id::from_bytes([2; 16])].deprecated);
-            assert!(matches!(schema.field_by_name(type_id, "body"), Err(Error::AlreadyExists(_))));
-            assert!(fields.contains_key(&Id::from_bytes([3; 16])));
-            assert!(fields.contains_key(&Id::from_bytes([4; 16])));
-            assert!(!snapshot(database).schema_pending(id(10)).unwrap());
-            assert_eq!(snapshot(database).revisions(id(10), None, 64).unwrap().revisions.len(), 3);
-            assert_invariants(database);
-        }
-        assert_eq!(
-            a.begin_read().unwrap().root_hash().unwrap(),
-            b.begin_read().unwrap().root_hash().unwrap()
-        );
-    }
-}
-
-#[test]
-fn duplicate_schema_establishment_and_concurrent_identical_ids_preserve_meaning() {
-    let a = db();
-    let b = db();
-    let mut initial = record("notes", 7);
-    initial.kind = EntryKind::ObjectDb { schema: Schema::default() };
-    receive(&b, &put(&a, 10, initial, WALL), 1);
-    let addition = object_schema(&[(2, "title", false)]);
-    let first = schema_db(&a, &addition, 8, WALL + 1);
-    schema_db(&b, &addition, 9, WALL + 2);
-    receive(&b, &first, 1);
-    receive(&b, &first, 1);
-    replicate(&b, &a, true);
-    assert_eq!(
-        snapshot(&a).live_entry(id(10)).unwrap().info.kind,
-        EntryKind::ObjectDb { schema: addition.clone() }
-    );
-    let before = a.begin_read().unwrap().root_hash().unwrap();
-    let mut changed = addition;
-    changed
-        .types
-        .get_mut(&Id::from_bytes([1; 16]))
-        .unwrap()
-        .fields
-        .get_mut(&Id::from_bytes([2; 16]))
-        .unwrap()
-        .name = "changed".into();
-    let mut tx = a.begin_write(WALL + 3).unwrap();
-    assert!(
-        establish_schema(
-            &mut tx,
-            id(10),
-            &changed,
-            id(11),
-            &namespace::Origin { installation: Id::from_bytes([42; 16]), label: None }
-        )
-        .is_err()
-    );
-    drop(tx);
-    assert_eq!(before, a.begin_read().unwrap().root_hash().unwrap());
-}
-
-#[test]
-fn schema_additions_preserve_optional_facts_and_their_origin_clocks() {
-    // An older replica reasserts type/field deprecation while adding a field.
-    // Every unfamiliar optional fact byte and original clock must survive.
-    let source = db();
-    let target = db();
-    let mut initial = record("notes", 7);
-    initial.kind = EntryKind::ObjectDb { schema: Schema::default() };
-    put(&source, 10, initial, WALL);
-    let mut declaration = object_schema(&[(2, "title", true)]);
-    let type_id = Id::from_bytes([1; 16]);
-    declaration.types.get_mut(&type_id).unwrap().deprecated = true;
-    schema_db(&source, &declaration, 8, WALL + 1);
-    let original = source.begin_read().unwrap();
-    let mut tx = source.begin_write(WALL + 2).unwrap();
-    let mut saved = BTreeMap::new();
-    for item in original.iter() {
-        let (key, _) = item.unwrap();
-        if !schema::is_key(&key) {
-            continue;
-        }
-        let (clock, value) = original.get_with_clock(&key).unwrap().unwrap();
-        let mut bytes = value.to_vec();
-        bytes.extend_from_slice(&99u16.to_le_bytes());
-        bytes.extend_from_slice(&7u32.to_le_bytes());
-        bytes.push(record::TEXT);
-        bytes.extend_from_slice(b"future");
-        schema::validate_value(&key, &bytes).unwrap();
-        for requirement in [record::READ_REQUIRED, record::WRITE_REQUIRED] {
-            let mut required = bytes.clone();
-            let offset = value.len();
-            required[offset..offset + 2].copy_from_slice(&(99 | requirement).to_le_bytes());
-            assert!(schema::validate_value(&key, &required).is_err());
-        }
-        tx.put_with_clock(&key, &bytes, clock).unwrap();
-        saved.insert(key.to_vec(), (clock, bytes));
-    }
-    tx.commit().unwrap();
-    drop(original);
-    assert_eq!(saved.len(), 4, "type, field and both deprecations");
-    replicate(&source, &target, false);
-    let creation = {
-        let snapshot = target.begin_read().unwrap();
-        let (clock, bytes) = snapshot.get_with_clock(&entry_key(id(10))).unwrap().unwrap();
-        (clock, bytes.to_vec())
-    };
-    let mut addition = object_schema(&[(2, "title", true), (3, "body", false)]);
-    addition.types.get_mut(&type_id).unwrap().deprecated = true;
-    schema_db(&target, &addition, 9, WALL + 3);
-    let EntryKind::ObjectDb { schema } = snapshot(&target).live_entry(id(10)).unwrap().info.kind
-    else {
-        panic!()
-    };
-    assert_eq!(schema, addition);
-    let current = target.begin_read().unwrap();
-    for (key, (clock, bytes)) in &saved {
-        let (current_clock, current_bytes) = current.get_with_clock(key).unwrap().unwrap();
-        assert_eq!((current_clock, current_bytes.as_ref()), (*clock, bytes.as_slice()));
-    }
-    let (clock, bytes) = current.get_with_clock(&entry_key(id(10))).unwrap().unwrap();
-    assert_eq!((clock, bytes.as_ref()), (creation.0, creation.1.as_slice()));
-    let before = current.root_hash().unwrap();
-    drop(current);
-    schema_db(&target, &addition, 10, WALL + 4);
-    assert_eq!(target.begin_read().unwrap().root_hash().unwrap(), before);
-    let mut changed = addition;
-    changed
-        .types
-        .get_mut(&type_id)
-        .unwrap()
-        .fields
-        .get_mut(&Id::from_bytes([2; 16]))
-        .unwrap()
-        .name = "renamed".into();
-    let mut tx = target.begin_write(WALL + 5).unwrap();
-    assert!(
-        establish_schema(&mut tx, id(10), &changed, id(11), &record("origin", 1).origin).is_err()
-    );
-    drop(tx);
-    assert_eq!(target.begin_read().unwrap().root_hash().unwrap(), before);
-    assert_invariants(&target);
-}
-
-#[test]
-fn reordered_schema_dependencies_remain_pending_without_hiding_the_entry_name() {
-    let a = db();
-    let b = db();
-    let mut initial = record("notes", 7);
-    initial.kind = EntryKind::ObjectDb { schema: Schema::default() };
-    let creation = put(&a, 10, initial, WALL);
-    schema_db(&a, &object_schema(&[(2, "title", true)]), 8, WALL + 1);
-    let tx = a.begin_read().unwrap();
-    let mut by_kind = BTreeMap::new();
-    for item in tx.iter() {
-        let (key, _) = item.unwrap();
-        if schema::is_key(&key) {
-            by_kind.insert(key[1], tx.delta_for_key(&key, 64 * 1024).unwrap().unwrap());
-        }
-    }
-    receive(&b, &by_kind[&schema::DEPRECATED], 1);
-    receive(&b, &by_kind[&schema::FIELD], 1);
-    assert!(snapshot(&b).page(None, 64).unwrap().entries.is_empty());
-    receive(&b, &creation, 1);
-    assert_eq!(snapshot(&b).lookup("notes").unwrap().id, id(10));
-    assert!(snapshot(&b).schema_pending(id(10)).unwrap());
-    receive(&b, &by_kind[&schema::TYPE], 1);
-    assert!(!snapshot(&b).schema_pending(id(10)).unwrap());
-    let EntryKind::ObjectDb { schema } = snapshot(&b).live_entry(id(10)).unwrap().info.kind else {
-        panic!()
-    };
-    assert!(schema.types[&Id::from_bytes([1; 16])].fields[&Id::from_bytes([2; 16])].deprecated);
-}
-
-#[test]
-fn wrong_schema_creation_binding_aborts_source_and_name_publication() {
-    let a = db();
-    let b = db();
-    let mut initial = record("notes", 7);
-    initial.kind = EntryKind::ObjectDb { schema: Schema::default() };
-    receive(&b, &put(&a, 10, initial, WALL), 1);
-    schema_db(&a, &object_schema(&[(2, "title", false)]), 8, WALL + 1);
-    let key = {
-        let tx = a.begin_read().unwrap();
-        tx.iter()
-            .map(|item| item.unwrap().0.to_vec())
-            .find(|key| key.len() == 49 && key[1] == schema::FIELD)
-            .unwrap()
-    };
-    let mut tx = a.begin_write_with_delta(WALL + 2, 64 * 1024).unwrap();
-    let mut value = tx.get(&key).unwrap().unwrap().to_vec();
-    // PBR header + struct + first field header + binary kind precede the anchor.
-    assert_eq!(
-        &value[12..44],
-        record::View::record(&value)
-            .unwrap()
-            .fields(record::Mode::Write, &[1, 2])
-            .unwrap()
-            .get(1)
-            .unwrap()
-            .body(record::BYTES)
-            .unwrap()
-    );
-    value[12..44].fill(0x99);
-    tx.put(&key, &value).unwrap();
-    let CommittedDelta::Bytes(delta) = tx.commit_with_delta().unwrap() else { panic!() };
-    let before = b.begin_read().unwrap().root_hash().unwrap();
-    assert!(apply_delta(&b, &delta, WALL + 3, |_, _| Ok(())).is_err());
-    assert_eq!(before, b.begin_read().unwrap().root_hash().unwrap());
-    assert_eq!(snapshot(&b).lookup("notes").unwrap().id, id(10));
-}
-
-#[test]
-fn schema_materialization_matches_regression_cases_under_reordered_delivery() {
-    let source = db();
-    let mut initial = record("notes", 7);
-    initial.kind = EntryKind::ObjectDb { schema: Schema::default() };
-    let creation = put(&source, 10, initial, WALL);
-    schema_db(&source, &object_schema(&[(2, "title", true)]), 8, WALL + 1);
-    let retirement = delete(&source, 10, WALL + 2);
-    let mut facts = BTreeMap::new();
-    let tx = source.begin_read().unwrap();
-    for item in tx.iter() {
-        let (key, _) = item.unwrap();
-        if schema::is_key(&key) {
-            facts.insert(key[1], tx.delta_for_key(&key, 64 * 1024).unwrap().unwrap());
-        }
-    }
-    for row in include_str!("../../../tests/fixtures/schema-index.txt").lines() {
-        let word: Vec<_> = row.split_whitespace().collect();
-        let flag = |index: usize| word[index].parse::<bool>().unwrap();
-        let replica = db();
-        for (kind, selected) in
-            [(schema::DEPRECATED, flag(3)), (schema::FIELD, flag(2)), (schema::TYPE, flag(1))]
-        {
-            if selected {
-                receive(&replica, &facts[&kind], 1);
-                receive(&replica, &facts[&kind], 17);
-            }
-        }
-        if flag(4) {
-            receive(&replica, &retirement, 1);
-        }
-        if flag(0) {
-            receive(&replica, &creation, 1);
-        }
-        let index = snapshot(&replica);
-        let mut type_present = false;
-        let mut field_present = false;
-        let mut deprecated = false;
-        let mut pending = false;
-        if let Ok(entry) = index.entry(id(10)) {
-            let EntryKind::ObjectDb { schema } = entry.info.kind else { panic!() };
-            if let Some(declaration) = schema.types.get(&Id::from_bytes([1; 16])) {
-                type_present = true;
-                if let Some(field) = declaration.fields.get(&Id::from_bytes([2; 16])) {
-                    field_present = true;
-                    deprecated = field.deprecated;
-                }
-            }
-            pending = index.schema_pending(id(10)).unwrap();
-        }
-        assert_eq!(
-            [
-                type_present,
-                field_present,
-                deprecated,
-                field_present && index.live_entry(id(10)).is_ok(),
-                pending
-            ],
-            [flag(5), flag(6), flag(7), flag(8), flag(9)],
-            "{row}"
-        );
-        assert_invariants(&replica);
     }
 }
 
@@ -2206,7 +1786,7 @@ fn database_protocol_is_explicit_and_immutable() {
     drop(tx);
     log.protocol = None;
     assert!(log.validate().is_err());
-    log.kind = EntryKind::ObjectDb { schema: Schema::default() };
+    log.kind = EntryKind::Directory {};
     log.protocol = Some(DatabaseProtocol::BlobLog);
     assert!(log.validate().is_err());
 }

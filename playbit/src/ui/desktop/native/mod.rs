@@ -205,12 +205,18 @@ pub fn run_guest(
     engine: PathBuf,
     focus_window: bool,
     fuel_limit: Option<std::num::NonZeroU64>,
+    private_path: Option<PathBuf>,
     resolve: impl FnOnce() -> Result<Option<crate::engine::session_instance::SessionInstance>, String>
     + Send
     + 'static,
 ) -> std::io::Result<()> {
     crate::trace::mark("app.main");
-    let worker =
-        Rc::new(RefCell::new(worker::Worker::start_guest(profile, engine, fuel_limit, resolve)?));
+    let worker = Rc::new(RefCell::new(worker::Worker::start_guest(
+        profile,
+        engine,
+        fuel_limit,
+        private_path,
+        resolve,
+    )?));
     present(worker, focus_window)
 }

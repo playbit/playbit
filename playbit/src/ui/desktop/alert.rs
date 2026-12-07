@@ -188,6 +188,10 @@ pub fn message(kind: Kind, details: &str, profile: &Path) -> (&'static str, Stri
 }
 
 fn unscoped_message(kind: Kind, details: &str, profile: &Path) -> (&'static str, String) {
+    let invitation_error = details
+        .strip_prefix("Couldn’t copy invitation: ")
+        .or_else(|| details.strip_prefix("Couldn’t copy session link: "))
+        .unwrap_or(details);
     match kind {
         Kind::DraftRetained => ("Local draft retained", bounded(details, MAX_DETAILS).into()),
         Kind::Recoverable if details.starts_with("Couldn’t save UI zoom.") => {
@@ -299,12 +303,16 @@ fn unscoped_message(kind: Kind, details: &str, profile: &Path) -> (&'static str,
                     .into(),
             )
         }
+        Kind::Recoverable if invitation_error == crate::store::Error::STALE_WORLD_LINK => (
+            "This session’s link is out of date",
+            "Start a new session to share this World. (#1023)".into(),
+        ),
+        Kind::Recoverable if invitation_error == crate::store::Error::PENDING_WORLD_LINK => (
+            "This session’s link is syncing",
+            format!("{} (#1024)", crate::store::Error::PENDING_WORLD_LINK),
+        ),
         Kind::Recoverable
-            if details
-                .strip_prefix("Couldn’t copy invitation: ")
-                .or_else(|| details.strip_prefix("Couldn’t copy session link: "))
-                .unwrap_or(details)
-                == "access denied: sharing new app sessions requires encrypted synchronization, which is not supported yet" =>
+            if invitation_error == "access denied: sharing new app sessions requires encrypted synchronization, which is not supported yet" =>
         {
             (
                 "This session can’t be shared yet",
@@ -886,6 +894,23 @@ mod tests {
             );
         }
         for prefix in ["", "Couldn’t copy invitation: ", "Couldn’t copy session link: "] {
+            let details = format!("{prefix}{}", crate::store::Error::PENDING_WORLD_LINK);
+            assert_eq!(
+                message(Kind::Recoverable, &details, Path::new("/profile")),
+                (
+                    "This session’s link is syncing",
+                    "Wait for this session to finish syncing before copying its link. (#1024)"
+                        .into()
+                ),
+            );
+            let details = format!("{prefix}{}", crate::store::Error::STALE_WORLD_LINK);
+            assert_eq!(
+                message(Kind::Recoverable, &details, Path::new("/profile")),
+                (
+                    "This session’s link is out of date",
+                    "Start a new session to share this World. (#1023)".into()
+                ),
+            );
             let details = format!(
                 "{prefix}access denied: sharing new app sessions requires encrypted synchronization, which is not supported yet"
             );

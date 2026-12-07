@@ -565,6 +565,15 @@ impl ApStream {
         Ok(())
     }
 
+    #[cfg(all(
+        feature = "connected-engine",
+        any(feature = "native-runtime", feature = "wasm-runtime")
+    ))]
+    pub(super) async fn write_frame_bytes(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
+        self.send.write_all(bytes).await?;
+        Ok(())
+    }
+
     pub async fn receive(&mut self) -> Result<Frame, ClientError> {
         receive_frame(&mut self.receive).await
     }

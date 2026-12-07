@@ -54,13 +54,13 @@ export class GuestWork {
         if (handle < 0n) throw new AbiError(Number(handle));
         return handle;
     }
-    ready(slot: bigint, kind: number): boolean {
+    ready(slot: bigint): boolean {
         const key = this.host().pb_web_guest_ready(slot);
         if (key === -9n) return false; // Keep the completed result; retry notification after a turn.
         if (key < 0n) throw new AbiError(Number(key));
         const data = new Uint8Array(8), view = new DataView(data.buffer);
         view.setBigUint64(0, slot, true);
-        this.events.push({ key, operation: slot, kind: kind === 3 ? 7 : 16, target: 0, data });
+        this.events.push({ key, operation: slot, kind: 16, target: 0, data });
         return true;
     }
     poll(): QueuedEvent | undefined {

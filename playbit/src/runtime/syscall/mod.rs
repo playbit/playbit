@@ -33,15 +33,10 @@ pub use super::host::HostResult;
 pub(in crate::runtime) fn require_supported(state: &State, opcode: Opcode) -> HostResult<()> {
     if state.supported.contains(&opcode) { Ok(()) } else { Err(HostError::Unsupported) }
 }
-const MAX_VALUES: u32 = abi::MAX_VALUES;
-const MAX_SCHEMA_FIELDS: u32 = 4096;
-const MAX_SCHEMA_TYPES: u32 = 256;
 
 pub(super) mod audio;
-pub(super) mod authenticated_field;
 pub(super) mod channels;
 pub(super) mod control;
-pub(crate) mod data_validation;
 pub(super) mod environment;
 pub(super) mod file_ops;
 pub(in crate::runtime) mod handles;
@@ -70,10 +65,8 @@ mod files;
 pub(super) use files::file_descriptor;
 
 pub use super::host::{
-    AuthenticatedFieldRead, AvailableVolume, EntryAddress, FieldChange, FieldDeclaration,
-    FieldProvenance, FieldRevision, FileChunk, FileCopyRequest, FileSelection, GuestContext, Host,
-    Identity, ObjectPage, ObjectRecord, Participant, Principal, Schema, TypeDeclaration, Value,
-    ValueType, VolumeRights,
+    AvailableVolume, EntryAddress, FileChunk, FileCopyRequest, FileSelection, GuestContext, Host,
+    Identity, Participant, VolumeRights,
 };
 
 /// Native presentation may fetch a bounded whole file; guest FileRead remains
@@ -86,8 +79,6 @@ pub mod fuzz;
 
 #[cfg(test)]
 mod channel_tests;
-#[cfg(test)]
-mod creation_tests;
 #[cfg(test)]
 mod file_copy_tests;
 

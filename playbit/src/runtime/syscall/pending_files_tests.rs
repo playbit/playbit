@@ -169,12 +169,8 @@ fn file_and_data_calls_share_pending_limits_and_disposal_keeps_accepted_credit()
     let data = super::super::pending_data::begin(
         &mut state,
         volume,
-        crate::runtime::host::DataOperation::Read {
-            entry_id: [5; 15],
-            object_id: [2; 16],
-            fields: vec![[6; 16]],
-        },
-        Opcode::ObjectReadBegin,
+        crate::runtime::host::DataOperation::ResolveEntry { name: "data".into() },
+        Opcode::EntryResolveBegin,
     )
     .unwrap();
     let mut reads = Vec::new();

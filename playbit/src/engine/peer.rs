@@ -444,6 +444,25 @@ fn begin_request(
     direction: SyncDirection,
     database_key: [u8; 32],
 ) -> Result<(ApStream, Cipher, PeerEvent)> {
+    runtime.block_on(begin_request_async(
+        connection,
+        store,
+        session,
+        volume,
+        database,
+        direction,
+        database_key,
+    ))
+}
+async fn begin_request_async(
+    connection: &ApConnection,
+    store: &LocalStore,
+    session: Option<&Session>,
+    volume: Id,
+    database: crate::store::DatabaseId,
+    direction: SyncDirection,
+    database_key: [u8; 32],
+) -> Result<(ApStream, Cipher, PeerEvent)> {
     let request = if let Some(session) = session {
         if session.shared_volume.is_some() {
             return Err("Shared volumes require hosted replication".into());
@@ -468,8 +487,8 @@ fn begin_request(
             direction,
         }
     };
-    let mut stream = runtime.block_on(wire::begin(connection, &request))?;
-    let response = runtime.block_on(wire::response(&mut stream, request.operation_id()))?;
+    let mut stream = wire::begin(connection, &request).await?;
+    let response = wire::response(&mut stream, request.operation_id()).await?;
     let event: PeerEvent =
         serde_json::from_value(response.data.ok_or("missing peer transfer scope")?)?;
     if let Some(session) = session {

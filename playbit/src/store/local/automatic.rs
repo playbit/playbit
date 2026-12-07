@@ -22,11 +22,43 @@ pub struct AutomaticVolumeSlot {
     pub state: AutomaticVolumeState,
 }
 /// Exact local scope addresses, without opening or probing their backing files.
-#[cfg(all(not(target_os = "ios"), feature = "process"))]
+#[derive(Clone, Copy)]
 pub(crate) struct AutomaticVolumeAddress {
     pub role: Role,
     pub volume: Id,
     pub overridden: bool,
+}
+/// Invited roots retain their original grant. Only canonical World invitations
+/// add a device-private session address. Keep these lists inline on the data path.
+pub(crate) enum GuestScopes {
+    Bound([AutomaticVolumeAddress; ROLES.len()]),
+    Invited(Option<AutomaticVolumeAddress>),
+}
+impl GuestScopes {
+    pub(crate) fn address(&self, volume: Id) -> Option<&AutomaticVolumeAddress> {
+        self.addresses().iter().find(|address| address.volume == volume)
+    }
+    pub(crate) fn addresses(&self) -> &[AutomaticVolumeAddress] {
+        match self {
+            Self::Bound(all) => all,
+            Self::Invited(local_session) => local_session.as_slice(),
+        }
+    }
+}
+impl AutomaticVolumeAddress {
+    fn resolve(role: Role, derived: Id, root: Option<Id>, user: Option<Id>) -> Self {
+        let selected = match role {
+            Role::Root => root,
+            Role::User => user,
+            _ => None,
+        };
+        let volume = selected.unwrap_or(derived);
+        Self {
+            role,
+            volume,
+            overridden: volume != derived || (role == Role::User && user.is_some()),
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCreation {
@@ -101,6 +133,12 @@ impl LocalStore {
     /// The existing invitation receipt is published atomically with Shared's
     /// first backing. Reading it never initializes data or contacts AP.
     pub(crate) fn shared_session_initialized(&self, id: &str) -> Result<bool> {
+        if self.is_incognito()
+            && let Some(shared) =
+                self.local_session(id)?.and_then(|binding| binding.session.shared_volume)
+        {
+            return Ok(self.metadata.begin_read()?.has(format!("volume/{shared}").as_bytes())?);
+        }
         Ok(self.metadata.begin_read()?.has(format!("session/{id}").as_bytes())?)
     }
     pub(super) fn has_implicit_local_root(&self, session: &Session) -> Result<bool> {
@@ -115,12 +153,14 @@ impl LocalStore {
         validate_version(id)?;
         let value: Option<LocalSession> =
             get(&self.metadata, format!("local-session/{id}").as_bytes())?;
-        if let Some(value) = &value
-            && (value.session.id != id || crate::store::session_id(&value.seed)? != id)
-        {
-            return Err(Error::corrupt("local session identity differs"));
-        }
         if let Some(value) = &value {
+            let seed_matches = match &self.incognito_directory {
+                Some(run) => run.session_id_matches(id, &value.seed)?,
+                None => crate::store::session_id(&value.seed)? == id,
+            };
+            if value.session.id != id || !seed_matches {
+                return Err(Error::corrupt("local session identity differs"));
+            }
             validate_version(&value.creation_build)?;
             validate_version(&value.session.resolved_build_id)?;
             value.session.app.validate().map_err(Error::InvalidInput)?;
@@ -302,6 +342,9 @@ impl LocalStore {
 
     /// Publishing preserves the seed and scope identities selected by the offline launch.
     pub(crate) fn publish_automatic_session(&self, id: &str) -> Result<()> {
+        if self.is_incognito() {
+            return Ok(());
+        }
         let Some(local) = self.local_session(id)? else { return Ok(()) };
         // Shared is the immutable session capability. World publication must
         // neither replace it nor discard the creator's initializer authority.
@@ -617,37 +660,78 @@ impl LocalStore {
             .map(|role| self.automatic_slot(&session.app, Some(&session), role))
             .collect()
     }
-    #[cfg(all(not(target_os = "ios"), feature = "process"))]
-    pub(crate) fn automatic_volume_addresses(
+    pub(super) fn admits_automatic_data(
         &self,
+        access: &Access,
         session: &Session,
-    ) -> Result<Option<[AutomaticVolumeAddress; 6]>> {
-        let scope = self.session_scopes(&session.id)?;
-        let user_volume = match scope {
-            Some(AppScope::Session { user_volume, .. }) => user_volume,
-            _ if session.shared_volume.is_some() => None,
-            _ => return Ok(None),
-        };
+        volume: Id,
+    ) -> Result<bool> {
+        let scopes = self.guest_scopes(session)?;
+        if scopes.address(volume).is_none() {
+            return Ok(false);
+        }
+        match scopes {
+            GuestScopes::Bound(_) => Ok(true),
+            // A derived address can be listed before first use. Data access also
+            // requires the private binding committed with the recipient's backing.
+            GuestScopes::Invited(_) => Ok(access.account == self.account.id
+                && self.automatic_binding(volume)?.is_some_and(|binding| {
+                    binding.role == Role::LocalSession
+                        && binding.app == session.app
+                        && binding.session.as_deref() == Some(session.id.as_str())
+                })),
+        }
+    }
+    pub(crate) fn guest_scopes(&self, session: &Session) -> Result<GuestScopes> {
         if !self.session(&session.id)?.same_identity(session) {
             return Err(Error::AccessDenied("local session binding changed"));
         }
+        let user_volume = match self.session_scopes(&session.id)? {
+            Some(AppScope::Session { user_volume, .. }) => user_volume,
+            _ if session.shared_volume.is_some() => None,
+            _ => {
+                // An invited World retains ordinary Root admission. Its one
+                // private guest scope derives from this account and installation.
+                let world = self.automatic_volume_id(&session.app, None, Role::Root)?;
+                if session.root_volume != world {
+                    return Ok(GuestScopes::Invited(None));
+                }
+                let role = Role::LocalSession;
+                let volume = self.automatic_volume_id(&session.app, Some(&session.id), role)?;
+                return Ok(GuestScopes::Invited(Some(AutomaticVolumeAddress {
+                    role,
+                    volume,
+                    overridden: false,
+                })));
+            }
+        };
+        self.resolve_automatic_volume_addresses(
+            &session.app,
+            &session.id,
+            session.root_volume,
+            user_volume,
+        )
+        .map(GuestScopes::Bound)
+    }
+    pub(super) fn resolve_automatic_volume_addresses(
+        &self,
+        app: &AppIdentity,
+        session: &str,
+        root_volume: Id,
+        user_volume: Option<Id>,
+    ) -> Result<[AutomaticVolumeAddress; 6]> {
         let mut addresses = ROLES.map(|role| AutomaticVolumeAddress {
             role,
-            volume: session.root_volume,
+            volume: root_volume,
             overridden: false,
         });
         for address in &mut addresses {
             let role = address.role;
-            let derived = self.automatic_volume_id(&session.app, Some(&session.id), role)?;
-            address.volume = match role {
-                Role::Root => session.root_volume,
-                Role::User => user_volume.unwrap_or(derived),
-                _ => derived,
-            };
-            address.overridden =
-                address.volume != derived || (role == Role::User && user_volume.is_some());
+            let derived = self.automatic_volume_id(app, Some(session), role)?;
+            *address =
+                AutomaticVolumeAddress::resolve(role, derived, Some(root_volume), user_volume);
         }
-        Ok(Some(addresses))
+        Ok(addresses)
     }
     fn automatic_slot(
         &self,
@@ -665,22 +749,31 @@ impl LocalStore {
         } else {
             None
         };
-        let volume = match role {
-            Role::Root => retained.map_or(derived, |s| s.root_volume),
-            Role::User => user_override.unwrap_or(derived),
-            _ => derived,
-        };
-        let overridden = volume != derived || user_override.is_some();
+        let address = AutomaticVolumeAddress::resolve(
+            role,
+            derived,
+            retained.map(|s| s.root_volume),
+            user_override,
+        );
+        self.automatic_slot_at(app, retained, address)
+    }
+    pub(crate) fn automatic_slot_at(
+        &self,
+        app: &AppIdentity,
+        retained: Option<&Session>,
+        address: AutomaticVolumeAddress,
+    ) -> Result<AutomaticVolumeSlot> {
+        let AutomaticVolumeAddress { volume, role, overridden } = address;
+        let session = retained.map(|session| session.id.as_str());
         let shared =
             role == Role::Session && retained.is_some_and(|s| s.shared_volume == Some(volume));
-        let invited_world = session
-            .filter(|_| role == Role::Root && !overridden && app.publisher != self.account.id);
+        let invited_world = role == Role::Root && !overridden && app.publisher != self.account.id;
         let creator = session.map(|id| self.local_session(id)).transpose()?.flatten().is_some();
         let state = match self.volume(volume) {
             Ok(_)
                 if (shared
                     || overridden
-                    || invited_world.is_some()
+                    || invited_world
                     || self.is_automatic_volume(volume)?)
                     && self
                         .path
@@ -691,9 +784,7 @@ impl LocalStore {
                         .map_err(io)?
                     && self.has_volume_index(volume)? =>
             {
-                if let Some(id) = invited_world
-                    && !self.invited_world_ready(id, volume)?
-                {
+                if invited_world && !self.invited_world_slot_ready(app, session, volume)? {
                     AutomaticVolumeState::Unavailable
                 } else {
                     AutomaticVolumeState::Ready
@@ -702,7 +793,8 @@ impl LocalStore {
             Ok(_) => AutomaticVolumeState::Unavailable,
             Err(Error::NotFound(_))
                 if (shared && !creator)
-                    || volume != derived
+                    || (overridden
+                        && volume != self.automatic_volume_id(app, session, role)?)
                     || (role == Role::Root && app.publisher != self.account.id)
                     || (role == Role::Session
                         && retained.is_some_and(|s| s.creator != self.account.id)) =>
@@ -714,6 +806,27 @@ impl LocalStore {
         };
         Ok(AutomaticVolumeSlot { role, volume, state, overridden })
     }
+    fn invited_world_slot_ready(
+        &self,
+        app: &AppIdentity,
+        session: Option<&str>,
+        volume: Id,
+    ) -> Result<bool> {
+        if let Some(id) = session {
+            return self.invited_world_ready(id, volume);
+        }
+        // App data spans rooms. One admitted, retained room can supply its
+        // publisher's World even if another room has lost access.
+        for room in self.retained_sessions()? {
+            if room.app == *app
+                && room.root_volume == volume
+                && self.invited_world_ready(&room.id, volume)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub(crate) fn invited_world_ready(&self, id: &str, volume: Id) -> Result<bool> {
         let session = self.session(id)?;
         if !self.has_volume_index(volume)? || self.session_denial(id)?.is_some() {
@@ -724,25 +837,105 @@ impl LocalStore {
             .check_authority(&access, volume, None)
             .and_then(|()| self.check_participant(volume, self.account.id))
             .and_then(|()| self.check_world_admission(&session))
-            .and_then(|()| self.index(volume)?.admit_world(self.account.id, &session));
+            .and_then(|()| {
+                let source_root = self.is_incognito()
+                    && self.check_incognito_binding(&access, &session, Some(volume))?;
+                self.admit_local_world(&self.index(volume)?, self.account.id, &session, source_root)
+            });
         match admitted {
             Ok(()) => Ok(true),
             Err(Error::AccessDenied(_) | Error::ParticipantRevoked { .. }) => Ok(false),
+            Err(Error::NotFound(_)) if self.is_incognito() => Ok(false),
             Err(error) => Err(error),
         }
     }
+    pub(super) fn admit_local_world(
+        &self,
+        policy: &MetadataPolicy,
+        account: Id,
+        session: &Session,
+        source_root: bool,
+    ) -> Result<()> {
+        if source_root {
+            // The source checked provisioning. The private World still checks
+            // its captured binding and ACL before exposing its own data.
+            policy.validate_world_binding(session)?;
+            return policy.authorize(account, Permission::Read);
+        }
+        policy.admit_world(account, session)
+    }
     pub(super) fn automatic_binding(&self, id: Id) -> Result<Option<AutomaticBinding>> {
         get(&self.metadata, binding_key(id).as_bytes())
+    }
+    #[cfg(feature = "connected-engine")]
+    pub(crate) fn is_publisher_world(&self, id: Id) -> Result<bool> {
+        Ok(self.automatic_binding(id)?.is_some_and(|binding| {
+            binding.role == Role::Root && binding.app.publisher == self.account.id
+        }))
+    }
+    /// A newly sealed root-backed session can expose the World's keys to other
+    /// devices. Qualify the immutable registration bytes under this account
+    /// and the current local volume before asking AP to confirm provisioning.
+    #[cfg(feature = "connected-engine")]
+    pub(crate) fn world_invitation_provision(
+        &self,
+        session: &Session,
+        envelope: &[u8],
+    ) -> Result<Option<ServiceProvisioning>> {
+        if session.shared_volume.is_some() {
+            return Ok(None);
+        }
+        let _authority = self.lock_account_authority()?;
+        let volume = session.root_volume;
+        let operations = self.operations(&[volume])?;
+        let _guards = operations.lock()?;
+        if !self.is_publisher_world(volume)? {
+            return Ok(None);
+        }
+        let stored = self.stored_session(&session.id)?;
+        let invitation = Invitation::open(&stored.invitation.seed, envelope)?;
+        let local = self.index(volume)?.volume;
+        let credentials = self.credentials(volume)?;
+        if !local.same_identity(&self.volume(volume)?)
+            || !local.share_key_with_service
+            || local.owner != self.account.id
+            || !stored.session.same_identity(session)
+            || &invitation.session != session
+            || !local.same_identity(invitation.replica_volume()?)
+            || invitation.replica_credentials()? != &credentials
+        {
+            return Err(Error::AccessDenied("World invitation differs from its publisher volume"));
+        }
+        Ok(Some(ServiceProvisioning { volume: local, database_key: credentials.database_key }))
     }
     pub fn is_automatic_volume(&self, id: Id) -> Result<bool> {
         Ok(self.automatic_binding(id)?.is_some())
     }
     #[cfg(feature = "app-host")]
-    pub(crate) fn automatic_volume_ids(&self, volumes: &[Volume]) -> Result<Vec<Id>> {
+    pub(crate) fn automatic_volume_ids(
+        &self,
+        volumes: &[Volume],
+        sessions: &[Session],
+    ) -> Result<Vec<Id>> {
+        // An invited World retains the publisher's ownership and has no local
+        // initializer binding. A session's explicit Root stays an ordinary volume.
+        let mut worlds = BTreeSet::new();
+        for session in sessions {
+            if session.app.publisher != self.account.id
+                && session.root_volume
+                    == self.automatic_volume_id(&session.app, None, Role::Root)?
+            {
+                worlds.insert((session.root_volume, session.app.publisher));
+            }
+        }
         let snapshot = self.metadata.begin_read()?;
         let mut ids = Vec::new();
         for volume in volumes {
-            if snapshot.has(binding_key(volume.id).as_bytes())? {
+            if (!volume.personal
+                && volume.share_key_with_service
+                && worlds.contains(&(volume.id, volume.owner)))
+                || snapshot.has(binding_key(volume.id).as_bytes())?
+            {
                 ids.push(volume.id);
             }
         }
@@ -756,6 +949,9 @@ impl LocalStore {
         Ok(())
     }
     pub fn replication_supported(&self, id: Id) -> Result<bool> {
+        if self.is_incognito() {
+            return Ok(false);
+        }
         Ok(match self.automatic_binding(id)? {
             Some(binding) => match binding.role {
                 Role::Root => {
@@ -841,6 +1037,15 @@ impl LocalStore {
     pub fn open_app_volume(&self, app: &AppIdentity, role: Role) -> Result<Volume> {
         if role.is_session() {
             return Err(Error::InvalidInput("app scope requires an app role"));
+        }
+        if role == Role::Root && app.publisher != self.account.id {
+            let slot = self.automatic_slot(app, None, role)?;
+            if slot.state != AutomaticVolumeState::Ready {
+                return Err(Error::AccessDenied(
+                    "this app scope's data is unavailable on this device",
+                ));
+            }
+            return self.volume(slot.volume);
         }
         let imported = self
             .imported_apps()?
@@ -943,12 +1148,18 @@ impl LocalStore {
     }
     pub fn materialize_automatic_access(&self, access: &Access, volume: Id) -> Result<()> {
         let Some(id) = &access.session_id else { return Ok(()) };
-        if !self.has_automatic_scopes(id)? {
-            return Ok(());
+        let session = self.session(id)?;
+        let scopes = self.guest_scopes(&session)?;
+        // Bound sessions also check the root before an explicit mount is used.
+        let address = scopes.address(volume);
+        if matches!(scopes, GuestScopes::Bound(_)) || address.is_some() {
+            self.admit_binding(access, session.root_volume)?;
         }
-        self.admit_binding(access, self.session(id)?.root_volume)?;
-        if let Some(slot) = self.automatic_volumes(id)?.into_iter().find(|s| s.volume == volume) {
-            self.open_automatic_volume(id, slot.role)?;
+        if let Some(address) = address {
+            if access.account != self.account.id {
+                return Err(Error::AccessDenied("automatic volume belongs to another account"));
+            }
+            self.open_automatic_volume(id, address.role)?;
         }
         Ok(())
     }

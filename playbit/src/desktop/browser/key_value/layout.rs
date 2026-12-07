@@ -59,7 +59,24 @@ impl Browser {
         } else {
             self.kv_list(cx)
         };
-        div().flex().flex_col().size_full().min_w_0().child(header).child(content)
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .child(header)
+            .when(self.details.as_ref().is_some_and(|details| details.kv_read_only), |panel| {
+                panel.child(
+                    self.text(
+                        "legacy-kv-read-only",
+                        "Keys and values are read-only in this former object database.",
+                        cx,
+                    )
+                    .px(ui(16.))
+                    .py(ui(4.)),
+                )
+            })
+            .child(content)
     }
 
     fn kv_list(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -70,7 +87,7 @@ impl Browser {
             .id("kv-keys")
             .size_full()
             .overflow_y_scroll()
-            .track_scroll(&self.scrolling.records.read(cx).handle())
+            .track_scroll(&self.scrolling.keys.read(cx).handle())
             .child(div().h(ui(8.)).flex_none());
         if let Some(page) = &page {
             for key in &page.keys {
@@ -145,7 +162,7 @@ impl Browser {
             .min_h_0()
             .w_full()
             .debug_selector(|| "kv-list".into())
-            .child(scrolling::viewport(rows, &self.scrolling.records));
+            .child(scrolling::viewport(rows, &self.scrolling.keys));
         self.kv_paging(panel, page.as_deref(), cx)
     }
 

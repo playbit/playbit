@@ -37,6 +37,7 @@ impl Shell {
             for window in cx.windows() {
                 if Some(window) != self.sessions_window.map(Into::into)
                     && window.downcast::<sign_in::SignIn>().is_none()
+                    && !schema_editor::is_window(window)
                 {
                     let _ = window.update(cx, |_, window, _| window.remove_window());
                 }
@@ -182,6 +183,7 @@ impl Shell {
                 if view.flow.step == Step::Profile
                     && !view.flow.busy()
                     && self.last_transfer.kind == TransferKind::Failed
+                    && self.last_transfer.session.is_none()
                 {
                     view.flow.initialization_failed(
                         self.last_transfer
@@ -246,23 +248,7 @@ impl Shell {
                 host.sign_in_opening = false;
                 match result {
                     Ok((_, view)) => {
-                        let channel_host = cx.weak_entity();
-                        view.update(cx, |view, cx| {
-                            view.profile(&host.account_profile, cx);
-                            if host.show_environment_selector {
-                                view.show_environment_selector(
-                                    Some(Rc::new(move |channel, cx| {
-                                        channel_host
-                                            .update(cx, |host, cx| host.switch_channel(channel, cx))
-                                            .map_err(|_| {
-                                                "Playbit closed before switching channels"
-                                                    .to_owned()
-                                            })?
-                                    })),
-                                    cx,
-                                );
-                            }
-                        });
+                        view.update(cx, |view, cx| view.profile(&host.account_profile, cx));
                         host.sign_in = Some(view);
                         maybe_send_crash_reports(cx, host);
                     }

@@ -1,19 +1,17 @@
 //! Exercise the actual worker's close barrier and bounded UI bridge.
 #![allow(unsafe_code, clippy::unwrap_used, reason = "Tests own static app callbacks and fixtures.")]
 use super::*;
-use crate::store::{Access, Id, object_contract::Value};
+use crate::store::{Access, Id};
 use std::{
     collections::BTreeMap,
     os::unix::net::UnixListener,
     time::{Duration, Instant},
 };
-// The SDK's native descriptor resolves this app's registration symbol from
-// the linked TODO crate. Keep the provider reachable in this test binary.
-#[used]
-static TODO_REGISTRATION: fn() -> playbit_api::App = todo::playbit_app;
-const TYPE: Id = Id::from_bytes([1; 16]);
-const TITLE: Id = Id::from_bytes([2; 16]);
-const DONE: Id = Id::from_bytes([3; 16]);
+// The native descriptor looks up this symbol in the linked test executable.
+#[unsafe(no_mangle)]
+pub fn playbit_app() -> playbit_api::App {
+    playbit_test_fixtures::root_note_registration()
+}
 
 #[test]
 fn fatal_output_and_completion_retain_the_failing_worker_call() {
@@ -32,47 +30,16 @@ fn fatal_output_and_completion_retain_the_failing_worker_call() {
     assert_eq!(origin, completed.origin.to_string());
 }
 
-fn data(services: &Services, volume: Id) -> crate::store::volume_index::EntryAddress {
-    let entry = services
-        .store
-        .resolve_entry(&Access::owner(services.store.account().id), volume, "data")
-        .unwrap();
-    crate::store::volume_index::EntryAddress { volume, entry: entry.id }
+fn note(services: &Services, volume: Id) -> Vec<u8> {
+    let access = Access::owner(services.store.account().id);
+    let entry = services.store.resolve_entry(&access, volume, "note.txt").unwrap();
+    services.store.read_blob_entry(&access, volume, entry.id).unwrap()
 }
 fn prepare(services: &Services) -> Result<Vec<Launch>, String> {
     let root = services.store.create_volume("Worker test", false).unwrap().id;
     let access = Access::owner(services.store.account().id);
-    let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-        "../../../../../guests/todo/playbit-volumes.json"
-    ))
-    .unwrap()
-    .for_role(crate::package::AutomaticVolumeRole::Session);
-    let crate::store::InitialDatabaseKind::ObjectDb { schema, .. } = &declaration.databases[0].kind
-    else {
-        panic!()
-    };
-    services
-        .store
-        .create_database(
-            &access,
-            root,
-            "data",
-            crate::store::volume_index::EntryKind::ObjectDb { schema: schema.clone() },
-        )
-        .unwrap();
-    services
-        .store
-        .create_object_with_fields(
-            &access,
-            data(services, root),
-            TYPE,
-            &BTreeMap::from([
-                (TITLE, Some(vec![Value::Text("Initial".into())])),
-                (DONE, Some(vec![Value::Boolean(false)])),
-            ]),
-        )
-        .unwrap();
-    Ok(vec![Launch { title: "TODO".into(), root, app: playbit_api::native_app() }])
+    services.store.create_blob(&access, root, "note.txt", b"Initial").unwrap();
+    Ok(vec![Launch { title: "Shared Note".into(), root, app: playbit_api::native_app() }])
 }
 fn receive(output: &async_channel::Receiver<Output>) -> Output {
     // Test-only observation timeout; production waits on channel readiness.
@@ -106,29 +73,26 @@ fn initialized(output: &async_channel::Receiver<Output>) -> Handle {
     let Output::Opened { handle, .. } = receive(output) else { panic!("opened") };
     loop {
         let Output::Frame { result: Ok(Some(view)), .. } = receive(output) else { continue };
-        if format!("{view:?}").contains("Initial") {
+        if note_ready_to_save(&view) {
             return handle;
         }
     }
 }
+fn note_ready_to_save(view: &ViewNode) -> bool {
+    // The loaded note can already be visible during a follow-up refresh.
+    let ViewNode::Theme { child, .. } = view else { return false };
+    let ViewNode::Column(nodes) = child.as_ref() else { return false };
+    nodes
+        .iter()
+        .any(|node| matches!(node, ViewNode::TextField { id: 1, value, .. } if value == "Initial"))
+        && nodes.iter().any(|node| matches!(node, ViewNode::Button { id: 2, disabled: false, .. }))
+}
 fn submit(text: &str) -> Input {
     Input { kind: EventKind::Submit, target: 1, data: text.as_bytes().to_vec(), revision: Some(1) }
 }
-fn rows(path: &std::path::Path) -> usize {
+fn reopened_note(path: &std::path::Path) -> Vec<u8> {
     let services = Services::open(path, || {}).unwrap();
-    let root = services.store.volumes().unwrap()[0].id;
-    services
-        .store
-        .query_objects(
-            &Access::owner(services.store.account().id),
-            data(&services, root),
-            TYPE,
-            None,
-            64,
-        )
-        .unwrap()
-        .objects
-        .len()
+    note(&services, services.store.volumes().unwrap()[0].id)
 }
 #[test]
 #[cfg(feature = "process")]
@@ -143,11 +107,8 @@ fn service_guest_owner_delivers_completions_and_drains_without_an_engine_scene_e
     let (prepared, ready) = mpsc::sync_channel(1);
     let engine = std::thread::spawn(move || {
         let mut engine = Engine::open(&owner_profile).unwrap();
-        let root = crate::engine::tests::object_volume(
-            &engine.services.store,
-            "Guest worker fixture",
-            false,
-        );
+        let root =
+            crate::engine::tests::kv_volume(&engine.services.store, "Guest worker fixture", false);
         let wasm = wat::parse_str(
             r#"(module
             (import "playbit" "pb_syscall" (func $sys (param i32 i64 i64 i64 i64 i64 i64)
@@ -155,7 +116,7 @@ fn service_guest_owner_delivers_completions_and_drains_without_an_engine_scene_e
             (memory (export "memory") 1)
             (global $began (mut i32) (i32.const 0))
             (global $pending (mut i64) (i64.const 0))
-            (data (i32.const 528) "\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05")
+            (data (i32.const 528) "data")
             (data (i32.const 4096) "completed")
             (func (export "pb_main")
                 (i32.store (i32.const 1024) (i32.const 24))
@@ -183,18 +144,14 @@ fn service_guest_owner_delivers_completions_and_drains_without_an_engine_scene_e
                         (i64.const 0)) (i64.const 0)) (then unreachable))
                     (if (i32.eqz (i32.and (i32.load (i32.const 1588)) (i32.const 1)))
                         (then unreachable))
-                    (i32.store (i32.const 512) (i32.const 32))
-                    (i64.store (i32.const 520) (i64.load (i32.const 1544)))
-                    (global.set $pending (call $sys (i32.const 258) (i64.const 512)
-                        (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const
+                    (global.set $pending (call $sys (i32.const 262) (i64.load (i32.const 1544))
+                    (i64.const 528) (i64.const 4) (i64.const 0) (i64.const 0) (i64.const
                             0)))
                     (if (i64.le_s (global.get $pending) (i64.const 0)) (then unreachable))
                     (global.set $began (i32.const 1))
                     return))
-                (i32.store (i32.const 256) (i32.const 52))
-                (i32.store (i32.const 276) (i32.const 48))
-                (i32.store (i32.const 292) (i32.const 56))
-                (if (i64.eq (call $sys (i32.const 259) (global.get $pending) (i64.const 256)
+                (i32.store (i32.const 256) (i32.const 32))
+                (if (i64.eq (call $sys (i32.const 263) (global.get $pending) (i64.const 256)
                     (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)) (i64.const 0))
                     (then
                     (drop (call $sys (i32.const 2) (i64.const 4096) (i64.const 9) (i64.const
@@ -243,10 +200,11 @@ fn service_guest_owner_delivers_completions_and_drains_without_an_engine_scene_e
     .unwrap() else {
         panic!()
     };
-    let mut worker = Worker::start_guest(profile, PathBuf::from("/nonexistent"), None, move || {
-        Ok(Some(instance))
-    })
-    .unwrap();
+    let mut worker =
+        Worker::start_guest(profile, PathBuf::from("/nonexistent"), None, None, move || {
+            Ok(Some(instance))
+        })
+        .unwrap();
     let output = worker.output();
     let completion = worker.completion();
     let Output::Opened { handle, title, .. } = receive(&output) else { panic!() };
@@ -418,6 +376,138 @@ fn missing_engine_endpoint_preserves_the_classified_event_stream_end() {
 
 #[test]
 #[cfg(feature = "process")]
+fn private_worker_reclassifies_a_stale_syscall_and_retires_after_lease_loss() {
+    use crate::engine::{
+        Engine, Request, admission::AdmissionQueue, incognito::Selection, ipc, reply::Reply,
+        service_events::StopReason, session_instance::Context,
+    };
+    use crate::runtime::host::{DataCall, DataOperation, DataResult};
+    use crate::store::{
+        PersonalVolumeGrant,
+        volume_index::{EntryAddress, EntryKind},
+    };
+    use std::os::unix::net::UnixStream;
+
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().to_owned();
+    let mut engine = Engine::open(&profile).unwrap();
+    let store = engine.services.store.clone();
+    let sign = |package| crate::package::signature::testing::signed(&store, package).unwrap();
+    let initial = sign(crate::engine::tests::button_package());
+    let replacement = sign(crate::engine::tests::counted_button_package(false));
+    let selected = replacement.id().unwrap();
+    let bundle = directory.path().join("original.pbapp");
+    let updated = directory.path().join("changed.pbapp");
+    std::fs::write(&bundle, initial.to_bytes().unwrap()).unwrap();
+    std::fs::write(&updated, replacement.to_bytes().unwrap()).unwrap();
+    let volume = store.create_volume("Personal", false).unwrap().id;
+    let owner = Access::owner(store.account().id);
+    let entry = store.create_database(&owner, volume, "notes", EntryKind::KvDb {}).unwrap().id;
+    let address = EntryAddress { volume, entry };
+    store.kv_put(&owner, address, b"k", b"source").unwrap();
+    let socket = profile.join(crate::paths::ENGINE_SOCKET);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut queue = AdmissionQueue::new(listener, &engine).unwrap();
+    let test = std::thread::spawn(move || {
+        let mut lease = UnixStream::connect(socket).unwrap();
+        let launch = Request::StartIncognito {
+            selector: Box::new(Selection::Bundle(bundle)),
+            root: None,
+            user: None,
+            grants: vec![PersonalVolumeGrant { volume, write: true }],
+        };
+        ipc::write(&mut lease, &ipc::codec::encode(&launch, 4096).unwrap()).unwrap();
+        let (id, path) = loop {
+            let bytes = ipc::read(&mut lease).unwrap();
+            match ipc::Response::new(bytes).unwrap().into_owned().unwrap() {
+                Reply::IncognitoProgress { .. } => {}
+                Reply::IncognitoReady { instance, path, .. } => break (instance.id, path),
+                other => panic!("unexpected run event {other:?}"),
+            }
+        };
+        let call = |request| ipc::call_archive(&profile, &request).unwrap().into_owned().unwrap();
+        let Reply::InstanceAdmission(prior) = call(Request::InstanceClaim { instance: id }) else {
+            panic!("expected a private owner")
+        };
+        let syscall = |context: Context, op, mutation, operation| {
+            let data = DataCall { volume: *volume.as_bytes(), operation };
+            let Reply::Syscall(out) = call(Request::Syscall {
+                context: context.into(),
+                operation: op,
+                mutation,
+                call: Box::new(data.clone()),
+            }) else {
+                panic!("expected a syscall reply")
+            };
+            out.take(context, op, mutation, &data)
+        };
+        let put = DataOperation::KvPut {
+            entry_id: *entry.as_bytes(),
+            key: b"k".to_vec(),
+            value: b"private".to_vec(),
+        };
+        let read = || DataOperation::KvRead {
+            entry_id: *entry.as_bytes(),
+            key: b"k".to_vec(),
+            offset: 0,
+            limit: 16,
+            root: None,
+        };
+        assert_eq!(syscall(prior.context, 1, 1, put), Ok(DataResult::KvWritten));
+        assert!(matches!(
+            call(Request::UpdateIncognito { instance: id, bundle: updated }),
+            Reply::Developer(_)
+        ));
+        assert_eq!(
+            syscall(prior.context, 2, 0, read()),
+            Err(playbit_api::abi::syscall::Error::StaleHandle)
+        );
+
+        // The syscall stopped the old guest before an ordered build-change event.
+        let (wake, wakes) = mpsc::sync_channel(1);
+        let (send, output) = async_channel::bounded(4);
+        let stop = AtomicBool::new(false);
+        let mut recovery = GuestRecovery {
+            profile: &profile,
+            private_path: Some(&path),
+            engine: std::path::Path::new("/nonexistent"),
+            child: None,
+            wake: &wake,
+            receive: &wakes,
+            output: &send,
+            stop: &stop,
+            backoff: Default::default(),
+            fuel_limit: None,
+        };
+        let stale = Some(StopReason::ContextUnavailable);
+        let guest =
+            recovery.recover(&prior, "stale syscall".into(), Some(1), stale).unwrap().unwrap();
+        let fresh = guest.admission().clone();
+        assert_eq!(fresh.instance.build, selected);
+        assert!(fresh.context.owner_generation > prior.context.owner_generation);
+        assert!(
+            matches!(syscall(fresh.context, 1, 0, read()), Ok(DataResult::KvRead(chunk)) if chunk.bytes == b"private")
+        );
+        assert!(matches!(output.try_recv(), Ok(Output::Recovering { .. })));
+        drop(guest);
+        drop(lease);
+        while !matches!(call(Request::IncognitoInstance { instance: id }), Reply::IncognitoEnded) {
+            std::thread::yield_now();
+        }
+        assert!(recovery.reconstruct(&fresh, "lease ended".into(), 2, stale).unwrap().is_none());
+        assert!(matches!(output.try_recv(), Ok(Output::Closed(2))));
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !test.is_finished() {
+        assert!(Instant::now() < deadline, "private worker recovery completed");
+        queue.run_until(&mut engine, Some(Instant::now() + Duration::from_millis(20))).unwrap();
+    }
+    test.join().unwrap();
+    assert_eq!(store.kv_read(&owner, address, b"k", 0, 16, None).unwrap().bytes, b"source");
+}
+
+#[test]
+#[cfg(feature = "process")]
 fn quit_after_guest_reconstruction_checks_the_new_event_stream() {
     use crate::engine::{Engine, admission::AdmissionQueue, gui_guest};
     for disconnect in [false, true] {
@@ -442,6 +532,7 @@ fn quit_after_guest_reconstruction_checks_the_new_event_stream() {
         let (send, output) = async_channel::bounded(1);
         let quit = AtomicBool::new(false);
         let mut recovery = GuestRecovery {
+            private_path: None,
             profile: directory.path(),
             engine: std::path::Path::new("/nonexistent"),
             child: None,
@@ -607,7 +698,7 @@ fn established_engine_disconnect_closes_the_guest_and_revocation_retires_its_con
             let result = own_guest(
                 profile,
                 (PathBuf::from("/nonexistent"), None),
-                GuestLaunch { instance, fuel_limit: None },
+                GuestLaunch { instance, fuel_limit: None, private_path: None },
                 wake,
                 receive_wake,
                 &send,
@@ -683,165 +774,44 @@ fn established_engine_disconnect_closes_the_guest_and_revocation_retires_its_con
 }
 
 #[test]
-fn submit_during_a_refresh_starts_its_mutation_before_deactivation() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = Services::open(directory.path(), || {}).unwrap();
-    let launch = prepare(&services).unwrap().remove(0);
-    let mut apps = Apps::new(Arc::new(|| {}));
-    let generation = unsafe { apps.attach(&services, launch.root, launch.app) }.unwrap();
-    apps.advance(generation, |_| {}).unwrap();
-    settle_native(&mut apps, generation); // Resolve the stable root entry first.
-    // Start a refresh, but do not deliver its completion. Submit must still
-    // begin its mutation while the query is outstanding.
-    let access = Access::owner(services.store.account().id);
-    let object = services
-        .store
-        .query_objects(&access, data(&services, launch.root), TYPE, None, 64)
-        .unwrap()
-        .objects[0]
-        .object_id;
-    services
-        .store
-        .edit_fields(
-            &access,
-            data(&services, launch.root),
-            object,
-            &BTreeMap::from([(TITLE, Some(vec![Value::Text("Refreshed".into())]))]),
-        )
-        .unwrap();
-    apps.advance(generation, |_| {}).unwrap();
-    let input = submit("Saved while loading");
-    apps.input(
-        generation,
-        Event { object_id: 0, kind: input.kind, target: input.target, data: input.data },
-    )
-    .unwrap();
-    apps.deactivate(generation).unwrap();
-    let mut logs = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while apps.drain_pending(generation).unwrap() {
-        assert!(Instant::now() < deadline);
-        if apps.step(generation, Instant::now()).unwrap().ready {
-            apps.advance(generation, |frame| logs.extend_from_slice(frame.logs())).unwrap();
-        } else {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-    assert_eq!(logs.iter().filter(|line| *line == "TODO added").count(), 1);
-    assert!(!logs.iter().any(|line| line.contains("Conflict")));
-    apps.detach(generation).unwrap();
-    drop(apps);
-    drop(services);
-    assert_eq!(rows(directory.path()), 2);
-}
-#[test]
-fn checkbox_during_a_refresh_keeps_its_known_edit_through_quit() {
-    for quit in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let services = Services::open(directory.path(), || {}).unwrap();
-        let launch = prepare(&services).unwrap().remove(0);
-        let access = Access::owner(services.store.account().id);
-        let mut apps = Apps::new(Arc::new(|| {}));
-        let generation = unsafe { apps.attach(&services, launch.root, launch.app) }.unwrap();
-        apps.advance(generation, |_| {}).unwrap();
-        settle_native(&mut apps, generation);
-        let object = services
-            .store
-            .query_objects(&access, data(&services, launch.root), TYPE, None, 64)
-            .unwrap()
-            .objects[0]
-            .object_id;
-        services
-            .store
-            .edit_fields(
-                &access,
-                data(&services, launch.root),
-                object,
-                &BTreeMap::from([(
-                    TITLE,
-                    Some(vec![Value::Text("Changed during refresh".into())]),
-                )]),
-            )
-            .unwrap();
-        // This turn starts the actual query but does not deliver its completion.
-        // Validate the click against the retained scene before deactivating.
-        let before = format!("{:?}", apps.scene(generation).unwrap());
-        apps.advance(generation, |_| {}).unwrap();
-        assert!(apps.drain_pending(generation).unwrap());
-        assert_eq!(format!("{:?}", apps.scene(generation).unwrap()), before);
-        apps.input(
-            generation,
-            Event { object_id: 0, kind: EventKind::Click, target: 100, data: vec![] },
-        )
-        .unwrap();
-        if quit {
-            apps.deactivate(generation).unwrap();
-        }
-        let mut logs = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while apps.drain_pending(generation).unwrap() {
-            assert!(Instant::now() < deadline);
-            if apps.step(generation, Instant::now()).unwrap().ready {
-                apps.advance(generation, |frame| logs.extend_from_slice(frame.logs())).unwrap();
-            } else {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        assert_eq!(logs.iter().filter(|line| *line == "TODO changed").count(), 1);
-        assert!(!logs.iter().any(|line| line.contains("Conflict")), "{logs:?}");
-        if !quit {
-            assert!(!logs.iter().any(|line| line.contains("Operation failed")), "{logs:?}");
-        }
-        let record =
-            services.store.read_object(&access, data(&services, launch.root), object).unwrap();
-        assert_eq!(record.fields[&DONE].values, Some(vec![Value::Boolean(true)]));
-        assert_eq!(
-            record.fields[&TITLE].values,
-            Some(vec![Value::Text("Changed during refresh".into())])
-        );
-        if !quit {
-            assert!(format!("{:?}", apps.scene(generation).unwrap()).contains("state: On"));
-            apps.deactivate(generation).unwrap();
-        }
-        apps.detach(generation).unwrap();
-        drop(apps);
-        drop(services);
-        let reopened = Services::open(directory.path(), || {}).unwrap();
-        let record =
-            reopened.store.read_object(&access, data(&reopened, launch.root), object).unwrap();
-        assert_eq!(record.fields[&DONE].values, Some(vec![Value::Boolean(true)]));
-    }
-}
-
-#[test]
 fn shutdown_drains_admitted_edits_even_with_full_ui_output() {
     // Stop reading UI output, enqueue edits, then join. Closing the output channel
     // must unblock the owner without dropping already admitted durable effects.
     let directory = tempfile::tempdir().unwrap();
-    let mut worker = unsafe { Worker::start(directory.path().into(), prepare) }.unwrap();
+    let mut worker =
+        unsafe { Worker::start_with_capacity(directory.path().into(), prepare, 1) }.unwrap();
     let output = worker.output();
     let handle = initialized(&output);
-    // Leave output undrained while accepted local typing precedes one save.
-    for index in 0..7 {
-        let mut input = submit(&format!("Queued {index}"));
-        input.kind = EventKind::TextChanged;
-        input.data = playbit_api::abi::text::TextInput::encode(
-            core::str::from_utf8(&input.data).expect("fixture text"),
-            &[],
-        )
-        .expect("fixture edit");
-        assert!(handle.send(input, None));
+    // The first receipt fills the channel. The second cannot be delivered until
+    // shutdown closes it, leaving Save in the input queue at the close barrier.
+    for (revision, draft) in [(1, "First draft"), (2, "Saved before Quit")] {
+        let edit = Input {
+            kind: EventKind::TextChanged,
+            target: 1,
+            revision: Some(revision),
+            data: playbit_api::abi::text::TextInput::encode(draft, &[]).unwrap(),
+        };
+        assert!(handle.send(edit, None));
     }
-    assert!(handle.send(submit("Saved before Quit"), None));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !output.is_full() {
+        assert!(Instant::now() < deadline, "input receipt must fill the output queue");
+        std::thread::yield_now();
+    }
+    let save = Input { kind: EventKind::Click, target: 2, data: vec![], revision: None };
+    assert!(handle.send(save, None));
+    assert!(!handle.inputs.is_empty(), "Save waits behind the blocked receipt");
+    let completion = worker.completion();
     worker.shutdown();
+    completion.recv_blocking().unwrap().unwrap();
     assert!(!handle.send(submit("After close"), None));
-    assert_eq!(rows(directory.path()), 2);
+    assert_eq!(reopened_note(directory.path()), b"Saved before Quit");
     assert!(!directory.path().join(crate::paths::ENGINE_SOCKET).exists());
     worker.shutdown(); // Idempotent; no second callback or join.
 }
 #[test]
 fn rejected_close_drains_another_windows_accepted_edit_before_returning_failure() {
-    // Drive two actual TODO instances after queuing their input. The rejected
+    // Drive two actual Shared Note instances after queuing their input. The rejected
     // close occurs while the sibling save is still behind its typing event.
     let directory = tempfile::tempdir().unwrap();
     let services = Services::open(directory.path(), || {}).unwrap();
@@ -889,7 +859,7 @@ fn rejected_close_drains_another_windows_accepted_edit_before_returning_failure(
     assert!(!sibling.send(submit("After fatal close"), None));
     drop(apps);
     drop(services);
-    assert_eq!(rows(directory.path()), 2);
+    assert_eq!(reopened_note(directory.path()), b"Saved by sibling");
 }
 
 #[test]
@@ -918,7 +888,7 @@ fn window_close_rejects_new_input_and_confirms_after_durable_drain() {
         }
     }
     worker.shutdown();
-    assert_eq!(rows(directory.path()), 2);
+    assert_eq!(reopened_note(directory.path()), b"Before window close");
 }
 #[test]
 fn admission_is_bounded_and_close_keeps_the_accepted_queue() {
@@ -1002,13 +972,12 @@ fn display_callback_after_owner_retirement_does_not_report_a_failed_action() {
 
 #[test]
 fn display_input_waits_until_previous_input_response_is_adopted() {
-    // The real native worker completes a TODO edit. Keeping that response on
+    // The real native worker completes a Shared Note edit. Keeping that response on
     // the GUI side must still prevent an obsolete frame from entering the queue.
     let directory = tempfile::tempdir().unwrap();
     let mut worker = unsafe { Worker::start(directory.path().into(), prepare) }.unwrap();
     let output = worker.output();
-    // Opened precedes the named-entry resolution and initial query. Input
-    // must target the actual initialized TODO scene, as the GUI does.
+    // Wait for the initial file read before editing the displayed note.
     let handle = initialized(&output);
     let frame = || Input {
         kind: EventKind::Frame,
@@ -1030,7 +999,13 @@ fn display_input_waits_until_previous_input_response_is_adopted() {
         .to_vec(),
         revision: None,
     };
-    assert!(handle.send(submit("Updated"), None));
+    let edit = Input {
+        kind: EventKind::TextChanged,
+        target: 1,
+        data: playbit_api::abi::text::TextInput::encode("Updated note", &[]).unwrap(),
+        revision: Some(1),
+    };
+    assert!(handle.send(edit, None));
     assert!(!handle.send(frame(), None), "no frame queued behind ordinary input");
     for _ in 0..MAX_INPUTS * 2 {
         assert!(
@@ -1048,8 +1023,9 @@ fn display_input_waits_until_previous_input_response_is_adopted() {
                 _ => panic!("unexpected native output"),
             }
         })
-        .expect("submission response");
-    assert!(matches!(&response, Output::Frame { result: Ok(_), .. }));
+        .expect("edit response");
+    assert!(matches!(&response, Output::Frame { result: Ok(Some(view)), .. }
+        if format!("{view:?}").contains("Updated note")));
     assert!(handle.input_pending(), "queue drain is not GUI acknowledgment");
     assert!(!handle.send(frame(), None));
     assert!(!handle.send_scene_input(surface()));
@@ -1057,7 +1033,6 @@ fn display_input_waits_until_previous_input_response_is_adopted() {
     assert!(!handle.input_pending());
     assert!(handle.send_scene_input(surface()), "layout can retry after GUI adoption");
     worker.shutdown();
-    assert_eq!(rows(directory.path()), 2);
 }
 
 #[test]
@@ -1123,7 +1098,7 @@ fn a_missing_owner_scene_keeps_its_menu_input_for_normal_error_handling() {
 #[test]
 fn failed_input_invalidates_already_queued_effects_without_replay() {
     // Force an invalid input before a queued submission. It must invalidate that
-    // submission's epoch; only a later explicit action may create the object.
+    // submission's epoch; only a later explicit action may save the note.
     let directory = tempfile::tempdir().unwrap();
     let services = Services::open(directory.path(), || {}).unwrap();
     let launches = prepare(&services).unwrap();
@@ -1151,16 +1126,7 @@ fn failed_input_invalidates_already_queued_effects_without_replay() {
         assert!(matches!(receive.try_recv().unwrap(), Output::Frame { result: Err(_), .. }));
     }
     let root = services.store.volumes().unwrap()[0].id;
-    let access = Access::owner(services.store.account().id);
-    assert_eq!(
-        services
-            .store
-            .query_objects(&access, data(&services, root), TYPE, None, 64)
-            .unwrap()
-            .objects
-            .len(),
-        1
-    );
+    assert_eq!(note(&services, root), b"Initial");
     advance(
         &mut apps,
         slot,
@@ -1175,15 +1141,7 @@ fn failed_input_invalidates_already_queued_effects_without_replay() {
     );
     assert!(matches!(receive.try_recv().unwrap(), Output::Frame { result: Ok(_), .. }));
     settle_native(&mut apps, slot.handle.generation);
-    assert_eq!(
-        services
-            .store
-            .query_objects(&access, data(&services, root), TYPE, None, 64)
-            .unwrap()
-            .objects
-            .len(),
-        2
-    );
+    assert_eq!(note(&services, root), b"Explicit retry");
     // Closing also drains an obsolete menu choice queued before that failure.
     // Its admission credit is released even though no window takes a receipt.
     let count = slot.handle.pending.clone();
@@ -1217,7 +1175,7 @@ fn connected_owner_preserves_local_input_and_shutdown_when_ap_is_unavailable() {
             let launch = prepare(services)?.remove(0);
             let package = crate::package::Package::new(
                 "test".into(),
-                "Connected TODO".into(),
+                "Connected Shared Note".into(),
                 b"\0asm\x01\0\0\0".to_vec(),
                 BTreeMap::new(),
             )
@@ -1238,11 +1196,7 @@ fn connected_owner_preserves_local_input_and_shutdown_when_ap_is_unavailable() {
     loop {
         match receive(&output) {
             Output::Connection(status) if status.message != "Connecting…" => saw_error = true,
-            Output::Frame { result: Ok(Some(view)), .. }
-                if format!("{view:?}").contains("Initial") =>
-            {
-                break;
-            }
+            Output::Frame { result: Ok(Some(view)), .. } if note_ready_to_save(&view) => break,
             Output::Frame { result, .. } => assert!(result.is_ok()),
             Output::Connection(_) => {}
             _ => panic!("unexpected setup output"),
@@ -1269,21 +1223,7 @@ fn connected_owner_preserves_local_input_and_shutdown_when_ap_is_unavailable() {
     worker.shutdown();
     let services = Services::open(directory.path(), || {}).unwrap();
     let session = services.store.sessions().unwrap().remove(0);
-    assert_eq!(
-        services
-            .store
-            .query_objects(
-                &Access::owner(services.store.account().id),
-                data(&services, session.root_volume),
-                TYPE,
-                None,
-                64,
-            )
-            .unwrap()
-            .objects
-            .len(),
-        2
-    );
+    assert_eq!(note(&services, session.root_volume), b"Offline native edit");
     assert!(!directory.path().join(crate::paths::ENGINE_SOCKET).exists());
 }
 
@@ -1576,7 +1516,7 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
     };
     handle.update_tool_canvas_offsets([(7, [18., 24.])]);
     let (outputs, lifecycle) = async_channel::bounded(1);
-    let server = Server::start(directory.path(), id, outputs).unwrap();
+    let server = Server::start(directory.path(), id, outputs, false).unwrap();
     let publisher = server.publisher();
     let (peer, _other_peer) = UnixStream::pair().unwrap();
     let identity = crate::engine::process_owner::Owner::capture(&peer).unwrap().identity;
@@ -1991,10 +1931,11 @@ fn guest_startup_quit_during_engine_probe_skips_instance_admission() {
     let paths = crate::paths::Paths::for_profile(&profile).unwrap();
     std::fs::create_dir_all(paths.launch_lock.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(profile.join(crate::paths::ENGINE_SOCKET)).unwrap();
-    let mut worker = Worker::start_guest(profile, PathBuf::from("/nonexistent"), None, || {
-        panic!("Quit during the engine probe must precede session resolution")
-    })
-    .unwrap();
+    let mut worker =
+        Worker::start_guest(profile, PathBuf::from("/nonexistent"), None, None, || {
+            panic!("Quit during the engine probe must precede session resolution")
+        })
+        .unwrap();
     let (mut connection, _) = listener.accept().unwrap();
     ipc::read(&mut connection).unwrap();
     worker.request_stop();
@@ -2042,7 +1983,7 @@ fn portable_replacement_opens_the_choice_and_resumes_confirmed_retry() {
     let profile = directory.path().canonicalize().unwrap();
     let incoming = Id::from_bytes(identity.account_id().unwrap());
     let initializers = crate::package::VolumeInitializers::from_json(include_bytes!(
-        "../../../../../guests/todo/playbit-volumes.json"
+        "../../../../../guests/shared-note/playbit-volumes.json"
     ))
     .unwrap();
     let package = crate::package::Package::create(
@@ -2233,7 +2174,7 @@ fn owner_teardown_drains_data_through_a_late_context_stop_and_uncertain_reply() 
         service_call::Outcome, service_events::StopReason, session_instance::Context,
     };
     use crate::runtime::{
-        host::{DataCall, DataOperation, DataResult, FieldChange, Value as HostValue},
+        host::{DataCall, DataOperation, DataResult},
         syscall::{Host, HostError, HostResult},
     };
     use std::os::unix::net::UnixStream;
@@ -2366,7 +2307,7 @@ fn owner_teardown_drains_data_through_a_late_context_stop_and_uncertain_reply() 
             if uncertain {
                 drop(stream);
             } else {
-                reply(stream, request, Ok(DataResult::Edited));
+                reply(stream, request, Ok(DataResult::KvWritten));
             }
             (listener, events)
         });
@@ -2375,7 +2316,7 @@ fn owner_teardown_drains_data_through_a_late_context_stop_and_uncertain_reply() 
                 9,
                 Arc::new(DataCall {
                     volume: [4; 16],
-                    operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+                    operation: DataOperation::ResolveEntry { name: "data".into() },
                 }),
             )
             .unwrap();
@@ -2384,13 +2325,10 @@ fn owner_teardown_drains_data_through_a_late_context_stop_and_uncertain_reply() 
                 9,
                 Arc::new(DataCall {
                     volume: [4; 16],
-                    operation: DataOperation::Edit {
+                    operation: DataOperation::KvPut {
                         entry_id: [5; 15],
-                        object_id: [5; 16],
-                        fields: vec![FieldChange {
-                            field_id: [6; 16],
-                            values: Some(vec![HostValue::Boolean(true)]),
-                        }],
+                        key: b"key".to_vec(),
+                        value: vec![1],
                     },
                 }),
             )

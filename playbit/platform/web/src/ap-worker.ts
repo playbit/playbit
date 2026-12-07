@@ -1,3 +1,4 @@
+import { BloblogPublisher } from './bloblog-upload.ts';
 import { ApConnection } from "./ap-connection.ts";
 import { observeStorageFormat, requireStorageFormat, finishWebStorageReset } from './storage-format.ts';
 import { workerChannel } from './release-channel.ts';
@@ -27,7 +28,8 @@ declare const self: SharedWorkerGlobalScope;
 
 const selectedChannel = workerChannel(self.location.href);
 let connection = new ApConnection(selectedChannel);
-observeStorageFormat(() => { connection.transport?.close(); connection.disconnected(connection.transport); });
+let bloblogs = new BloblogPublisher(selectedChannel, connection);
+observeStorageFormat(() => { void bloblogs.stop(); connection.transport?.close(); connection.disconnected(connection.transport); });
 let accountNotices = new AccountNotices();
 let resetCode: string | undefined;
 let resetting: Promise<void> | null | undefined, resetError: string | null | undefined, completedReset: string | null | undefined, generation = 0;
@@ -35,11 +37,12 @@ async function resetAccount(args: ResetAccountArgs): Promise<void> {
     if (resetting) { await resetting.catch(() => {}); return; }
     if (args.token === completedReset) return;
     const previous = connection;
+    const stopped = bloblogs.stop();
     previous.transport?.close(); previous.disconnected(previous.transport);
     // A resumed reset has no tab; resetWebAccount reads it only when !resume.
-    resetting = resetWebAccount(args as ResetRequest, () => Promise.allSettled([...inFlight]), globalThis, async () => {
+    resetting = resetWebAccount(args as ResetRequest, () => Promise.allSettled([stopped, ...inFlight]), globalThis, async () => {
         await finishWebStorageReset();
-        connection = new ApConnection(selectedChannel); accountNotices = new AccountNotices();
+        connection = new ApConnection(selectedChannel); bloblogs = new BloblogPublisher(selectedChannel, connection); accountNotices = new AccountNotices();
         completedReset = args.token; resetError = null; resetCode = undefined; generation++;
     });
     try {
@@ -169,6 +172,7 @@ self.onconnect = ({ ports: [port] }) => {
                 error: String((error as Errorish)?.message ?? error), code: (error as Errorish)?.code, serviceCode: (error as Errorish)?.serviceCode,
                 stack: error instanceof Error ? error.stack?.slice(0, MAX_ERROR_STACK) : undefined });
         } finally {
+            if (method === 'connect' || method === 'finishCode' || method === 'signInWithKey') bloblogs.wake();
             if (advisory) advisoryInFlight.delete(advisory);
             inFlight.delete(task); finished();
         }

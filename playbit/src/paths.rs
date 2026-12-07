@@ -4,12 +4,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "process")]
+#[doc(hidden)]
+pub mod app_source;
+
 pub const PROFILE_NAME: &str = "playbit.engine";
 
 pub const PROFILE_DB: &str = "profile.kvdb";
 pub const ACCOUNT_DB: &str = "account.kvdb";
 pub const VOLUMES: &str = "volumes";
 pub const STAGING: &str = "staging";
+/// Each run's private profile uses its session-instance ID as the directory name.
+pub const INCOGNITO_RUNS: &str = "staging/incognito";
 pub const BLOBS: &str = "blobs";
 pub const BUILDS: &str = "builds";
 pub const RECEIVED: &str = "received";

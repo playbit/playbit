@@ -5,12 +5,9 @@
 #![allow(clippy::unwrap_used, reason = "Operator fixtures assert successful operations.")]
 use playbit::store::{
     Access, DatabaseId, DatabasePolicy, EntryId, Id, LocalStore,
-    object_contract::{
-        FieldDeclaration, Permission, Principal, Schema, TypeDeclaration, ValueType,
-    },
+    object_contract::{Permission, Principal},
     volume_index::{self, DatabaseProtocol, EntryAddress, EntryInfo, EntryKind},
 };
-use std::collections::BTreeMap;
 use std::{
     sync::{
         Arc, Barrier,
@@ -26,7 +23,6 @@ enum Admission {
     Policy,
     Catalog,
     Summary,
-    InitialSummary,
 }
 struct Row {
     id: EntryId,
@@ -197,44 +193,6 @@ fn cohort(entries: usize, name_bytes: usize, writers: usize, bulk: bool, samples
         );
     }
 }
-fn admission_schema(store: &LocalStore, access: &Access, volume: Id) -> EntryAddress {
-    let type_id = Id::from_bytes([0x80; 16]);
-    let declaration = |fields| Schema {
-        types: BTreeMap::from([(
-            type_id,
-            TypeDeclaration { name: "Row".into(), deprecated: false, fields },
-        )]),
-    };
-    let entry = store
-        .create_database(
-            access,
-            volume,
-            "large-schema",
-            EntryKind::ObjectDb { schema: declaration(BTreeMap::new()) },
-        )
-        .unwrap();
-    let address = EntryAddress { volume, entry: entry.id };
-    for batch in 0..32u64 {
-        let fields = (batch * 32..(batch + 1) * 32)
-            .map(|number| {
-                let mut bytes = [0; 16];
-                bytes[8..].copy_from_slice(&(number + 1).to_be_bytes());
-                (
-                    Id::from_bytes(bytes),
-                    FieldDeclaration {
-                        name: format!("f{number}"),
-                        value_type: ValueType::Text,
-                        repeated: false,
-                        deprecated: false,
-                    },
-                )
-            })
-            .collect();
-        store.establish_schema(access, address, &declaration(fields)).unwrap();
-    }
-    assert_eq!(store.schema(access, address).unwrap().types[&type_id].fields.len(), 1024);
-    address
-}
 
 fn catalog_scan(store: &LocalStore, volume: Id) {
     let mut after = None;
@@ -246,72 +204,6 @@ fn catalog_scan(store: &LocalStore, volume: Id) {
         after = Some(next);
     }
     assert_eq!(count, 1003); // Two reserved controls and 1,001 named databases.
-}
-
-fn seed_initial_schemas(store: &LocalStore, volume: Id) -> EntryAddress {
-    let declaration = Schema {
-        types: BTreeMap::from([(
-            Id::from_bytes([0x80; 16]),
-            TypeDeclaration {
-                name: "Row".into(),
-                deprecated: false,
-                fields: (0..160_u64)
-                    .map(|number| {
-                        let mut bytes = [0; 16];
-                        bytes[8..].copy_from_slice(&(number + 1).to_be_bytes());
-                        let mut name = format!("f{number}");
-                        name.extend(std::iter::repeat_n('x', 255 - name.len()));
-                        (
-                            Id::from_bytes(bytes),
-                            FieldDeclaration {
-                                name,
-                                value_type: ValueType::Text,
-                                repeated: false,
-                                deprecated: false,
-                            },
-                        )
-                    })
-                    .collect(),
-            },
-        )]),
-    };
-    let first = EntryId::from_bytes([0x40; 15]).unwrap();
-    store
-        .with_replica(volume, DatabaseId::Index, |index| {
-            for number in 0..64_u64 {
-                let mut bytes = *first.as_bytes();
-                bytes[7..].copy_from_slice(&number.to_be_bytes());
-                let id = EntryId::from_bytes(bytes)?;
-                let mut tx = index.begin_write(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs(),
-                )?;
-                volume_index::create(
-                    &mut tx,
-                    id,
-                    &EntryInfo {
-                        namespace: Default::default(),
-                        origin: playbit::store::volume_index::namespace::Origin {
-                            installation: playbit::store::Id::from_bytes([42; 16]),
-                            label: None,
-                        },
-                        initial_permissions: playbit::store::object_contract::EntryAcl::Inherit,
-                        created_revision: EntryId::generate()?,
-                        name: format!("initial/{number:08}"),
-                        protocol: Some(DatabaseProtocol::Kvdb),
-                        kind: EntryKind::ObjectDb { schema: declaration.clone() },
-                    },
-                )?;
-                tx.commit()?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    let mut bytes = *first.as_bytes();
-    bytes[7..].fill(0);
-    EntryAddress { volume, entry: EntryId::from_bytes(bytes).unwrap() }
 }
 
 fn admission_samples(
@@ -326,16 +218,11 @@ fn admission_samples(
             let started = Instant::now();
             match mode {
                 Admission::Catalog => catalog_scan(store, volume),
-                Admission::Summary | Admission::InitialSummary => {
+                Admission::Summary => {
                     let page = store
                         .entries(&Access::owner(store.account().id), volume, Some(after), 64)
                         .unwrap();
-                    if mode == Admission::Summary {
-                        assert_eq!(page.entries.len(), 64);
-                    } else {
-                        assert!(!page.entries.is_empty() && page.entries.len() < 64);
-                        assert!(page.next.is_some());
-                    }
+                    assert_eq!(page.entries.len(), 64);
                     assert!(page.entries.iter().any(|entry| entry.id == address.entry));
                 }
                 Admission::Policy => store
@@ -357,12 +244,9 @@ fn admission_cohort(concurrent: bool, mode: Admission) {
     let access = Access::owner(store.account().id);
     let rows = rows(1000, 32);
     setup(&store, volume, &rows);
-    let address = admission_schema(&store, &access, volume);
-    let (address, after) = if mode == Admission::InitialSummary {
-        (seed_initial_schemas(&store, volume), rows[999].id)
-    } else {
-        (address, rows[936].id)
-    };
+    let entry = store.create_database(&access, volume, "settings", EntryKind::KvDb {}).unwrap();
+    let address = EntryAddress { volume, entry: entry.id };
+    let after = rows[936].id;
     let start = Barrier::new(1 + 2 * usize::from(concurrent));
     let stop = AtomicBool::new(false);
     let samples = std::thread::scope(|scope| {
@@ -407,10 +291,9 @@ fn admission_cohort(concurrent: bool, mode: Admission) {
         1 + 2 * usize::from(concurrent),
         concurrent,
         match mode {
-            Admission::Catalog => "catalog_scan_1001_databases_1024_fields",
-            Admission::Policy => "policy_admission_1024_fields",
-            Admission::Summary => "summary_64_rows_including_1024_fields",
-            Admission::InitialSummary => "summary_160_initial_fields_255_byte_names",
+            Admission::Catalog => "catalog_scan_1001_databases",
+            Admission::Policy => "policy_admission",
+            Admission::Summary => "summary_64_rows",
         },
         samples,
     );
@@ -434,11 +317,6 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--summaries") {
         admission_cohort(false, Admission::Summary);
         admission_cohort(true, Admission::Summary);
-        return;
-    }
-    if std::env::args().nth(1).as_deref() == Some("--initial-summaries") {
-        admission_cohort(false, Admission::InitialSummary);
-        admission_cohort(true, Admission::InitialSummary);
         return;
     }
     for (entries, name_bytes, writers, bulk) in [

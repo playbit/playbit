@@ -31,7 +31,7 @@ async function stop() {
     if (!chrome || chrome.exitCode !== null) return;
     const exited = once(chrome, 'exit'); await browser.call('Browser.close'); browser.close(); await exited;
 }
-async function open(app = 'todo', profile = 'volume-index-qualification') {
+async function open(app = 'note', profile = 'volume-index-qualification') {
     const { targetId } = await browser.call('Target.createTarget', { url: 'about:blank' });
     const target = (await (await fetch(`http://${debugging.host}/json/list`)).json()).find(item => item.id === targetId);
     const tab = await cdp(target.webSocketDebuggerUrl); await tab.call('Page.enable'); await tab.call('Runtime.enable');
@@ -45,25 +45,21 @@ async function open(app = 'todo', profile = 'volume-index-qualification') {
 async function screenshot(page, name) { const result = await page.tab.call('Page.captureScreenshot', { format: 'png' }); await writeFile(join(evidence, name), Buffer.from(result.data, 'base64')); }
 const opening = value => ({ identity: value.identity, timing: value.timing });
 try {
-    for (const filename of ['playbit.wasm', 'todo.pbapp', 'playbit.js', 'runtime-worker.js']) { const bytes = await readFile(resolve('target/web', filename)); report.artifacts[filename] = { bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }; }
+    for (const filename of ['playbit.wasm', 'shared-note.pbapp', 'playbit.js', 'runtime-worker.js']) { const bytes = await readFile(resolve('target/web', filename)); report.artifacts[filename] = { bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }; }
     await launch(); let page = await open(); report.initial = opening(page.opened);
-    await screenshot(page, 'todo-initial.png');
-    report.workloads = await page.evaluate(`(async () => {
-        await document.fonts.ready;
-        const reports = [];
-        for (const rows of [1, 32, 64]) {
-            while (document.querySelectorAll('.guest-check').length < rows) {
-                const count = document.querySelectorAll('.guest-check').length;
-                await window.playbit.input(3, 1, new TextEncoder().encode('Indexed task ' + count));
-                if (document.querySelectorAll('.guest-check').length !== count + 1) throw new Error('Named database insertion did not render');
-            }
-            const target = Number(document.querySelector('.guest-check input').dataset.control), samples = [];
-            for (let i = 0; i < 1000; i++) { const began = performance.now(); await window.playbit.input(2, target, new Uint8Array()); document.querySelector('main').getBoundingClientRect(); samples.push(performance.now() - began); }
-            samples.sort((a, b) => a - b); reports.push({ rows, count: samples.length, p50_ms: samples[499], p95_ms: samples[949], p99_ms: samples[989], max_ms: samples.at(-1) });
+    const note = 'Offline volume-index qualification';
+    const saved = `Array.from(document.querySelectorAll('main p')).some(node => node.textContent === ${JSON.stringify(note)})`;
+    async function waitFor(page, expression) {
+        for (let attempt = 0; attempt < 100; attempt++) {
+            if (await page.evaluate(expression)) return;
+            await delay(50);
         }
-        return reports;
-    })()`);
-    await screenshot(page, 'todo-64-rows.png');
+        throw new Error('Timed out waiting for Shared Note: ' + expression);
+    }
+    await waitFor(page, "Boolean(document.querySelector('main input[type=text]:enabled:not([readonly])'))");
+    await page.evaluate(`window.playbit.input(3, 1, new TextEncoder().encode(${JSON.stringify(note)}))`);
+    await waitFor(page, saved);
+    await screenshot(page, 'note-initial.png');
     report.recovery = await page.evaluate(`(async () => {
         const reports = [];
         for (const rows of [500, 10000]) {
@@ -90,30 +86,6 @@ try {
         }
         return reports;
     })()`);
-    const kart = await open('kart', 'volume-index-concurrent-kart');
-    await kart.evaluate(`(() => {
-        window.pbConcurrentStop = false; window.pbConcurrentFrames = 0;
-        window.pbConcurrent = (async () => {
-            const target = Number(document.querySelector('main canvas').dataset.control);
-            const frame = new Uint8Array(4); new DataView(frame.buffer).setUint32(0, 16667, true);
-            while (!window.pbConcurrentStop) {
-                await window.playbit.input(13, target, frame);
-                document.querySelector('main').getBoundingClientRect(); window.pbConcurrentFrames++;
-                await new Promise(resolve => setTimeout(resolve, 16));
-            }
-        })();
-    })()`);
-    const concurrent = await page.evaluate(`(async () => {
-        const target = Number(document.querySelector('.guest-check input').dataset.control), samples = [];
-        for (let i = 0; i < 1000; i++) { const began = performance.now(); await window.playbit.input(2, target, new Uint8Array()); document.querySelector('main').getBoundingClientRect(); samples.push(performance.now() - began); }
-        samples.sort((a, b) => a - b);
-        return { rows: 64, count: samples.length, p50_ms: samples[499], p95_ms: samples[949], p99_ms: samples[989], max_ms: samples.at(-1) };
-    })()`);
-    await kart.evaluate('window.pbConcurrentStop = true; window.pbConcurrent');
-    concurrent.kartFrames = await kart.evaluate('window.pbConcurrentFrames');
-    assert(concurrent.kartFrames > 0, 'Concurrent app executed frames during the input cohort');
-    report.concurrent = { ...concurrent, workload: 'Independent packaged Micro Kart worker at nominal 60 Hz, including DOM/layout; web browser background timer throttling disabled' };
-    await screenshot(kart, 'concurrent-micro-kart.png'); await kart.evaluate('window.playbit.close()'); kart.tab.close();
     report.files = await page.evaluate(`(async () => {
         const root = await navigator.storage.getDirectory(), directory = await root.getDirectoryHandle('playbit-volume-index-qualification'), names = [];
         for await (const [name, entry] of directory.entries()) {
@@ -122,12 +94,12 @@ try {
         }
         return names;
     })()`);
-    assert(report.files.some(name => /^[0-9a-f]{32}-[0-9a-f]{32}\/[0-9a-f]{30}\.kvdb$/.test(name)), 'Generation directories contain stable named entry identities');
+    assert(report.files.some(name => name.endsWith('/index.kvdb')), 'The volume index is durable');
     await page.evaluate('window.playbit.close()'); page.tab.close(); await stop();
     await launch(); page = await open(); report.reopened = opening(page.opened);
     assert.deepEqual(page.opened.identity, report.initial.identity);
-    assert.equal(await page.evaluate("document.querySelectorAll('.guest-check').length"), 64);
-    await screenshot(page, 'todo-reopened.png'); await page.evaluate('window.playbit.close()'); page.tab.close();
+    await waitFor(page, saved);
+    await screenshot(page, 'note-reopened.png'); await page.evaluate('window.playbit.close()'); page.tab.close();
     report.status = 'passed';
 } catch (error) { report.status = 'failed'; report.error = String(error.stack ?? error); process.exitCode = 1; }
 finally { await stop().catch(() => chrome?.kill()); await writeFile(join(evidence, 'result.json'), JSON.stringify(report, null, 4)); console.log(JSON.stringify(report, null, 4)); }

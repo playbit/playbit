@@ -15,7 +15,6 @@ web=playbit/platform/web
 # declares only rlib so desktop builds do not link it.
 sh scripts/prepare-apps.sh
 cargo rustc --locked "$@" --target wasm32-unknown-unknown -p playbit --lib --crate-type cdylib --no-default-features
-cargo rustc --locked "$@" --target wasm32-unknown-unknown -p todo --lib --crate-type cdylib
 cargo build --locked "$@" --target wasm32-unknown-unknown -p micro-kart -p shared-note
 cargo build --locked -p playbit --bin pb --bin playbit-engine --bin playbit-mcp --no-default-features --features process
 
@@ -31,7 +30,7 @@ if [ "$profile" = debug ]; then
 fi
 
 pb_packager="$repo/target/debug/pb"
-for project in todo micro-kart shared-note; do
+for project in micro-kart shared-note; do
     (cd "guests/$project" && "$pb_packager" bundle "$@")
 done
 output="$repo/target/web"
@@ -52,7 +51,6 @@ cp "$web/controls.css" "$web/index.html" "$web/invitation/invitation.css" "$web"
 cp playbit/src/channels.json "$output/"
 cp playbit/assets/InterVariable.ttf playbit/assets/check-*.svg "$output/"
 cp "target/wasm32-unknown-unknown/$profile/playbit.wasm" "$output/"
-cp "target/$profile/TODO.pbapp" "$output/todo.pbapp"
 cp "target/$profile/Micro Kart.pbapp" "$output/micro-kart.pbapp"
 cp "target/$profile/Shared Note.pbapp" "$output/shared-note.pbapp"
 python3 "$web/example-publisher.py" "$repo/target/debug/playbit-mcp" "$output"

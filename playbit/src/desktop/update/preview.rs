@@ -14,6 +14,7 @@ pub(in crate::desktop) fn setup(host: gpui::WeakEntity<crate::desktop::Shell>, c
         reopen: false,
         quitting: false,
         dialog: None,
+        notice_visible: false,
         choices,
     });
     cx.observe_global::<Updates>(move |cx| {

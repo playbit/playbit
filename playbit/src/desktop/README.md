@@ -5,8 +5,8 @@ The sessions/data shell presents retained sessions managed by the public local
 local app process. Each app owns its guest execution, renderer, private editor,
 logs, recovery and finite Quit; the shared engine owns authoritative storage,
 account services and replication. Library navigation does not quit an app.
-Text input reuses the native GPUI text adapter. TODO uses native text and checkbox
-controls; games use the portable canvas.
+Text input reuses the native GPUI text adapter. Little List uses native text and
+checkbox controls. Micro Kart uses the portable canvas.
 
 Each view keeps its presentation and UI behavior together:
 
@@ -54,24 +54,12 @@ not acknowledge saving. Closing before acknowledgment retains the same key for
 the next visit; an existing recovery backup is preserved. Preparation failures
 offer an explicit retry while local apps remain usable.
 
-For packaged engine/TODO measurements, run from the repository root:
-
-```sh
-python3 scripts/benchmark-local.py --app target/release/Playbit.app \
-    --rows 32 --sessions 4 --samples 1000 --idle-seconds 300 --trace
-```
-
-The benchmark creates an isolated temporary profile, denies outbound IP traffic,
-observes five minutes of idle operation, then toggles real TODO checkboxes through
-IPC. It retains raw measurements outside the repository and verifies the observed
-committed scene against stored data. Input ACK is a separate interval; scenes
-stay in the GUI process. Idle evidence includes CPU/I/O/wakeup deltas,
-RSS snapshots and trace coverage; allocation counts and continuous peak RSS are
-not measured. Short idle intervals are useful smoke tests but do not qualify the
-five-minute CPU budget. Repeat without `--trace` to compare instrumentation cost.
-These measurements exclude physical input/display and connected AP traffic.
-Scene observations include helper/decode overhead; engine resource snapshots
-do not establish GUI peak RSS or cross-process commit correlation.
+The [local IPC driver](../../benchmarks/local-ipc-driver.rs) measures input in
+a running app instance. For Little List, use an isolated profile with a 1-, 32- or
+64-row list. The driver sends each checkbox click once and records both its
+acknowledgment and the first observed scene containing the committed change.
+These intervals include IPC and scene observation. Physical display timing and
+idle resource use require separate measurements.
 
 ## UI scale
 

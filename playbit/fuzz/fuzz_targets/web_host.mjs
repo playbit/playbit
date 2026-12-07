@@ -5,10 +5,10 @@ import assert from 'node:assert/strict';
 export function fuzzWebHostLengths(exports, iterations, seed = 0x6d2b79f5) {
     const calls = [
         length => exports.pb_initialize(length),
-        pointer => exports.pb_web_object_create(pointer, 0, 0, 0),
-        pointer => exports.pb_web_object_edit(pointer, 0, 0, 0),
-        pointer => exports.pb_web_object_read(pointer, 0, 0, 0),
-        pointer => exports.pb_web_object_query(pointer, 0),
+        pointer => exports.pb_web_kv_keys(pointer, 0, 0, 0),
+        pointer => exports.pb_web_kv_read(pointer, 0, 0, 0),
+        pointer => exports.pb_web_kv_put(pointer, 0, 0, 0, 0),
+        pointer => exports.pb_web_kv_delete(pointer, 0, 0),
         length => exports.pb_web_file_begin(0xffffffff, 0xffffffff, 23, 0n, length, 1),
         length => exports.pb_web_file_begin(0xffffffff, 0xffffffff, 9, 0n, length, 0),
         length => exports.pb_package(length),

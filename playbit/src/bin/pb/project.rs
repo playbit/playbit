@@ -204,7 +204,6 @@ pub(super) fn fixture() -> tempfile::TempDir {
         .arg(script)
         .arg(&resources)
         .arg(env!("CARGO_PKG_VERSION"))
-        .arg("todo")
         .status()
         .expect("stage developer resources");
     assert!(status.success());

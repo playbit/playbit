@@ -16,8 +16,6 @@ use std::{
 
 pub type Dispatch = Rc<dyn Fn(Work, &mut App) -> Result<(), String>>;
 pub type Complete = Rc<dyn Fn(&mut App)>;
-pub type SelectChannel =
-    Rc<dyn Fn(crate::release_channel::ReleaseChannel, &mut App) -> Result<(), String>>;
 const FEEDBACK_TEXT: usize = 4;
 pub struct SignIn {
     pub flow: Flow,
@@ -34,10 +32,7 @@ pub struct SignIn {
     back: Entity<controls::Control>,
     help: Entity<controls::Control>,
     privacy: Entity<controls::Control>,
-    channel_control: Option<Entity<controls::Control>>,
-    channel: crate::release_channel::ReleaseChannel,
-    channel_busy: bool,
-    select_channel: Option<SelectChannel>,
+    channel: ReleaseChannel,
     agreement_save: Entity<controls::Control>,
     agreement_decline: Entity<controls::Control>,
     agreement: agreement::Agreement,
@@ -49,7 +44,7 @@ pub struct SignIn {
     focus_error: bool,
     finished: bool,
     feedback: Option<(String, gpui::Task<()>)>,
-    text_ids: [Entity<()>; 8],
+    text_ids: [Entity<()>; 6],
 }
 fn theme() -> Theme {
     let mut theme = Theme::light();
@@ -295,10 +290,7 @@ impl SignIn {
             back,
             help,
             privacy,
-            channel_control: None,
             channel,
-            channel_busy: false,
-            select_channel: None,
             agreement_save,
             agreement_decline,
             agreement: agreement::Agreement::new(cx),
@@ -358,9 +350,6 @@ impl SignIn {
         cx.notify();
     }
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.channel_busy {
-            return;
-        }
         let work = self.flow.submit(
             self.email.read(cx).text(),
             self.key.read(cx).text(),
@@ -370,9 +359,6 @@ impl SignIn {
         self.send(work, cx);
     }
     fn back(&mut self, cx: &mut Context<Self>) {
-        if self.channel_busy {
-            return;
-        }
         if self.flow.back() {
             self.code.update(cx, |editor, cx| editor.clear(cx));
             self.key.update(cx, |editor, cx| editor.clear(cx));
@@ -381,101 +367,6 @@ impl SignIn {
             }
             cx.notify();
         }
-    }
-    pub fn show_environment_selector(
-        &mut self,
-        select: Option<SelectChannel>,
-        cx: &mut Context<Self>,
-    ) {
-        let weak = cx.weak_entity();
-        let label = self.channel.label();
-        self.channel_control = Some(cx.new(|cx| {
-            controls::Control::new(
-                8,
-                controls::Properties {
-                    kind: controls::Kind::Popup,
-                    label,
-                    disabled: true,
-                    theme: &theme(),
-                },
-                Rc::new(move |id, cx| {
-                    let channel = match id {
-                        1 => ReleaseChannel::Public,
-                        2 => ReleaseChannel::Testing,
-                        _ => return,
-                    };
-                    let _ = weak.update(cx, |this, cx| this.change_channel(channel, cx));
-                }),
-                cx,
-            )
-            .accessibility_label(format!("Environment: {label}"))
-        }));
-        self.select_channel = select;
-        cx.notify();
-    }
-
-    pub fn channel_failed(&mut self, error: String, cx: &mut Context<Self>) {
-        self.channel_busy = false;
-        self.flow.edited();
-        self.flow.error = error;
-        cx.notify();
-    }
-
-    fn change_channel(
-        &mut self,
-        channel: crate::release_channel::ReleaseChannel,
-        cx: &mut Context<Self>,
-    ) {
-        if self.channel_busy
-            || self.flow.busy()
-            || self.flow.step == Step::Complete
-            || channel == self.channel
-        {
-            return;
-        }
-        let Some(select) = self.select_channel.clone() else { return };
-        self.channel_busy = true;
-        if let Err(error) = select(channel, cx) {
-            self.channel_busy = false;
-            self.flow.edited();
-            self.flow.error = error;
-        }
-        cx.notify();
-    }
-
-    fn render_channel(&mut self, busy: bool, cx: &mut Context<Self>) {
-        let channel = self.channel;
-        let Some(control) = &self.channel_control else { return };
-        control.update(cx, |control, cx| {
-            control.set(
-                controls::Properties {
-                    kind: controls::Kind::Popup,
-                    label: channel.label(),
-                    disabled: channel.is_personal()
-                        || busy
-                        || self.flow.step == Step::Complete
-                        || self.select_channel.is_none(),
-                    theme: &theme(),
-                },
-                cx,
-            );
-            let items = [
-                crate::release_channel::ReleaseChannel::Public,
-                crate::release_channel::ReleaseChannel::Testing,
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, item)| crate::runtime::MenuEntry::Action {
-                icon: None,
-                id: index as u32 + 1,
-                label: item.label().into(),
-                checked: Some(item == channel),
-                disabled: false,
-                destructive: false,
-            })
-            .collect::<Vec<_>>();
-            control.set_popup_items(&items, cx);
-        });
     }
     pub fn receive(
         &mut self,
@@ -584,9 +475,7 @@ impl Render for SignIn {
                 "Account key"
             });
         });
-        let busy =
-            self.channel_busy || self.flow.busy() || (initializing && self.flow.error.is_empty());
-        self.render_channel(busy, cx);
+        let busy = self.flow.busy() || (initializing && self.flow.error.is_empty());
         for (field, read_only) in [
             (&self.email, busy || initializing || failure || self.flow.enrolled),
             (&self.key, busy || initializing || failure),
@@ -889,10 +778,7 @@ impl Render for SignIn {
                         &this.help,
                         &this.privacy,
                         &this.account_id,
-                    ]
-                    .into_iter()
-                    .chain(this.channel_control.as_ref())
-                    {
+                    ] {
                         control.update(cx, |control, cx| {
                             control.show_keyboard_focus_if_focused(window, cx);
                         });
@@ -966,12 +852,11 @@ impl Render for SignIn {
                         },
                     )
                     .child(form)
-                    .when_some(
-                        self.channel_control.clone().filter(|_| !failure),
-                        |canvas, control| {
-                            canvas.child(div().absolute().left(sp(24.)).top(sp(16.)).child(control))
-                        },
-                    ),
+                    .when(self.channel != ReleaseChannel::Public, |canvas| {
+                        canvas.child(div().absolute().left(sp(24.)).top(sp(16.)).child(
+                            self.text(5, "[testing]").text_size(sp(12.)).line_height(sp(24.)),
+                        ))
+                    }),
             )
             .child(
                 div()

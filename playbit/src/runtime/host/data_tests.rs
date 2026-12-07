@@ -1,8 +1,5 @@
 #![allow(clippy::unwrap_used, reason = "Tests assert successful bounded fixture operations.")]
 use super::*;
-use crate::runtime::host::{FieldDeclaration, Host, TypeDeclaration, Value, ValueType};
-use crate::store::{Access, LocalStore};
-use std::sync::{Arc, atomic::AtomicBool};
 
 #[test]
 fn kv_previews_fit_the_reserved_completion_and_reject_invalid_prefixes() {
@@ -30,17 +27,14 @@ fn kv_previews_fit_the_reserved_completion_and_reject_invalid_prefixes() {
         root: Some(Root { level: 1, digest: [3; 32] }),
     };
     let result = DataResult::KvKeys(page.clone());
-    call.validate_result(&result, Default::default()).unwrap();
+    call.validate_result(&result).unwrap();
     assert!(result.retained_bytes().unwrap() <= call.completion_bytes());
     for (preview, total) in [(vec![0; PREVIEW_BYTES + 1], MAX_STORED_BYTES as u64), (vec![0; 2], 1)]
     {
         let mut invalid = page.clone();
         invalid.keys[0].preview = preview;
         invalid.keys[0].len_bytes = total;
-        assert_eq!(
-            call.validate_result(&DataResult::KvKeys(invalid), Default::default()),
-            Err(HostError::Internal)
-        );
+        assert_eq!(call.validate_result(&DataResult::KvKeys(invalid)), Err(HostError::Internal));
     }
 }
 
@@ -85,14 +79,11 @@ fn only_the_exact_typed_mutation_acknowledgment_is_a_receipt() {
     // Exercise the result-to-kind mapping which the scalar predicate proof
     // abstracts. Written is intentionally shared by both write and commit.
     for (result, kind) in [
-        (DataResult::Created([1; 16]), DataKind::Create),
-        (DataResult::Edited, DataKind::Edit),
         (DataResult::Written, DataKind::FileWrite),
-        (DataResult::SchemaEstablished, DataKind::SchemaEstablish),
         (DataResult::FileTransfer { transfer: [2; 16] }, DataKind::FileTransferStart),
         (DataResult::FileTransferred { offset: 3 }, DataKind::FileTransferChunk),
     ] {
-        for raw in 1..=16 {
+        for raw in 8..=28 {
             let expected = DataKind::from_raw(raw).unwrap();
             assert_eq!(
                 result.is_receipt(expected),
@@ -101,7 +92,6 @@ fn only_the_exact_typed_mutation_acknowledgment_is_a_receipt() {
             );
         }
     }
-    assert!(!DataResult::Schema(Default::default()).is_receipt(DataKind::SchemaEstablish));
     assert!(
         !DataResult::File(FileChunk { total_bytes: 1, bytes: vec![7] })
             .is_receipt(DataKind::FileWrite)
@@ -145,7 +135,7 @@ fn channel_contract_bounds_payloads_batches_and_completion_storage() {
     assert!(send.operation.network());
     assert!(!send.operation.is_mutation());
     assert_eq!(send.operation.rights(), VolumeRights::READ);
-    send.operation.validate(Default::default()).unwrap();
+    send.operation.validate().unwrap();
     assert_eq!(
         DataOperation::ChannelCommand {
             instance: [1; 16],
@@ -153,11 +143,11 @@ fn channel_contract_bounds_payloads_batches_and_completion_storage() {
             action: 1,
             data: vec![0; SESSION_MESSAGE_LIMIT + 1]
         }
-        .validate(Default::default()),
+        .validate(),
         Err(HostError::LimitExceeded)
     );
     let sent = DataResult::ChannelCompleted;
-    send.validate_result(&sent, Default::default()).unwrap();
+    send.validate_result(&sent).unwrap();
     assert!(sent.retained_bytes().unwrap() <= send.completion_bytes());
     let read = DataCall {
         volume: [82; 16],
@@ -178,7 +168,7 @@ fn channel_contract_bounds_payloads_batches_and_completion_storage() {
         EVENT_LIMIT
     ];
     let result = DataResult::ChannelEvents(page.clone());
-    read.validate_result(&result, Default::default()).unwrap();
+    read.validate_result(&result).unwrap();
     assert!(result.retained_bytes().unwrap() <= read.completion_bytes());
     let bytes =
         crate::engine::ipc::codec::encode(&result, crate::engine::ipc::codec::MAX_ARCHIVE).unwrap();
@@ -186,14 +176,13 @@ fn channel_contract_bounds_payloads_batches_and_completion_storage() {
     assert_eq!(decoded, result);
     let mut too_many = page;
     too_many.push(Event::Presence { participants: vec![] });
-    assert!(
-        read.validate_result(&DataResult::ChannelEvents(too_many), Default::default()).is_err()
-    );
+    assert!(read.validate_result(&DataResult::ChannelEvents(too_many)).is_err());
 }
 
 #[test]
 fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
-    use crate::store::bloblog;
+    use crate::store::{Access, LocalStore, bloblog};
+    use std::sync::{Arc, atomic::AtomicBool};
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalStore::open(directory.path()).unwrap());
     let volume = store.create_volume("Tool log", true).unwrap().id;
@@ -211,10 +200,10 @@ fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
     assert!(!append.operation.tool_only());
     assert!(append.operation.is_mutation());
     assert_eq!(append.operation.rights(), VolumeRights::WRITE);
-    append.operation.validate(Default::default()).unwrap();
+    append.operation.validate().unwrap();
     let cursor = store.bloblog_put(&access, volume, log, &blobs).unwrap();
     let acknowledged = DataResult::BloblogAppended(cursor.clone());
-    append.validate_result(&acknowledged, Default::default()).unwrap();
+    append.validate_result(&acknowledged).unwrap();
     assert!(acknowledged.retained_bytes().unwrap() <= append.completion_bytes());
     let read = DataCall {
         volume: *volume.as_bytes(),
@@ -222,29 +211,34 @@ fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
     };
     assert!(!read.operation.tool_only());
     assert!(!read.operation.is_mutation());
+    let inspect = DataCall {
+        volume: read.volume,
+        operation: DataOperation::InspectBloblog {
+            log: *log.as_bytes(),
+            cursor: Some(cursor.clone()),
+        },
+    };
+    assert!(inspect.operation.tool_only());
+    assert_eq!(inspect.operation.rights(), read.operation.rights());
+    inspect.validate_result(&DataResult::BloblogCachedEnd).unwrap();
+    assert_eq!(read.validate_result(&DataResult::BloblogCachedEnd), Err(HostError::Internal));
     let page = store.bloblog_get(&access, volume, log, None).unwrap();
     let valid = DataResult::BloblogPage(page.clone());
-    read.validate_result(&valid, Default::default()).unwrap();
+    read.validate_result(&valid).unwrap();
     assert!(valid.retained_bytes().unwrap() <= read.completion_bytes());
     let mut wrong = read.clone();
     wrong.volume = [92; 16];
-    assert_eq!(wrong.validate_result(&valid, Default::default()), Err(HostError::Internal));
+    assert_eq!(wrong.validate_result(&valid), Err(HostError::Internal));
     let mut wrong_volume = append.clone();
     wrong_volume.volume = [92; 16];
-    assert_eq!(
-        wrong_volume.validate_result(&acknowledged, Default::default()),
-        Err(HostError::Internal)
-    );
+    assert_eq!(wrong_volume.validate_result(&acknowledged), Err(HostError::Internal));
     let mut wrong_log = append.clone();
     wrong_log.operation =
         DataOperation::BloblogAppend { append_id: [1; 16], log: [93; 15], blobs: vec![vec![]] };
-    assert_eq!(
-        wrong_log.validate_result(&acknowledged, Default::default()),
-        Err(HostError::Internal)
-    );
+    assert_eq!(wrong_log.validate_result(&acknowledged), Err(HostError::Internal));
     let mut corrupt = page;
     corrupt.entries[1].data[0] ^= 1;
-    assert!(read.validate_result(&DataResult::BloblogPage(corrupt), Default::default()).is_err());
+    assert!(read.validate_result(&DataResult::BloblogPage(corrupt)).is_err());
     for invalid in [
         vec![],
         vec![vec![]; bloblog::MAX_BLOBS + 1],
@@ -257,7 +251,7 @@ fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
                 log: *log.as_bytes(),
                 blobs: invalid
             }
-            .validate(Default::default())
+            .validate()
             .is_err()
         );
     }
@@ -272,264 +266,10 @@ fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
     assert_eq!(page.entries.len(), 2);
     assert!(!page.more);
 }
-
-#[test]
-fn projected_reads_and_edits_preserve_unrequested_large_cells() {
-    use crate::store::object_contract as stored;
-    use std::collections::BTreeMap;
-    let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalStore::open(directory.path()).unwrap());
-    let volume = store.create_volume("Bounded cells", true).unwrap();
-    let mut host = crate::engine::data_host::DataHost {
-        access: Access::owner(store.account().id),
-        store: store.clone(),
-        changed: Arc::new(AtomicBool::new(false)),
-    };
-    let entry = store
-        .create_database(
-            &host.access,
-            volume.id,
-            "data",
-            crate::store::volume_index::EntryKind::ObjectDb { schema: Default::default() },
-        )
-        .unwrap();
-    let database = crate::store::volume_index::EntryAddress { volume: volume.id, entry: entry.id };
-    let address = crate::runtime::host::EntryAddress {
-        volume_id: *volume.id.as_bytes(),
-        entry_id: *entry.id.as_bytes(),
-    };
-    host.establish_schema(
-        address,
-        &Schema {
-            types: vec![TypeDeclaration {
-                id: [1; 16],
-                name: "Record".into(),
-                deprecated: false,
-                fields: vec![
-                    FieldDeclaration {
-                        id: [2; 16],
-                        name: "Title".into(),
-                        value_type: ValueType::Text,
-                        repeated: false,
-                        deprecated: false,
-                    },
-                    FieldDeclaration {
-                        id: [3; 16],
-                        name: "Large cell".into(),
-                        value_type: ValueType::Bytes,
-                        repeated: true,
-                        deprecated: false,
-                    },
-                ],
-            }],
-        },
-    )
-    .unwrap();
-    let field = |byte| crate::store::Id::from_bytes([byte; 16]);
-    // A large valid object can be read through a small field projection. Edits
-    // validate the whole object but preserve unrelated stored cells. Leave one
-    // value for the title within the whole-object 4096-value bound.
-    let large = vec![stored::Value::Bytes(vec![7; 128]); 4095];
-    let object = store
-        .create_object_with_fields(
-            &host.access,
-            database,
-            field(1),
-            &BTreeMap::from([(field(2), Some(vec![stored::Value::Text("Before".into())]))]),
-        )
-        .unwrap();
-    let record = store
-        .read_object_fields(&host.access, database, object.object_id, Some(&[field(3)]))
-        .unwrap();
-    let schema = store.schema(&host.access, database).unwrap();
-    store
-        .with_replica(volume.id, crate::store::DatabaseId::Entry(entry.id), |db| {
-            let mut tx = db.begin_write(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-            )?;
-            crate::store::object_database::edit(
-                &mut tx,
-                &schema,
-                record,
-                store.account().id,
-                &BTreeMap::from([(field(3), Some(large.clone()))]),
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .unwrap();
-    let object_id = *object.object_id.as_bytes();
-    let small = host.read_object(address, object_id, &[[2; 16]]).unwrap();
-    assert_eq!(small.fields[0].values, Some(vec![Value::Text("Before".into())]));
-    let complete = host.read_object(address, object_id, &[[2; 16], [3; 16]]).unwrap();
-    assert_eq!(complete.fields.len(), 2);
-    assert_eq!(complete.fields[1].values.as_ref().unwrap().len(), 4095);
-    host.edit_fields(
-        address,
-        object_id,
-        &[FieldChange { field_id: [2; 16], values: Some(vec![Value::Text("After".into())]) }],
-    )
-    .unwrap();
-    let record = store
-        .read_object_fields(&host.access, database, object.object_id, Some(&[field(3)]))
-        .unwrap();
-    assert_eq!(
-        host.read_object(address, object_id, &[[2; 16]]).unwrap().fields[0].values,
-        Some(vec![Value::Text("After".into())])
-    );
-    assert_eq!(record.fields[&field(3)].values, Some(large));
-}
-
-#[test]
-fn shared_data_dispatch_commits_complete_rows_and_preserves_authority() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalStore::open(directory.path()).unwrap());
-    let volume = store.create_volume("Async data fixture", true).unwrap();
-    let mut host = crate::engine::data_host::DataHost {
-        access: Access::owner(store.account().id),
-        store: store.clone(),
-        changed: Arc::new(AtomicBool::new(false)),
-    };
-    let entry = store
-        .create_database(
-            &host.access,
-            volume.id,
-            "data",
-            crate::store::volume_index::EntryKind::ObjectDb { schema: Default::default() },
-        )
-        .unwrap();
-    let execute = |host: &mut dyn Host, operation| {
-        DataCall { volume: *volume.id.as_bytes(), operation }.execute(host)
-    };
-    execute(
-        &mut host,
-        DataOperation::SchemaEstablish {
-            entry_id: *entry.id.as_bytes(),
-            schema: Schema {
-                types: vec![TypeDeclaration {
-                    id: [1; 16],
-                    name: "Task".into(),
-                    deprecated: false,
-                    fields: vec![FieldDeclaration {
-                        id: [2; 16],
-                        name: "done".into(),
-                        value_type: ValueType::Boolean,
-                        repeated: false,
-                        deprecated: false,
-                    }],
-                }],
-            },
-        },
-    )
-    .unwrap();
-    let fields = vec![FieldChange { field_id: [2; 16], values: Some(vec![Value::Boolean(false)]) }];
-    let DataResult::Created(object_id) = execute(
-        &mut host,
-        DataOperation::Create {
-            entry_id: *entry.id.as_bytes(),
-            type_id: [1; 16],
-            fields: fields.clone(),
-        },
-    )
-    .unwrap() else {
-        panic!("creation result");
-    };
-    let DataResult::Object(object) = execute(
-        &mut host,
-        DataOperation::Read { entry_id: *entry.id.as_bytes(), object_id, fields: vec![[2; 16]] },
-    )
-    .unwrap() else {
-        panic!("read result");
-    };
-    assert_eq!(object.fields, fields);
-    assert_eq!(
-        execute(
-            &mut host,
-            DataOperation::Create {
-                entry_id: *entry.id.as_bytes(),
-                type_id: [1; 16],
-                fields: vec![FieldChange {
-                    field_id: [2; 16],
-                    values: Some(vec![Value::Text("invalid".into())])
-                },]
-            }
-        ),
-        Err(HostError::InvalidArgument)
-    );
-    let DataResult::Page(page) = execute(
-        &mut host,
-        DataOperation::Query {
-            entry_id: *entry.id.as_bytes(),
-            type_id: [1; 16],
-            after: None,
-            limit: 8,
-            projection: Some(vec![[2; 16]]),
-        },
-    )
-    .unwrap() else {
-        panic!("query result");
-    };
-    assert_eq!(page.objects, vec![object_id]);
-    assert_eq!(page.records.unwrap()[0].fields, fields);
-    assert_eq!(
-        execute(
-            &mut host,
-            DataOperation::Edit {
-                entry_id: *entry.id.as_bytes(),
-                object_id,
-                fields: vec![FieldChange {
-                    field_id: [2; 16],
-                    values: Some(vec![Value::Boolean(true)])
-                },]
-            }
-        ),
-        Ok(DataResult::Edited)
-    );
-    host.access = Access::owner(crate::store::Id::from_bytes([99; 16]));
-    assert_eq!(
-        execute(
-            &mut host,
-            DataOperation::Read {
-                entry_id: *entry.id.as_bytes(),
-                object_id,
-                fields: vec![[2; 16]]
-            }
-        ),
-        Err(HostError::AccessDenied)
-    );
-}
-
 #[test]
 fn malformed_data_inputs_are_rejected_before_dispatch() {
-    let limits = QueryLimits { records: 8, value_bytes: 8192 };
-    for (limit, projection, error) in [
-        (0, None, HostError::InvalidArgument),
-        (9, None, HostError::LimitExceeded),
-        (1, Some(vec![]), HostError::InvalidArgument),
-        (1, Some(vec![[2; 16], [2; 16]]), HostError::InvalidArgument),
-    ] {
-        assert_eq!(
-            DataOperation::Query {
-                entry_id: [5; 15],
-                type_id: [1; 16],
-                after: None,
-                limit,
-                projection
-            }
-            .validate(limits),
-            Err(error)
-        );
-    }
     assert_eq!(
-        DataOperation::Edit { entry_id: [5; 15], object_id: [1; 16], fields: vec![] }
-            .validate(limits),
-        Err(HostError::InvalidArgument)
-    );
-    assert_eq!(
-        DataOperation::FileRead { entry_id: [5; 15], offset: u64::MAX, limit: 1 }.validate(limits),
+        DataOperation::FileRead { entry_id: [5; 15], offset: u64::MAX, limit: 1 }.validate(),
         Err(HostError::InvalidArgument)
     );
 }
@@ -537,36 +277,19 @@ fn malformed_data_inputs_are_rejected_before_dispatch() {
 #[cfg(feature = "app-host")]
 #[test]
 fn data_api_identifiers_use_canonical_text() {
-    use crate::runtime::host::{FieldProvenance, Principal};
     let call = DataCall {
         volume: [1; 16],
-        operation: DataOperation::Create {
-            entry_id: [5; 15],
-            type_id: [2; 16],
-            fields: vec![FieldChange { field_id: [3; 16], values: None }],
-        },
+        operation: DataOperation::KvDelete { entry_id: [5; 15], key: vec![2] },
     };
     let json = serde_json::to_value(&call).unwrap();
     assert_eq!(json["volume"], crate::identifier::encode(&[1; 16]));
-    assert_eq!(json["operation"]["Create"]["entry_id"], crate::identifier::encode(&[5; 15]));
-    assert_eq!(json["operation"]["Create"]["type_id"], crate::identifier::encode(&[2; 16]));
-    assert_eq!(
-        json["operation"]["Create"]["fields"][0]["field_id"],
-        crate::identifier::encode(&[3; 16])
-    );
+    assert_eq!(json["operation"]["KvDelete"]["entry_id"], crate::identifier::encode(&[5; 15]));
     assert_eq!(serde_json::from_value::<DataCall>(json).unwrap(), call);
-    let result = DataResult::Created([4; 16]);
+    let result = DataResult::EntryResolved([4; 15]);
     assert_eq!(
-        serde_json::to_value(&result).unwrap()["Created"],
-        crate::identifier::encode(&[4; 16])
+        serde_json::to_value(&result).unwrap()["EntryResolved"],
+        crate::identifier::encode(&[4; 15])
     );
-    let provenance = FieldProvenance::ApplicationEdit {
-        principal: Principal::Human([6; 16]),
-        device_id: [7; 16],
-    };
-    let json = serde_json::to_value(provenance).unwrap();
-    assert_eq!(json["ApplicationEdit"]["device_id"], crate::identifier::encode(&[7; 16]));
-    assert_eq!(json["ApplicationEdit"]["principal"]["Human"], crate::identifier::encode(&[6; 16]));
 }
 
 #[cfg(feature = "app-host")]
@@ -575,24 +298,13 @@ fn data_calls_and_results_use_the_landed_binary_codec() {
     use crate::engine::ipc::codec;
     let call = DataCall {
         volume: [1; 16],
-        operation: DataOperation::Create {
-            entry_id: [5; 15],
-            type_id: [2; 16],
-            fields: vec![FieldChange {
-                field_id: [3; 16],
-                values: Some(vec![Value::Text("Owned initial value".into())]),
-            }],
-        },
+        operation: DataOperation::KvPut { entry_id: [5; 15], key: vec![1], value: vec![2] },
     };
     let encoded = codec::encode(&call, codec::MAX_ARCHIVE).unwrap();
     let archive = codec::access::<ArchivedDataCall>(&encoded).unwrap();
     let decoded: DataCall = rkyv::api::low::deserialize::<_, rkyv::rancor::Error>(archive).unwrap();
     assert_eq!(decoded, call);
-    let result = DataResult::Object(ObjectRecord {
-        id: [4; 16],
-        type_id: [2; 16],
-        fields: vec![FieldChange { field_id: [3; 16], values: Some(vec![Value::Boolean(true)]) }],
-    });
+    let result = DataResult::KvWritten;
     let encoded = codec::encode(&result, codec::MAX_ARCHIVE).unwrap();
     let archive = codec::access::<ArchivedDataResult>(&encoded).unwrap();
     let decoded: DataResult =

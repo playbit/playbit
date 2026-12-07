@@ -6,6 +6,10 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Integration fixtures exercise ordinary Root sessions independently of Shared.
+fixture-root = []
+
 [dependencies]
 playbit-api = { path = "../../playbit-api", features = ["guest"] }
 

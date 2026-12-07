@@ -12,6 +12,7 @@ const account = encodeId(new Uint8Array(16).fill(0xab));
 const fixture = JSON.parse(await readFile(new URL("../../../tests/fixtures/recovery-v1.json", import.meta.url), "utf8"));
 const storage = recoveryMemory;
 const unlocked = callback => callback();
+const noDeletions = async () => [];
 function service() {
     let vault = { revision: 0, ciphertext: null }, operation;
     const ap = { requests: [], failAfterCommit: false, beforePut: null,
@@ -81,9 +82,9 @@ test("secret save is explicit, encrypted upload replay survives reopening, sign-
     assert.equal((await clean.status()).kind, "locked");
     await assert.rejects(clean.prepare());
     await assert.rejects(clean.save());
-    await assert.rejects(clean.recover(formatAccountKey(new Uint8Array(16))));
+    await assert.rejects(clean.recover(formatAccountKey(new Uint8Array(16)), noDeletions));
     assert.deepEqual(await clean.catalog(), { account, volumes: [], invitations: [] });
-    await clean.recover(secret);
+    await clean.recover(secret, noDeletions);
     assert.equal((await clean.status()).kind, "ready");
 });
 
@@ -121,7 +122,7 @@ test('a prepared recovery snapshot cannot be written through another account cli
 test("concurrent device backups merge capabilities and restored catalogs rebuild invitations without snapshots", async () => {
     const ap = service(), first = new RecoveryClient(ap, account, storage(), unlocked);
     const secret = await first.prepare(); await first.save();
-    const second = new RecoveryClient(ap, account, storage(), unlocked); await second.recover(secret);
+    const second = new RecoveryClient(ap, account, storage(), unlocked); await second.recover(secret, noDeletions);
     const firstURL = await invitation(1), secondURL = await invitation(5), thirdURL = await invitation(9);
     await first.rememberInvitation(firstURL);
     ap.beforePut = () => first.rememberInvitation(thirdURL);
@@ -129,7 +130,7 @@ test("concurrent device backups merge capabilities and restored catalogs rebuild
     await second.backup();
     assert.deepEqual(new Set((await second.state()).catalog.invitations), new Set([firstURL, secondURL, thirdURL]), "merged remote capabilities are retained locally before a catalog refresh");
     assert.equal((await second.status()).pending_save, false, "acknowledgment hashes the merged upload");
-    const clean = new RecoveryClient(ap, account, storage(), unlocked); await clean.recover(secret);
+    const clean = new RecoveryClient(ap, account, storage(), unlocked); await clean.recover(secret, noDeletions);
     const catalog = await clean.catalog();
     assert.deepEqual(new Set(catalog.invitations), new Set([firstURL, secondURL, thirdURL]));
     assert.equal(catalog.volumes.length, 3);
@@ -147,7 +148,7 @@ test("explicit catalog refresh discovers another device’s personal volume with
     const ap = service(), firstDisk = storage(), first = new RecoveryClient(ap, account, firstDisk, unlocked);
     const secret = await first.prepare(); await first.save();
     const webDisk = storage(), web = new RecoveryClient(ap, account, webDisk, unlocked);
-    await web.recover(secret);
+    await web.recover(secret, noDeletions);
     const state = await first.state(); state.catalog.volumes.push(personal(30)); await firstDisk.write(account, (await firstDisk.read(account)).control, state); await first.backup();
     const before = ap.requests.length;
     await web.backup(); await web.backup();
@@ -167,7 +168,7 @@ test("catalog refresh preserves uncertain upload bytes and local additions acros
     ap.failAfterCommit = true;
     await assert.rejects(web.rememberInvitation(localURL), /lost response/);
     const pending = (await web.state()).pending;
-    const other = new RecoveryClient(ap, account, storage(), unlocked); await other.recover(secret);
+    const other = new RecoveryClient(ap, account, storage(), unlocked); await other.recover(secret, noDeletions);
     await other.rememberInvitation(remoteURL);
     const state = await web.state(); state.catalog.volumes.push(personal(50)); await disk.write(account, (await disk.read(account)).control, state);
     const puts = ap.requests.filter(request => request.op === "put_credential_vault").length;
@@ -180,20 +181,26 @@ test("catalog refresh preserves uncertain upload bytes and local additions acros
     const replay = ap.requests.filter(request => request.op === "put_credential_vault")[puts];
     assert.equal(replay.operation_id, pending.operation_id); assert.equal(replay.ciphertext, pending.ciphertext);
     assert.equal((await web.status()).pending_save, false);
-    const clean = new RecoveryClient(ap, account, storage(), unlocked); await clean.recover(secret);
+    const clean = new RecoveryClient(ap, account, storage(), unlocked); await clean.recover(secret, noDeletions);
     assert.deepEqual((await clean.state()).catalog, (await web.state()).catalog);
 });
 
-test("a locked web client can retain a newly accepted invitation without overwriting existing private backup", async () => {
+test("unlocking an empty vault filters deleted invitations retained by the locked browser", async () => {
     const ap = service(), existing = new RecoveryClient(ap, account, storage(), unlocked);
     const secret = await existing.prepare(); await existing.save();
-    const locked = new RecoveryClient(ap, account, storage(), unlocked), url = await invitation(13);
-    await locked.rememberInvitation(url);
+    const locked = new RecoveryClient(ap, account, storage(), unlocked);
+    const retired = await invitation(13), retained = await invitation(14);
+    await locked.rememberInvitation(retired); await locked.rememberInvitation(retained);
     assert.equal((await locked.status()).kind, "locked");
     assert.equal(ap.requests.filter(request => request.op === "put_credential_vault").length, 1);
-    await locked.recover(secret); await locked.backup();
-    const clean = new RecoveryClient(ap, account, storage(), unlocked); await clean.recover(secret);
-    assert.deepEqual((await clean.catalog()).invitations, [url]);
+    assert.equal((await locked.recover(secret, async () => [retired.root.id])).kind, "ready");
+    const state = await locked.state();
+    assert.deepEqual(state.catalog.volumes.map(item => item.volume.id), [retained.root.id]);
+    assert.deepEqual(state.catalog.invitations, [retained]);
+    assert.deepEqual(state.deleted_volumes, [retired.root.id]);
+    await locked.backup();
+    const clean = new RecoveryClient(ap, account, storage(), unlocked); await clean.recover(secret, noDeletions);
+    assert.deepEqual(await clean.catalog(), state.catalog);
 });
 
 test("a delayed recovery fetch cannot lower a newer local backup acknowledgment", async () => {
@@ -209,16 +216,16 @@ test("a delayed recovery fetch cannot lower a newer local backup acknowledgment"
         if (value.op === "get_credential_vault" && !paused) { paused = true; arrived(); await gate; }
         return result;
     };
-    const restored = client.recover(secret);
+    const restored = client.recover(secret, noDeletions);
     await started;
-    await assert.rejects(client.recover(secret), /already in progress/);
+    await assert.rejects(client.recover(secret, noDeletions), /already in progress/);
     await client.rememberInvitation(await invitation(55));
     const state = await client.state();
     assert.equal(state.revision, 2);
     release();
     await assert.rejects(restored, /older than this web browser/);
     assert.deepEqual(await client.state(), state);
-    await client.recover(secret);
+    await client.recover(secret, noDeletions);
     assert.equal((await client.state()).revision, 2);
 });
 
@@ -232,11 +239,43 @@ test("account deletion survives stale vault refresh and credential recovery", as
     snapshot.state.deleted_volumes = [invite.root.id];
     await client.store(snapshot);
     assert(!(await client.catalog()).volumes.some(item => item.volume.id === invite.root.id));
-    await client.recover(secret);
+    await client.recover(secret, noDeletions);
     assert(!(await client.catalog()).volumes.some(item => item.volume.id === invite.root.id));
     assert.equal((await client.catalog()).invitations.length, 0);
     await client.backup();
     assert.equal((await client.status()).pending_save, false);
+});
+
+test('fresh recovery waits for account tombstones before exposing stale vault capabilities', async () => {
+    const ap = service(), source = new RecoveryClient(ap, account, storage(), unlocked);
+    const key = await source.prepare(); await source.save();
+    const retired = await invitation(11), retained = await invitation(12);
+    await source.rememberInvitation(retired); await source.rememberInvitation(retained);
+    const disk = storage(), fresh = new RecoveryClient(ap, account, disk, unlocked);
+    const observer = new RecoveryClient(ap, account, disk, unlocked);
+    // The locked device retained a different provisional key for the deleted root.
+    const provisional = structuredClone(retired);
+    provisional.root_credentials.database_key[0] ^= 1;
+    await fresh.rememberInvitation(provisional);
+    const began = Promise.withResolvers(), allow = Promise.withResolvers();
+    const checking = fresh.recover(key, async (id, secret) => {
+        assert.equal(id, account);
+        assert.equal(formatAccountKey(secret), key);
+        began.resolve(); await allow.promise;
+        return [retired.root.id];
+    });
+    await began.promise;
+    assert.equal((await observer.status()).kind, 'locked');
+    assert.deepEqual((await observer.state()).catalog.invitations, [provisional]);
+    allow.resolve(); assert.equal((await checking).kind, 'ready');
+    for (const catalog of [(await observer.state()).catalog, await observer.catalog()]) {
+        assert.deepEqual(catalog.invitations, [retained]);
+        assert.deepEqual(catalog.volumes.map(item => item.volume.id), [retained.root.id]);
+    }
+    const failed = new RecoveryClient(ap, account, storage(), unlocked);
+    await assert.rejects(failed.recover(key, async () => { throw Error('Account pull interrupted'); }), /interrupted/);
+    assert.equal((await failed.status()).kind, 'locked');
+    assert.deepEqual((await failed.state()).catalog.invitations, []);
 });
 
 test("256-volume catalog and retained invitations survive sealing and merge", async () => {
@@ -252,7 +291,7 @@ test("256-volume catalog and retained invitations survive sealing and merge", as
         return item;
     }));
     const catalog = {account, volumes: invitations.map(item => ({volume:item.root, credentials:item.root_credentials})), invitations};
-    const merged = await mergeCatalog({account, volumes:[], invitations:[]}, catalog, account);
+    const merged = await mergeCatalog({account, volumes:[], invitations:[]}, catalog);
     const plaintext = encode(JSON.stringify(merged));
     assert.ok(plaintext.length > 128 * 1024);
     const secret = new Uint8Array(32).fill(9);

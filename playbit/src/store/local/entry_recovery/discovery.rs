@@ -34,7 +34,7 @@ impl LocalStore {
             if after.is_some_and(|after| cut.operation < after.cut) {
                 continue;
             }
-            let path = self.path.join(crate::paths::RECEIVED).join(cut.operation.to_string());
+            let path = self.rejected_directory(volume, cut.operation);
             let original = open_replica(&path.join("rejected/index.kvdb"), 512 * 1024)?;
             cut.verify_index(&original)?;
             let retained = IndexSnapshot::new(original.begin_read()?);

@@ -21,8 +21,8 @@ or native presentation.
 - `package_contract` checks canonical bundles, bounded display metadata, manifest
   text, generated trace declarations, Wasm/Mach-O metadata sections and
   revalidation of mutated package fields. No filesystem operations.
-- `store_contract` checks bounded invitation text/envelopes, schema evolution,
-  field merges, ACLs, recipient delta projection, deterministic blob sealing and
+- `store_contract` checks bounded invitation text/envelopes, ACLs, recipient delta projection,
+  root initialization, deterministic blob sealing and
   compact client/account-record framing, read/write requirements and opaque preservation.
 - `ap_codec` checks frames, testing HELLO, named-database replica events and scoped terminals, plus
   operation JSON validation and native WebSocket stream packet admission. Seeds include every operation kind and wire event kind.
@@ -31,10 +31,10 @@ or native presentation.
   order, including continued reads after errors and finishing/resetting a reader.
   It checks that cursors remain bounded and monotonic between resets, and that
   admitted surface-event payloads encode back to exactly the input bytes.
-- `wasm32_memory` checks scalar-ABI nested field/value/schema records, pointer/count bounds,
-  output overlap, allocation limits and fuel admission. It also admits object
+- `wasm32_memory` checks scalar-ABI nested blob records, pointer/count bounds,
+  output overlap, allocation limits and fuel admission. It also admits volume list
   output descriptors/arrays and checks that required-count publication changes only
-  those three counts. Seeds include valid values and nested/output aliases; no VM,
+  those three counts. Seeds include valid blobs and nested/output aliases; no VM,
   storage or host mutation occurs in this decoder target.
 - `wasm_operations` invokes the two production scalar syscall imports through compiled
   Pulley wrappers. Inputs select an operation, six scalar arguments, and initial

@@ -1593,11 +1593,12 @@ mod tests {
                     id: crate::identifier::encode(&[index; 32]),
                     resolved_build_id: crate::identifier::encode(&[1; 32]),
                     build_state: crate::engine::builds::BuildState::Ready,
-                    app_name: Some("TODO".into()),
+                    app_name: Some("Shared Note".into()),
                 })
                 .collect();
-            let form =
-                cx.new(|_| Form::new(Target::Bundle("/tmp/TODO.pbapp".into()), host.send.clone()));
+            let form = cx.new(|_| {
+                Form::new(Target::Bundle("/tmp/Shared Note.pbapp".into()), host.send.clone())
+            });
             host.show_session_form(form.clone(), cx);
             form
         });
@@ -1611,7 +1612,7 @@ mod tests {
                     id: crate::identifier::encode(&[2, 3].repeat(16)),
                     resolved_build_id: crate::identifier::encode(&[1; 32]),
                     build_state: crate::engine::builds::BuildState::Ready,
-                    app_name: Some("TODO".into()),
+                    app_name: Some("Shared Note".into()),
                 },
                 cx,
             )
@@ -1645,7 +1646,7 @@ mod tests {
         for completed_first in [false, true] {
             let (host, window, requests, responses) = test_support::host_with_responses(cx);
             host.update(cx, |host, cx| {
-                host.show_new_session(Target::Bundle("/tmp/TODO.pbapp".into()), cx);
+                host.show_new_session(Target::Bundle("/tmp/Shared Note.pbapp".into()), cx);
             });
             let form = host.read_with(cx, |host, _| host.new_session.clone().unwrap());
             form.update(cx, |form, cx| form.open(cx));
@@ -1655,7 +1656,7 @@ mod tests {
                 id: "ab".repeat(32),
                 resolved_build_id: "cd".repeat(32),
                 build_state: crate::engine::builds::BuildState::Ready,
-                app_name: Some("TODO".into()),
+                app_name: Some("Shared Note".into()),
             };
             let mut completion = Some(Completion {
                 result: Err(Failure {
@@ -1684,7 +1685,7 @@ mod tests {
                 .update(cx, |_, window, _| {
                     assert!(window.accessibility_error().is_none());
                     assert!(window.accessibility_nodes_for_test().any(|(_, node)| {
-                        node.label() == Some("TODO") && node.is_selected() == Some(true)
+                        node.label() == Some("Shared Note") && node.is_selected() == Some(true)
                     }));
                 })
                 .unwrap();
@@ -1706,7 +1707,7 @@ mod tests {
         // A status update and navigation may both arrive before the creation notice.
         let (host, _, requests, responses) = test_support::host_with_responses(cx);
         host.update(cx, |host, cx| {
-            host.show_new_session(Target::Bundle("/tmp/TODO.pbapp".into()), cx);
+            host.show_new_session(Target::Bundle("/tmp/Shared Note.pbapp".into()), cx);
         });
         let form = host.read_with(cx, |host, _| host.new_session.clone().unwrap());
         form.update(cx, |form, cx| form.open(cx));
@@ -1716,7 +1717,7 @@ mod tests {
             id: "ab".repeat(32),
             resolved_build_id: "cd".repeat(32),
             build_state: crate::engine::builds::BuildState::Ready,
-            app_name: Some("TODO".into()),
+            app_name: Some("Shared Note".into()),
         };
         host.update(cx, |host, cx| {
             host.sessions.push(row.clone());
@@ -1765,10 +1766,10 @@ mod tests {
             directory.path().join(crate::paths::ENGINE_SOCKET),
         )
         .unwrap();
-        let bundle = directory.path().join("TODO.pbapp");
+        let bundle = directory.path().join("Shared Note.pbapp");
         let package = crate::package::Package::new(
             "test".into(),
-            "TODO".into(),
+            "Shared Note".into(),
             b"\0asm\x01\0\0\0".to_vec(),
             BTreeMap::new(),
         )
@@ -1817,7 +1818,7 @@ mod tests {
             false,
             |row| {
                 assert_eq!(row.id, "ab".repeat(32));
-                assert_eq!(row.app_name.as_deref(), Some("TODO"));
+                assert_eq!(row.app_name.as_deref(), Some("Shared Note"));
                 notified.store(true, Ordering::Release);
             },
             None,
@@ -2017,11 +2018,11 @@ mod tests {
                 id: session.clone(),
                 resolved_build_id: crate::identifier::encode(&[5; 32]),
                 build_state: crate::engine::builds::BuildState::Ready,
-                app_name: Some("TODO".into()),
+                app_name: Some("Shared Note".into()),
             });
             host.sidebar_session = Some(session.clone());
         });
-        for target in [Target::Bundle("/tmp/TODO.pbapp".into()), Target::Session(session)] {
+        for target in [Target::Bundle("/tmp/Shared Note.pbapp".into()), Target::Session(session)] {
             host.update(cx, |host, cx| {
                 let form = cx.new(|_| Form::new(target, host.send.clone()));
                 host.show_session_form(form, cx);
@@ -2041,7 +2042,7 @@ mod tests {
                     assert!(
                         window
                             .accessibility_nodes_for_test()
-                            .any(|(_, node)| node.label() == Some("TODO")
+                            .any(|(_, node)| node.label() == Some("Shared Note")
                                 && node.is_selected() == Some(true))
                     );
                 })
@@ -2156,8 +2157,9 @@ mod tests {
         cx.update(zoom::install);
         let (host, window, _requests) = test_support::host(cx);
         let form = host.update(cx, |host, cx| {
-            let form =
-                cx.new(|_| Form::new(Target::Bundle("/tmp/TODO.pbapp".into()), host.send.clone()));
+            let form = cx.new(|_| {
+                Form::new(Target::Bundle("/tmp/Shared Note.pbapp".into()), host.send.clone())
+            });
             host.show_session_form(form.clone(), cx);
             form
         });

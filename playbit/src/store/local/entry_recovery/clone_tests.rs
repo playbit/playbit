@@ -3,14 +3,14 @@ use super::*;
 use crate::store::object_contract::{Acl, EntryAcl};
 
 #[test]
-fn copies_objects_and_append_logs_into_differently_keyed_volume() {
+fn copies_kv_and_append_logs_into_differently_keyed_volume() {
     // Preserve typed data, inherit destination permissions, and keep logs in service-backed volumes.
-    use crate::store::object_contract::{Grant, Subject, Value};
+    use crate::store::object_contract::{Grant, Subject};
     let directory = tempfile::tempdir().unwrap();
     let store = LocalStore::open(directory.path()).unwrap();
     let access = Access::owner(store.account.id);
     let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-        "../../../../../guests/todo/playbit-volumes.json"
+        "../../../../../guests/scorekeeper/playbit-volumes.json"
     ))
     .unwrap()
     .for_role(crate::package::AutomaticVolumeRole::Session);
@@ -18,20 +18,8 @@ fn copies_objects_and_append_logs_into_differently_keyed_volume() {
         store.initialize_root(Id::generate().unwrap(), "Source", true, &declaration).unwrap();
     let destination = store.create_volume("Destination", true).unwrap();
     let database = &declaration.databases[0];
-    let crate::store::InitialDatabaseKind::ObjectDb { schema, .. } = &database.kind else {
-        panic!("object fixture")
-    };
-    let (ty, definition) = schema.types.iter().next().unwrap();
-    let field = *definition.fields.iter().find(|(_, f)| f.name == "title").unwrap().0;
     let address = EntryAddress { volume: source.id, entry: database.id };
-    let record = store
-        .create_object_with_fields(
-            &access,
-            address,
-            *ty,
-            &BTreeMap::from([(field, Some(vec![Value::Text("copied".into())]))]),
-        )
-        .unwrap();
+    store.kv_put(&access, address, b"key", b"copied").unwrap();
     let target = EntryAddress { volume: destination.id, entry: EntryId::generate().unwrap() };
     store
         .set_entry_permissions(
@@ -53,21 +41,14 @@ fn copies_objects_and_append_logs_into_differently_keyed_volume() {
         .join(destination.id.to_string())
         .join(DatabaseId::Entry(target.entry).file_name());
     fs::write(orphan, b"interrupted prepared backing").unwrap();
-    store.clone_database(&access, address, target, None, "Objects").unwrap();
+    store.clone_database(&access, address, target, None, "Settings").unwrap();
     assert_eq!(
         store.entry_details(&access, target.volume, target.entry).unwrap().permissions,
         EntryAcl::Inherit
     );
-    assert_eq!(store.read_object(&access, target, record.object_id).unwrap(), record);
-    store
-        .edit_fields(
-            &access,
-            target,
-            record.object_id,
-            &BTreeMap::from([(field, Some(vec![Value::Text("changed".into())]))]),
-        )
-        .unwrap();
-    assert_eq!(store.read_object(&access, address, record.object_id).unwrap(), record);
+    assert_eq!(store.kv_read(&access, target, b"key", 0, 64, None).unwrap().bytes, b"copied");
+    store.kv_put(&access, target, b"key", b"changed").unwrap();
+    assert_eq!(store.kv_read(&access, address, b"key", 0, 64, None).unwrap().bytes, b"copied");
     let log = store.create_bloblog(&access, source.id, "Log").unwrap();
     store.bloblog_put(&access, source.id, log.id, &[b"one".to_vec(), b"two".to_vec()]).unwrap();
     let target = EntryAddress { volume: destination.id, entry: EntryId::generate().unwrap() };

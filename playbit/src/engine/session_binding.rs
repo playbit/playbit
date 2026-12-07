@@ -49,17 +49,12 @@ impl Binding {
         )?;
         let mut volumes = super::session_context::volumes(&services.store, &session, &grants)
             .map_err(context_error)?;
-        let automatic = if session.shared_volume.is_some()
-            || services
-                .store
-                .has_automatic_scopes(&session.id)
-                .map_err(crate::runtime::store_bridge::error)?
+        let mut automatic = [session.root_volume; 6];
+        for (id, volume) in
+            automatic.iter_mut().zip(volumes.iter().filter(|volume| volume.role != 0))
         {
-            let scopes = volumes.get(..6).ok_or(HostError::InvalidArgument)?;
-            std::array::from_fn(|index| StoreId::from_bytes(scopes[index].id))
-        } else {
-            [session.root_volume; 6]
-        };
+            *id = StoreId::from_bytes(volume.id);
+        }
         let bundle_id =
             *StoreId::generate().map_err(crate::runtime::store_bridge::error)?.as_bytes();
         volumes.push(super::session_context::bundle_volume(bundle_id));

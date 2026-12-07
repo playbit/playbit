@@ -430,38 +430,59 @@ impl LocalStore {
         expected: Option<[u8; 32]>,
     ) -> Result<()> {
         let index = self.db(stage.volume, DatabaseId::Index)?;
-        let snapshot = index.begin_read()?;
-        let mut usage = ns::payloads::Usage::load(&snapshot)?;
-        let plan = read(stage, |row, bytes, retained| {
-            usage.include(&snapshot, &row.source, bytes, retained)
-        })?;
-        if plan.as_ref().map(|(_, digest)| *digest) != expected {
-            return Err(Error::corrupt("namespace plan differs from publication intent"));
-        }
-        let before = Ledger::load_read(&snapshot)?;
-        drop(snapshot);
-        let mut after = before.clone();
-        if let Some((plan, _)) = &plan {
-            after.apply_receipt(&plan.rows)?;
-        }
-        drop(plan);
-        // The volume publication gate excludes local authoring through this
-        // transaction. Root equality cannot skip replica-local observations.
-        let mut tx = index.begin_write(now_unix_secs())?;
-        after.write_changes(&before, &mut tx.local_indexes())?;
-        drop(after);
-        drop(before);
-        let copied = read(stage, |row, bytes, retained| {
-            ns::payloads::retain(&mut tx.local_indexes(), row, bytes, retained)
-        })?;
-        if copied.as_ref().map(|(_, digest)| *digest) != expected {
-            return Err(Error::corrupt("namespace payloads changed during replay"));
-        }
-        drop(copied);
-        cut::project(&tx)?.write_current(&mut tx.local_indexes())?;
-        tx.commit()?;
-        Ok(())
+        apply_plan(&index, stage, expected)
     }
+}
+
+#[cfg(any(feature = "connected-engine", test))]
+pub(super) fn qualify_fresh_world(stage: &ReceivedVolume) -> Result<()> {
+    let mut rows = ns::receipt::capture(&stage.metadata.begin_read()?, None)?;
+    let mut ids = BTreeSet::new();
+    for row in &rows {
+        add_ids(&mut ids, &row.source)?;
+    }
+    let dictionary: Arc<[_]> = ids.into_iter().collect::<Vec<_>>().into();
+    admit_size(rows.len(), dictionary.len())?;
+    for row in &mut rows {
+        row.source.observed.compact(&dictionary)?;
+    }
+    rows.sort_by_cached_key(|row| row.source.id().expect("validated namespace witness"));
+    Plan { dictionary, rows }.write(stage)?;
+    let expected = read(stage, |_, _, _| Ok(()))?.map(|(_, digest)| digest);
+    apply_plan(&stage.metadata, stage, expected)
+}
+
+fn apply_plan(index: &Database, stage: &ReceivedVolume, expected: Option<[u8; 32]>) -> Result<()> {
+    let snapshot = index.begin_read()?;
+    let mut usage = ns::payloads::Usage::load(&snapshot)?;
+    let plan =
+        read(stage, |row, bytes, retained| usage.include(&snapshot, &row.source, bytes, retained))?;
+    if plan.as_ref().map(|(_, digest)| *digest) != expected {
+        return Err(Error::corrupt("namespace plan differs from publication intent"));
+    }
+    let before = Ledger::load_read(&snapshot)?;
+    drop(snapshot);
+    let mut after = before.clone();
+    if let Some((plan, _)) = &plan {
+        after.apply_receipt(&plan.rows)?;
+    }
+    drop(plan);
+    // The volume publication gate excludes local authoring through this
+    // transaction. Root equality cannot skip replica-local observations.
+    let mut tx = index.begin_write(now_unix_secs())?;
+    after.write_changes(&before, &mut tx.local_indexes())?;
+    drop(after);
+    drop(before);
+    let copied = read(stage, |row, bytes, retained| {
+        ns::payloads::retain(&mut tx.local_indexes(), row, bytes, retained)
+    })?;
+    if copied.as_ref().map(|(_, digest)| *digest) != expected {
+        return Err(Error::corrupt("namespace payloads changed during replay"));
+    }
+    drop(copied);
+    cut::project(&tx)?.write_current(&mut tx.local_indexes())?;
+    tx.commit()?;
+    Ok(())
 }
 
 // Only source reads use the reconciled stage. Local qualification is the exact

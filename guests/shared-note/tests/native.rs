@@ -109,8 +109,7 @@ impl Owner {
     fn settle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            for (generation, token, creation) in self.inbox.ready() {
-                assert!(!creation);
+            for (generation, token) in self.inbox.ready() {
                 self.guest.notify_data(generation, token).unwrap();
             }
             if self.guest.has_ready_work(Instant::now()) {
@@ -341,12 +340,12 @@ impl Fixture {
         } else {
             data
         };
-        self.guest
-            .queue_event(
-                self.guest.generation(),
-                Event { object_id: 0, kind, target, data: data.to_vec() },
-            )
-            .unwrap();
+        let event = Event { object_id: 0, kind, target, data: data.to_vec() };
+        if kind == EventKind::TextChanged {
+            playbit::runtime::syscall::validate_input(&self.view, &event)
+                .expect("the rendered field accepts typing while file I/O is pending");
+        }
+        self.guest.queue_event(self.guest.generation(), event).unwrap();
         self.pump();
     }
     fn ready(&mut self, index: u64, result: HostResult<Output>) {
@@ -390,6 +389,35 @@ impl Fixture {
             }
         }
         find(&self.view, text)
+    }
+}
+#[test]
+fn save_during_background_read_commits_the_submitted_draft() {
+    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
+        let mut fixture = Fixture::new(backend);
+        fixture.load(1, "Original");
+        fixture.input(EventKind::DataChanged, 0, &[]);
+        fixture.open(4, FILE_READ);
+        assert!(fixture.text("Loading note…"));
+        fixture.input(EventKind::TextChanged, 1, b"Offline edit");
+        playbit::runtime::syscall::validate_input(
+            &fixture.view,
+            &Event { object_id: 0, kind: EventKind::Click, target: 2, data: vec![] },
+        )
+        .expect("Save is available for edits during a refresh");
+        fixture.input(EventKind::Submit, 1, b"Offline edit");
+        assert!(fixture.text("Saving note…"));
+        fixture.input(EventKind::TextChanged, 1, b"Later draft");
+        fixture.open(6, FILE_WRITE);
+        assert_eq!(
+            fixture.records.lock().unwrap().calls[6].action,
+            Action::Write { offset: 0, bytes: b"Offline edit".to_vec() },
+        );
+        fixture
+            .ready(8, Ok(Output::Close { error: 0, publication: FILE_PUBLISHED, recovery: None }));
+        fixture.load(9, "Offline edit");
+        assert!(fixture.text("Offline edit"));
+        assert_eq!(fixture.draft(), "Later draft");
     }
 }
 #[test]

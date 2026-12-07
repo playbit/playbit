@@ -29,7 +29,7 @@ async function seed() {
     const writer = await file.createWritable(); await writer.write(new Uint8Array(10 * 1024 * 1024)); await writer.close();
     localStorage.setItem('playbit-invitation', 'old-secret'); sessionStorage.setItem('playbit-old', 'old-secret');
     const cache = await caches.open('playbit-reset-fixture'); await cache.put('/fixture', new Response('old-secret'));
-    output.textContent = 'Prepared four account databases, 10 MiB app data and cached invitation. Open a local TODO in another tab, then sign out here.';
+    output.textContent = 'Prepared four account databases, 10 MiB app data and cached invitation. Open Shared Note in another tab, then sign out here.';
 }
 document.querySelector('#seed').onclick = () => seed().catch(error => { output.textContent = error.message; });
 document.querySelector('#reset').onclick = () => {

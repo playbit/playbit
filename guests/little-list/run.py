@@ -25,14 +25,16 @@ def main():
     saved_path = work / "session.json"
     session = json.loads(saved_path.read_text()) if saved_path.exists() else None
     if not session or session["resolved_build_id"] != build["build_id"]:
-        args = [str(pb), "session", "create", build["bundle"]]
-        if session:
-            print("Opening the new build with your saved list…", flush=True)
-            args.extend(["--root-volume", session["root_volume"]])
-
-        # Save before launching so an interrupted join can reuse the same session.
-        print(args)
-        session = json.loads(subprocess.check_output(args, cwd=guest, env=env, text=True))
+        if session and session.get("shared_volume"):
+            update = subprocess.check_output(
+                [str(pb), "run", "--session", session["id"], build["bundle"]],
+                cwd=guest, env=env, text=True)
+            session = json.loads(update)["session"]
+        else:
+            if session:
+                print(f"Your World list is still available in session {session['id']}.", flush=True)
+            session = json.loads(subprocess.check_output(
+                [str(pb), "session", "create", build["bundle"]], cwd=guest, env=env, text=True))
 
         temporary = saved_path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(session, indent=2) + "\n")

@@ -156,7 +156,7 @@ pub struct Admission {
     pub display_name: String,
     /// Sent only to the authenticated owner in the private, build-matched IPC archive.
     #[serde(skip)]
-    pub(crate) session_reference: crate::store::SessionReference,
+    pub(crate) session_reference: Option<crate::store::SessionReference>,
     pub instance: SessionInstance,
     pub context: Context,
     pub session: crate::store::Session,
@@ -198,7 +198,7 @@ pub(super) mod registry {
     use super::*;
     use crate::engine::{Result, ipc::codec, process_owner::Owner};
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         fs::{self, File, OpenOptions},
         io::{Read, Write},
         os::{
@@ -241,6 +241,7 @@ pub(super) mod registry {
         incarnation: Id,
         records: Vec<Record>,
         owners: BTreeMap<Id, Owner>,
+        private: BTreeSet<Id>,
         failed: bool,
         startup: BTreeMap<Id, Startup>,
     }
@@ -408,6 +409,7 @@ pub(super) mod registry {
                 incarnation,
                 records,
                 owners,
+                private: BTreeSet::new(),
                 failed: false,
                 startup: BTreeMap::new(),
             };
@@ -425,17 +427,32 @@ pub(super) mod registry {
                 Ok(())
             }
         }
+        fn persistent_records(&self, records: &[Record]) -> Records {
+            Records(
+                records
+                    .iter()
+                    .filter(|record| !self.is_private(record.instance.id))
+                    .cloned()
+                    .collect(),
+            )
+        }
         fn persist(&mut self) -> Result<()> {
-            let bytes = codec::encode(&Records(self.records.clone()), MAX_BYTES)?;
+            let bytes = codec::encode(&self.persistent_records(&self.records), MAX_BYTES)?;
             self.persist_bytes(&bytes)
+        }
+        fn persist_instance(&mut self, id: Id) -> Result<()> {
+            if self.is_private(id) {
+                return Ok(());
+            }
+            self.persist()
         }
         fn persist_candidate(&mut self, records: Vec<Record>) -> Result<()> {
             // Serialization/size rejection is definitive and leaves every live
             // binding intact. Only disk failure after admission is uncertain.
-            let candidate = Records(records);
-            let bytes = codec::encode(&candidate, MAX_BYTES - OWNER_RESERVATION)?;
+            let bytes =
+                codec::encode(&self.persistent_records(&records), MAX_BYTES - OWNER_RESERVATION)?;
             self.persist_bytes(&bytes)?;
-            self.records = candidate.0;
+            self.records = records;
             Ok(())
         }
         fn persist_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -464,11 +481,14 @@ pub(super) mod registry {
             self.incarnation
         }
         pub fn descriptor(&self, instance: Id) -> Result<SessionInstance> {
+            self.descriptor_ref(instance).cloned()
+        }
+        pub(crate) fn descriptor_ref(&self, instance: Id) -> Result<&SessionInstance> {
             self.available()?;
             self.records
                 .iter()
                 .find(|record| record.instance.id == instance)
-                .map(|record| record.instance.clone())
+                .map(|record| &record.instance)
                 .ok_or_else(|| "Unknown session instance".into())
         }
         pub fn inspect(&self, request: Id) -> Result<Option<SessionInstance>> {
@@ -486,7 +506,11 @@ pub(super) mod registry {
                 .records
                 .iter()
                 .filter(|record| {
-                    matches!(record.instance.state, State::Owned | State::Unknown | State::Draining)
+                    !self.is_private(record.instance.id)
+                        && matches!(
+                            record.instance.state,
+                            State::Owned | State::Unknown | State::Draining
+                        )
                 })
                 .map(|record| record.instance.session.clone())
                 .collect::<Vec<_>>();
@@ -615,6 +639,7 @@ pub(super) mod registry {
             self.records
                 .iter()
                 .rev()
+                .filter(|record| !self.is_private(record.instance.id))
                 .filter(|record| {
                     if terminal(record.instance.state) {
                         terminal_count += 1;
@@ -697,7 +722,7 @@ pub(super) mod registry {
                 })
                 .collect()
         }
-        /// Snapshot candidates on the owner thread. The removal worker checks
+        /// Snapshot writers to the account store. The removal worker checks
         /// their session and kernel process identities before sending Quit.
         pub fn writer_candidates(&self, account: Id) -> Result<Vec<LaunchOwner>> {
             self.available()?;
@@ -706,6 +731,7 @@ pub(super) mod registry {
                 .iter()
                 .filter(|record| {
                     record.instance.account == account
+                        && !self.is_private(record.instance.id)
                         && !terminal(record.instance.state)
                         && record.owner.is_some()
                 })
@@ -842,42 +868,106 @@ pub(super) mod registry {
             for mount in instance.host_mounts.iter_mut() {
                 mount.id = Id::generate()?;
             }
-            self.reserve_from(incarnation, instance, Some(prior))
+            self.reserve_from(incarnation, instance, Some(prior), false)
         }
         pub fn reserve(
             &mut self,
             incarnation: Id,
             instance: SessionInstance,
         ) -> Result<SessionInstance> {
-            self.reserve_from(incarnation, instance, None)
+            self.reserve_from(incarnation, instance, None, false)
+        }
+        pub fn is_private(&self, instance: Id) -> bool {
+            self.private.contains(&instance)
+        }
+        pub fn retire_private(&mut self, session: &str) -> Result<()> {
+            self.records.retain(|record| {
+                let id = record.instance.id;
+                if record.instance.session == session && self.private.remove(&id) {
+                    self.owners.remove(&id);
+                    self.startup.remove(&id);
+                    return false;
+                }
+                true
+            });
+            Ok(())
+        }
+        /// A new private grant is published only after its backing snapshot is ready.
+        pub fn set_private_grants(
+            &mut self,
+            session: &str,
+            grants: Vec<PersonalVolumeGrant>,
+        ) -> Result<()> {
+            let record = self
+                .records
+                .iter_mut()
+                .find(|record| {
+                    record.instance.session == session && self.private.contains(&record.instance.id)
+                })
+                .ok_or("Incognito run ended")?;
+            if grants.len() + 7 > playbit_api::abi::syscall::MAX_VOLUMES
+                || grants.iter().enumerate().any(|(at, grant)| {
+                    grant.volume == record.instance.root
+                        || grants[..at].iter().any(|prior| prior.volume == grant.volume)
+                })
+            {
+                return Err("Invalid private volume selection".into());
+            }
+            let revision =
+                record.mount_revision.checked_add(1).ok_or("Mount revision exhausted")?;
+            record.instance.extra_volumes = grants;
+            record.mount_revision = revision;
+            Ok(())
+        }
+        pub fn reserve_private(
+            &mut self,
+            incarnation: Id,
+            instance: SessionInstance,
+        ) -> Result<SessionInstance> {
+            if instance.restore_host_mounts || !instance.host_mounts.is_empty() {
+                return Err("Incognito runs do not expose host folders".into());
+            }
+            self.reserve_from(incarnation, instance, None, true)
+        }
+        fn prior_reservation(
+            &self,
+            instance: &SessionInstance,
+            private: bool,
+        ) -> Result<Option<SessionInstance>> {
+            let Some(previous) = self
+                .records
+                .iter()
+                .find(|record| record.instance.launch_request == instance.launch_request)
+            else {
+                return Ok(None);
+            };
+            let binding = &previous.instance;
+            if self.is_private(binding.id) != private
+                || (private && binding.id != instance.id)
+                || binding.account != instance.account
+                || binding.session != instance.session
+                || binding.build != instance.build
+                || binding.root != instance.root
+                || binding.extra_volumes != instance.extra_volumes
+                || binding.host_mounts != instance.host_mounts
+                || binding.restore_host_mounts != instance.restore_host_mounts
+            {
+                return Err(
+                    "Launch request is already bound to another session-instance contract".into()
+                );
+            }
+            Ok(Some(binding.clone()))
         }
         fn reserve_from(
             &mut self,
             incarnation: Id,
             mut instance: SessionInstance,
             restored_from: Option<Id>,
+            private: bool,
         ) -> Result<SessionInstance> {
             self.available()?;
-            if let Some(previous) = self
-                .records
-                .iter()
-                .find(|record| record.instance.launch_request == instance.launch_request)
-            {
-                let binding = &previous.instance;
-                if binding.account != instance.account
-                    || binding.session != instance.session
-                    || binding.build != instance.build
-                    || binding.root != instance.root
-                    || binding.extra_volumes != instance.extra_volumes
-                    || binding.host_mounts != instance.host_mounts
-                    || binding.restore_host_mounts != instance.restore_host_mounts
-                {
-                    return Err(
-                        "Launch request is already bound to another session-instance contract"
-                            .into(),
-                    );
-                }
-                return Ok(binding.clone());
+            if let Some(binding) = self.prior_reservation(&instance, private)? {
+                return Ok(binding);
             }
             if incarnation != self.incarnation {
                 return Err(
@@ -901,10 +991,14 @@ pub(super) mod registry {
                     this launch did not start"
                     .into());
             }
-            instance.id = Id::generate()?;
+            if !private {
+                instance.id = Id::generate()?;
+            }
             instance.owner_generation = 0;
             instance.state = State::Reserved;
-            if !valid(&instance) {
+            if !valid(&instance)
+                || self.records.iter().any(|record| record.instance.id == instance.id)
+            {
                 return Err("Invalid session-instance launch contract".into());
             }
             let mut candidate = self.records.clone();
@@ -924,7 +1018,12 @@ pub(super) mod registry {
                 owner: None,
                 context: None,
             });
-            self.persist_candidate(candidate)?;
+            if private {
+                self.private.insert(instance.id);
+                self.records = candidate;
+            } else {
+                self.persist_candidate(candidate)?;
+            }
             Ok(instance)
         }
         pub fn claim(
@@ -974,7 +1073,7 @@ pub(super) mod registry {
             record.context = Some(context);
             let descriptor = record.instance.clone();
             self.owners.insert(instance, owner);
-            self.persist()?;
+            self.persist_instance(instance)?;
             Ok((descriptor, context))
         }
         pub fn authorize(&self, context: Context, stream: &UnixStream) -> Result<SessionInstance> {
@@ -1075,7 +1174,7 @@ pub(super) mod registry {
             record.context = Some(context);
             let instance = record.instance.clone();
             self.owners.insert(prior.instance, owner);
-            self.persist()?;
+            self.persist_instance(prior.instance)?;
             Ok((instance, context))
         }
         pub fn owns_context(&self, context: Context) -> bool {
@@ -1104,7 +1203,7 @@ pub(super) mod registry {
                 .ok_or("Unknown exited session instance")?;
             record.context = None;
             record.instance.state = State::Exited;
-            self.persist()
+            self.persist_instance(instance)
         }
         /// Binding validation rejected the first claim before guest execution.
         /// Never retire an owned instance on a later or competing claim failure.
@@ -1121,7 +1220,7 @@ pub(super) mod registry {
                 record.context.is_some(),
             ) {
                 record.instance.state = State::LaunchFailed;
-                self.persist()?;
+                self.persist_instance(instance)?;
             }
             Ok(())
         }
@@ -1144,7 +1243,7 @@ pub(super) mod registry {
             }
             record.instance.state = State::LaunchFailed;
             let descriptor = record.instance.clone();
-            self.persist()?;
+            self.persist_instance(instance)?;
             Ok(descriptor)
         }
         pub fn active(&self) -> bool {
@@ -1204,6 +1303,35 @@ pub(super) mod registry {
             registry.reserve(epoch, contract(request)).unwrap();
         }
         #[test]
+        fn incognito_ownership_and_mount_changes_expire_at_restart() {
+            let dir = tempfile::tempdir().unwrap();
+            let epoch = Id::generate().unwrap();
+            let mut registry = Registry::open(dir.path(), epoch).unwrap();
+            let ordinary = registry.reserve(epoch, contract(Id::generate().unwrap())).unwrap();
+            let mut candidate = contract(Id::generate().unwrap());
+            candidate.id = Id::generate().unwrap();
+            candidate.session = crate::identifier::encode(&[99; 32]);
+            let private = registry.reserve_private(epoch, candidate).unwrap();
+            assert!(
+                registry.startup_progress().iter().all(|progress| progress.instance != private.id)
+            );
+            let (_client, peer) = UnixStream::pair().unwrap();
+            let (_, context) = registry.claim(private.id, &peer).unwrap();
+            let grants =
+                vec![PersonalVolumeGrant { volume: Id::generate().unwrap(), write: false }];
+            registry.set_private_grants(&private.session, grants.clone()).unwrap();
+            assert_eq!(registry.authorize(context, &peer).unwrap().extra_volumes, grants);
+            assert_eq!(registry.mount_revision(private.id), 1);
+            assert!(registry.active_sessions().is_empty());
+            assert!(registry.writer_candidates(private.account).unwrap().is_empty());
+            registry.reject_unclaimed(ordinary.id).unwrap();
+            drop(registry);
+            let recovered = Registry::open(dir.path(), Id::generate().unwrap()).unwrap();
+            assert!(!recovered.owns_context(context));
+            assert!(recovered.descriptor(private.id).is_err());
+        }
+
+        #[test]
         fn watches_begin_at_claim_and_preserve_unknown_survivors() {
             let dir = tempfile::tempdir().unwrap();
             let epoch = Id::generate().unwrap();
@@ -1220,6 +1348,8 @@ pub(super) mod registry {
             let (_client, server) = UnixStream::pair().unwrap();
             registry.claim(second.id, &server).unwrap();
             assert_eq!(registry.active_sessions(), vec![second.session.clone()]);
+            assert!(matches!(registry.writer_candidates(second.account).unwrap().as_slice(),
+                [writer] if writer.instance.id == second.id));
             registry.owner_exited(second.id).unwrap();
             assert!(registry.active_sessions().is_empty());
         }

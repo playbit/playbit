@@ -4,7 +4,6 @@ use crate::ui::desktop::sign_in::flow::{ProfileChange, Ticket};
 
 pub(super) enum Retirement {
     SignOut,
-    Channel(crate::release_channel::ReleaseChannel),
     Profile(Option<Ticket>, ProfileChange),
 }
 impl Shell {
@@ -35,12 +34,6 @@ impl Shell {
         };
         match action {
             Retirement::SignOut => self.begin_sign_out(cx),
-            Retirement::Channel(channel) => {
-                if let Err(error) = self.switch_channel(channel, cx) {
-                    self.error = error;
-                    cx.notify();
-                }
-            }
             Retirement::Profile(ticket, change) => self.change_sign_in_profile(ticket, change, cx),
         }
     }

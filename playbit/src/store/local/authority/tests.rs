@@ -213,6 +213,15 @@ fn capture(store: &LocalStore, volume: Id) -> received::ReceivedVolume {
     stage
 }
 
+#[cfg(all(feature = "process", not(target_os = "ios")))]
+impl LocalStore {
+    pub(crate) fn restore_test_catalog_authority(&self, volume: Id) {
+        let mut stage = capture(self, volume);
+        stage.qualify_authority();
+        self.adopt_received_volume(&Access::owner(self.account().id), &stage).unwrap();
+    }
+}
+
 fn entry_capture(store: &LocalStore, volume: Id, entry: EntryId) -> received::ReceivedVolume {
     let stage = store.prepare_received_entry(EntryAddress { volume, entry }).unwrap();
     let index = store.db(volume, DatabaseId::Index).unwrap();
@@ -437,20 +446,13 @@ fn content_paths_stop_but_owner_can_manage_permissions() {
     let (_directory, store, volume, access) = setup();
     let blob = store.create_blob(&access, volume.id, "blob", b"data").unwrap().id;
     let log = store.create_bloblog(&access, volume.id, "log").unwrap().id;
-    let object = store
-        .create_database(
-            &access,
-            volume.id,
-            "objects",
-            EntryKind::ObjectDb { schema: Schema::default() },
-        )
-        .unwrap()
-        .id;
+    let object =
+        store.create_database(&access, volume.id, "objects", EntryKind::KvDb {}).unwrap().id;
     let address = EntryAddress { volume: volume.id, entry: object };
     store.invalidate_authority(&access, volume.id).unwrap();
-    denied(store.schema(&access, address));
-    denied(store.read_object(&access, address, Id::from_bytes([8; 16])));
-    denied(store.establish_schema(&access, address, &Schema::default()));
+    denied(store.kv_keys(&access, address, None, None, 1));
+    denied(store.kv_read(&access, address, b"key", 0, 64, None));
+    denied(store.kv_put(&access, address, b"key", b"new"));
     denied(store.bloblog_get(&access, volume.id, log, None));
     denied(store.bloblog_put(&access, volume.id, log, &[b"blocked".to_vec()]));
     denied(store.write_blob(&access, volume.id, blob, b"blocked"));

@@ -9,7 +9,8 @@ pub const IMPORT_MODULE: &str = "playbit";
 pub const MAIN_EXPORT: &str = "pb_main";
 pub const MEMORY_EXPORT: &str = "memory";
 pub const MAX_CALL_BYTES: usize = 64 * 1024 * 1024;
-/// Logical data values and query output retain their independent 1 MiB budget.
+/// Maximum staging size for bounded arrays of ABI records.
+pub const MAX_RECORD_ARRAY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DATA_BYTES: usize = 1024 * 1024;
 /// Timestamp-independent envelope charge, including the payload length.
 pub const EVENT_QUEUE_OVERHEAD: usize = 24;
@@ -20,17 +21,6 @@ pub const MAX_EVENT_BYTES: usize =
 pub const MAX_RANDOM_BYTES: usize = 64 * 1024;
 pub const MAX_QUEUED_EVENTS: usize = 256;
 pub const MAX_QUEUED_EVENT_BYTES: usize = 1024 * 1024;
-pub const MAX_PAGE_OBJECTS: u32 = 64;
-pub const MAX_FIELDS: u32 = 256;
-pub const MAX_VALUES: u32 = 4096;
-pub const MAX_QUERY_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
-/// All fixed output arrays and variable bytes fit one 16 MiB query budget.
-/// Value records include a complete 15-byte database/blob identity.
-pub const MAX_PAGE_VALUES: u32 = ((MAX_QUERY_SCRATCH_BYTES
-    - MAX_PAGE_OBJECTS as usize * MAX_FIELDS as usize * core::mem::size_of::<super::data::Field>()
-    - MAX_DATA_BYTES
-    - MAX_PAGE_OBJECTS as usize * core::mem::size_of::<super::data::ObjectInfo>())
-    / core::mem::size_of::<super::data::Value>()) as u32;
 pub const MAX_VOLUMES: usize = 256;
 pub const MAX_PENDING_OPERATIONS: usize = 64;
 pub const MAX_STRING_BYTES: usize = 4096;
@@ -48,7 +38,6 @@ const _: () = assert!(MAX_PENDING_OPERATIONS * 8 <= MAX_EVENT_BYTES);
 const _: () = assert!(MAX_CALL_BYTES <= i32::MAX as usize);
 const _: () = assert!(MAX_DATA_BYTES <= MAX_CALL_BYTES);
 const _: () = assert!(MAX_RANDOM_BYTES <= MAX_CALL_BYTES);
-const _: () = assert!(MAX_QUERY_SCRATCH_BYTES >= MAX_DATA_BYTES);
 
 /// Startup argument names and capability names share one grammar: 1 to 128
 /// bytes of lowercase ASCII letters, digits, '.', '_' or '-'.
@@ -117,6 +106,8 @@ pub const MAX_WAKE_DELAY_MS: u32 = 86_400_000;
 
 pub type Id = [u8; 16];
 
+/// The retired object-database opcodes 0x102–0x105, 0x114–0x115 and
+/// 0x130–0x137 remain unassigned and return Unsupported.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u32)]
 pub enum Opcode {
@@ -143,14 +134,8 @@ pub enum Opcode {
     ChannelBegin = 0x161,
     ChannelTake = 0x162,
     SessionInfo = 0x163,
-    SchemaReadBegin = 0x102,
-    SchemaReadTake = 0x103,
-    SchemaEstablishBegin = 0x104,
-    SchemaEstablishTake = 0x105,
     EntryResolveBegin = 0x106,
     EntryResolveTake = 0x107,
-    ObjectCreateBegin = 0x114,
-    ObjectCreatePoll = 0x115,
     FileCopyBegin = 0x116,
     FileCopyPoll = 0x117,
     FileReadBegin = 0x124,
@@ -159,14 +144,6 @@ pub enum Opcode {
     FileWriteTake = 0x127,
     FileSelectBegin = 0x122,
     FileSelectPoll = 0x123,
-    ObjectReadBegin = 0x130,
-    ObjectReadTake = 0x131,
-    ObjectEditBegin = 0x132,
-    ObjectEditTake = 0x133,
-    ObjectQueryBegin = 0x134,
-    ObjectQueryTake = 0x135,
-    ObjectFieldReadAuthenticatedBegin = 0x136,
-    ObjectFieldReadAuthenticatedTake = 0x137,
     KvKeysBegin = 0x140,
     KvKeysTake = 0x141,
     KvReadBegin = 0x142,
@@ -232,14 +209,8 @@ pub const REGISTRY: &[(Opcode, &str)] = &[
     (Opcode::ChannelOpen, "session.channel"),
     (Opcode::ChannelBegin, "session.channel.begin"),
     (Opcode::ChannelTake, "session.channel.take"),
-    (Opcode::SchemaReadBegin, "object.schema.read.begin"),
-    (Opcode::SchemaReadTake, "object.schema.read.take"),
-    (Opcode::SchemaEstablishBegin, "object.schema.establish.begin"),
-    (Opcode::SchemaEstablishTake, "object.schema.establish.take"),
     (Opcode::EntryResolveBegin, "entry.resolve.begin"),
     (Opcode::EntryResolveTake, "entry.resolve.take"),
-    (Opcode::ObjectCreateBegin, "object.create.begin"),
-    (Opcode::ObjectCreatePoll, "object.create.poll"),
     (Opcode::FileCopyBegin, "file.copy.begin"),
     (Opcode::FileCopyPoll, "file.copy.poll"),
     (Opcode::FileReadBegin, "file.read.begin"),
@@ -248,14 +219,6 @@ pub const REGISTRY: &[(Opcode, &str)] = &[
     (Opcode::FileWriteTake, "file.write.take"),
     (Opcode::FileSelectBegin, "file.select.begin"),
     (Opcode::FileSelectPoll, "file.select.poll"),
-    (Opcode::ObjectReadBegin, "object.read.begin"),
-    (Opcode::ObjectReadTake, "object.read.take"),
-    (Opcode::ObjectEditBegin, "object.edit.begin"),
-    (Opcode::ObjectEditTake, "object.edit.take"),
-    (Opcode::ObjectQueryBegin, "object.query.begin"),
-    (Opcode::ObjectQueryTake, "object.query.take"),
-    (Opcode::ObjectFieldReadAuthenticatedBegin, "object.field.read-authenticated.begin"),
-    (Opcode::ObjectFieldReadAuthenticatedTake, "object.field.read-authenticated.take"),
     (Opcode::KvKeysBegin, "kv.keys.begin"),
     (Opcode::KvKeysTake, "kv.keys.take"),
     (Opcode::KvReadBegin, "kv.read.begin"),
@@ -309,14 +272,8 @@ impl Opcode {
             0x161 => Some(Self::ChannelBegin),
             0x162 => Some(Self::ChannelTake),
             0x163 => Some(Self::SessionInfo),
-            0x102 => Some(Self::SchemaReadBegin),
-            0x103 => Some(Self::SchemaReadTake),
-            0x104 => Some(Self::SchemaEstablishBegin),
-            0x105 => Some(Self::SchemaEstablishTake),
             0x106 => Some(Self::EntryResolveBegin),
             0x107 => Some(Self::EntryResolveTake),
-            0x114 => Some(Self::ObjectCreateBegin),
-            0x115 => Some(Self::ObjectCreatePoll),
             0x116 => Some(Self::FileCopyBegin),
             0x117 => Some(Self::FileCopyPoll),
             0x124 => Some(Self::FileReadBegin),
@@ -325,14 +282,6 @@ impl Opcode {
             0x127 => Some(Self::FileWriteTake),
             0x122 => Some(Self::FileSelectBegin),
             0x123 => Some(Self::FileSelectPoll),
-            0x130 => Some(Self::ObjectReadBegin),
-            0x131 => Some(Self::ObjectReadTake),
-            0x132 => Some(Self::ObjectEditBegin),
-            0x133 => Some(Self::ObjectEditTake),
-            0x134 => Some(Self::ObjectQueryBegin),
-            0x135 => Some(Self::ObjectQueryTake),
-            0x136 => Some(Self::ObjectFieldReadAuthenticatedBegin),
-            0x137 => Some(Self::ObjectFieldReadAuthenticatedTake),
             0x140 => Some(Self::KvKeysBegin),
             0x141 => Some(Self::KvKeysTake),
             0x142 => Some(Self::KvReadBegin),
@@ -478,6 +427,7 @@ impl TryFrom<i64> for Error {
 /// Existing IDs must never carry it; lifecycle, authority and completion are mandatory.
 pub const OPTIONAL_EVENT_KIND_BIT: u32 = 1 << 31;
 
+/// Event 7 belonged to the retired object database and stays unassigned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum EventKind {
@@ -487,7 +437,6 @@ pub enum EventKind {
     DataChanged = 4,
     PresenceChanged = 5,
     UpdateAvailable = 6,
-    ObjectCreationReady = 7,
     FileCopyReady = 8,
     FileSelectionReady = 9,
     Wake = 10,
@@ -909,16 +858,8 @@ mod tests {
             (11, "wake.after"),
             (21, "event.poll.deadline"),
             (0x163, "session.info"),
-            (0x102, "object.schema.read.begin"),
-            (0x103, "object.schema.read.take"),
-            (0x104, "object.schema.establish.begin"),
-            (0x105, "object.schema.establish.take"),
-            (0x114, "object.create.begin"),
-            (0x115, "object.create.poll"),
             (0x116, "file.copy.begin"),
             (0x117, "file.copy.poll"),
-            (0x136, "object.field.read-authenticated.begin"),
-            (0x137, "object.field.read-authenticated.take"),
             (0x124, "file.read.begin"),
             (0x125, "file.read.take"),
             (0x126, "file.write.begin"),
@@ -971,7 +912,6 @@ mod tests {
             Reader::new(&bytes[..7]).unwrap().operation_handle(),
             Err(Error::InvalidArgument)
         );
-        assert_eq!(EventKind::ObjectCreationReady as u32, 7);
         assert_eq!(EventKind::FileCopyReady as u32, 8);
         assert_eq!(EventKind::FileSelectionReady as u32, 9);
         assert_eq!(Opcode::FileCopyBegin as u32, 0x116);

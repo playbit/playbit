@@ -341,6 +341,40 @@ fn deleted_owner_grants_remain_publishable_until_ack_even_when_recovered_before_
 }
 
 #[test]
+fn withdrawal_acknowledgment_and_recovery_save_both_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = LocalStore::open(directory.path()).unwrap();
+    unlock(&store);
+    let mut recovery = store.recovery_state().unwrap().unwrap();
+    let owner = Access::owner(store.account.id);
+    for _ in 0..8 {
+        let volume = store.create_volume("Shared", true).unwrap().id;
+        store.grant_volume(&owner, volume, Id::from_bytes([9; 16]), true).unwrap();
+        store.delete_volume(volume).unwrap();
+        assert_eq!(store.volume_invitation_publications().unwrap(), [volume]);
+
+        recovery.revision += 1;
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let ack = threads.spawn(|| {
+                start.wait();
+                store.acknowledge_volume_invitation_withdrawal(
+                    volume,
+                    VolumeInvitationPublication::WITHDRAWAL_CLOCK,
+                )
+            });
+            start.wait();
+            store.save_recovery_state(&recovery).unwrap();
+            ack.join().unwrap().unwrap();
+        });
+    }
+    drop(store);
+    let reopened = LocalStore::open(directory.path()).unwrap();
+    assert_eq!(reopened.recovery_state().unwrap().unwrap().revision, recovery.revision);
+    assert!(reopened.volume_invitation_publications().unwrap().is_empty());
+}
+
+#[test]
 fn recipient_deletion_does_not_publish_an_owner_withdrawal() {
     let dir = tempfile::tempdir().unwrap();
     let owner = LocalStore::open(dir.path().join("owner")).unwrap();

@@ -61,12 +61,7 @@ impl Animal {
         UTF8String { prefix: self.prefix, link: self.link, secondary: b"1" }
     }
     pub fn favorite_numbers(&self) -> ListOfInteger<u16> {
-        ListOfInteger {
-            prefix: self.prefix,
-            link: self.link,
-            secondary: b"2",
-            _phantom: std::marker::PhantomData,
-        }
+        ListOfInteger::new(self.prefix, self.link, b"2")
     }
 }
 

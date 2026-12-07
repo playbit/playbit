@@ -25,7 +25,7 @@ fn call(operation: DataOperation) -> Arc<DataCall> {
     Arc::new(DataCall { volume: [4; 16], operation })
 }
 fn read() -> Arc<DataCall> {
-    call(DataOperation::Read { entry_id: [5; 15], object_id: [5; 16], fields: vec![[6; 16]] })
+    call(DataOperation::ResolveEntry { name: "data".into() })
 }
 impl Inbox {
     pub(in crate::engine) fn complete_test_roster(&self) {
@@ -161,7 +161,7 @@ fn reply_at(
             operation,
             mutation,
             kind: call.operation.kind() as u32,
-            revision: Some((
+            revision: (status != HostError::WouldBlock as i32).then_some((
                 match context {
                     crate::engine::service_call::Context::SessionInstance(context) => {
                         context.incarnation
@@ -321,22 +321,13 @@ fn retained_reads_wait_for_the_ordered_revision_and_invalidate_before_take() {
         assert!(matches!(request, Request::InstanceEvents { .. }));
         notice(&mut events, 1, 1);
         let (stream, request) = receive_request(&listener);
-        reply_at(
-            stream,
-            request,
-            Ok(DataResult::Object(crate::runtime::host::ObjectRecord {
-                id: [5; 16],
-                type_id: [7; 16],
-                fields: vec![],
-            })),
-            2,
-        );
+        reply_at(stream, request, Ok(DataResult::EntryResolved([5; 15])), 2);
         gate.recv().unwrap();
         notice(&mut events, 2, 2);
         gate.recv().unwrap();
         notice(&mut events, 3, 3);
         let (stream, request) = receive_request(&listener);
-        reply_at(stream, request, Ok(DataResult::Edited), 2);
+        reply_at(stream, request, Ok(DataResult::KvWritten), 2);
         end.recv().unwrap();
     });
     let read = host.begin_data(9, read()).unwrap();
@@ -357,19 +348,12 @@ fn retained_reads_wait_for_the_ordered_revision_and_invalidate_before_take() {
     let mutation = host
         .begin_data(
             9,
-            call(DataOperation::Edit {
-                entry_id: [5; 15],
-                object_id: [5; 16],
-                fields: vec![crate::runtime::host::FieldChange {
-                    field_id: [6; 16],
-                    values: Some(vec![crate::runtime::host::Value::Boolean(true)]),
-                }],
-            }),
+            call(DataOperation::KvPut { entry_id: [5; 15], key: b"key".to_vec(), value: vec![1] }),
         )
         .unwrap();
     wait(&wake, &inbox, |state| state.data_entry(mutation).unwrap().result.is_some());
     // A newer revision cannot turn a known committed edit into a failed edit.
-    assert_eq!(*host.peek_data(mutation).unwrap(), DataResult::Edited);
+    assert_eq!(*host.peek_data(mutation).unwrap(), DataResult::KvWritten);
     host.release_data(mutation);
     finish.send(()).unwrap();
     server.join().unwrap();
@@ -387,7 +371,7 @@ fn accepted_receipt_never_waits_for_a_later_context_notice() {
         assert!(matches!(request, Request::InstanceEvents { .. }));
         notice(&mut events, 1, 1);
         let (stream, request) = receive_request(&listener);
-        reply_at(stream, request, Ok(DataResult::Edited), 2);
+        reply_at(stream, request, Ok(DataResult::KvWritten), 2);
         stopping.recv().unwrap();
         let bytes = codec::encode(
             &Reply::InstanceEvents(super::super::service_events::Notice {
@@ -408,18 +392,12 @@ fn accepted_receipt_never_waits_for_a_later_context_notice() {
         end.recv().unwrap();
     });
     wait(&wake, &inbox, |state| state.event_sequence == 1);
-    let call = call(DataOperation::Edit {
-        entry_id: [5; 15],
-        object_id: [5; 16],
-        fields: vec![crate::runtime::host::FieldChange {
-            field_id: [6; 16],
-            values: Some(vec![crate::runtime::host::Value::Boolean(true)]),
-        }],
-    });
+    let call =
+        call(DataOperation::KvPut { entry_id: [5; 15], key: b"key".to_vec(), value: vec![1] });
     let token = host.begin_data(9, call.clone()).unwrap();
     wait(&wake, &inbox, |state| state.data_entry(token).unwrap().result.is_some());
     assert!(!inbox.waiting());
-    assert_eq!(*host.peek_data(token).unwrap(), DataResult::Edited);
+    assert_eq!(*host.peek_data(token).unwrap(), DataResult::KvWritten);
     stop.send(()).unwrap();
     wait(&wake, &inbox, |state| state.failure.is_some());
     assert_eq!(
@@ -427,7 +405,7 @@ fn accepted_receipt_never_waits_for_a_later_context_notice() {
         Some(super::super::service_events::StopReason::SelectedBuildChanged.message())
     );
     assert_eq!(inbox.ready().len(), 1);
-    assert_eq!(*host.peek_data(token).unwrap(), DataResult::Edited);
+    assert_eq!(*host.peek_data(token).unwrap(), DataResult::KvWritten);
     assert_eq!(host.begin_data(9, call), Err(HostError::Unavailable));
     host.release_data(token);
     assert!(inbox.idle());
@@ -444,16 +422,7 @@ fn unrelated_ordered_fence_preserves_a_retained_read_without_a_data_change() {
         let (mut events, _) = receive_request(&listener);
         notice(&mut events, 1, 1);
         let (stream, request) = receive_request(&listener);
-        reply_at(
-            stream,
-            request,
-            Ok(DataResult::Object(crate::runtime::host::ObjectRecord {
-                id: [5; 16],
-                type_id: [7; 16],
-                fields: vec![],
-            })),
-            1,
-        );
+        reply_at(stream, request, Ok(DataResult::EntryResolved([5; 15])), 1);
         gate.recv().unwrap();
         scoped_notice(&mut events, 2, 2, 1);
         gate.recv().unwrap();
@@ -675,15 +644,7 @@ fn begin_yields_and_only_notifies_after_the_ordered_revision() {
         let (stream, request) = receive_request(&listener);
         entered.send(()).unwrap();
         gate.recv().unwrap();
-        reply(
-            stream,
-            request,
-            Ok(DataResult::Object(crate::runtime::host::ObjectRecord {
-                id: [5; 16],
-                type_id: [7; 16],
-                fields: vec![],
-            })),
-        );
+        reply(stream, request, Ok(DataResult::EntryResolved([5; 15])));
         notice_gate.recv_timeout(Duration::from_secs(5)).unwrap();
         notice(&mut events, 1, 1);
         end.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -701,7 +662,7 @@ fn begin_yields_and_only_notifies_after_the_ordered_revision() {
     announce.send(()).unwrap();
     wait(&wake, &inbox, |state| available(state.data_entry(token).unwrap(), state.revision));
     let ready = inbox.ready();
-    assert_eq!(ready, vec![Ready { generation: 99, token, kind: EventKind::DataReady }]);
+    assert_eq!(ready, vec![Ready { generation: 99, token }]);
     assert!(inbox.ready().is_empty());
     inbox.defer(ready[0]);
     assert_eq!(inbox.ready(), ready);
@@ -734,16 +695,7 @@ fn permission_error_is_contained_and_does_not_retire_the_context() {
                 notice(&mut events, 2, 2);
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
             }
-            reply_at(
-                stream,
-                request,
-                Ok(DataResult::Object(crate::runtime::host::ObjectRecord {
-                    id: [5; 16],
-                    type_id: [7; 16],
-                    fields: vec![],
-                })),
-                2,
-            );
+            reply_at(stream, request, Ok(DataResult::EntryResolved([5; 15])), 2);
             if !metadata_first {
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
                 notice(&mut events, 2, 2);
@@ -792,7 +744,7 @@ fn lost_mutation_reply_is_never_replayed_and_freezes_unstarted_work() {
         listener
     });
     let creation =
-        || call(DataOperation::Create { entry_id: [5; 15], type_id: [7; 16], fields: vec![] });
+        || call(DataOperation::KvPut { entry_id: [5; 15], key: b"key".to_vec(), value: vec![1] });
     let first = host.begin_data(9, creation()).unwrap();
     let second = host.begin_data(9, creation()).unwrap();
     release.send(()).unwrap();
@@ -804,7 +756,6 @@ fn lost_mutation_reply_is_never_replayed_and_freezes_unstarted_work() {
     assert_eq!(host.peek_data(second), Err(HostError::Unavailable));
     assert!(inbox.failure().is_some());
     assert_eq!(host.begin_data(9, creation()), Err(HostError::Unavailable));
-    assert!(inbox.ready().iter().all(|ready| ready.kind == EventKind::ObjectCreationReady));
     let listener = server.join().unwrap();
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
@@ -851,20 +802,13 @@ fn disposal_keeps_accepted_mutations_and_credit_until_completion() {
                     }
                     gate.recv().unwrap();
                 }
-                reply(stream, request, Ok(DataResult::Edited));
+                reply(stream, request, Ok(DataResult::KvWritten));
             }
             (listener, events)
         });
         wait(&wake, &inbox, |state| state.event_sequence == 1);
         let edit = || {
-            call(DataOperation::Edit {
-                entry_id: [5; 15],
-                object_id: [5; 16],
-                fields: vec![crate::runtime::host::FieldChange {
-                    field_id: [6; 16],
-                    values: Some(vec![crate::runtime::host::Value::Boolean(true)]),
-                }],
-            })
+            call(DataOperation::KvPut { entry_id: [5; 15], key: b"key".to_vec(), value: vec![1] })
         };
         let first = host.begin_data(9, edit()).unwrap();
         let _second = host.begin_data(9, edit()).unwrap();
@@ -916,6 +860,55 @@ fn retained_bounds_reject_before_dispatch() {
 }
 
 #[test]
+fn bloblog_lane_admits_the_next_append_while_the_first_receipt_is_pending() {
+    use std::io::Read;
+    let (_directory, listener, mut host, inbox, wake) = fixture();
+    let mut appends = Vec::new();
+    for id in [1, 2] {
+        appends.push(
+            host.begin_data(
+                9,
+                call(DataOperation::BloblogAppend {
+                    log: [5; 15],
+                    append_id: [id; 16],
+                    blobs: vec![vec![id]],
+                }),
+            )
+            .unwrap(),
+        );
+    }
+
+    let mut receipts = Vec::new();
+    for id in [1, 2] {
+        let (stream, request) = receive(&listener);
+        let Request::Syscall { mutation, call, .. } = &request else { panic!("expected append") };
+        assert_eq!(*mutation, u64::from(id));
+        assert!(
+            matches!(&call.operation, DataOperation::BloblogAppend { append_id, .. } if *append_id == [id; 16])
+        );
+        reply(stream.try_clone().unwrap(), request.clone(), Err(HostError::WouldBlock));
+        receipts.push((stream, request));
+    }
+    for &token in &appends {
+        assert_eq!(host.peek_data(token), Err(HostError::WouldBlock));
+    }
+
+    let (mut second, request) = receipts.pop().unwrap();
+    host.drain_bloblog_append(appends[1]);
+    let mut control = [0; 1];
+    second.read_exact(&mut control).unwrap();
+    assert_eq!(control, [ipc::AppendControl::Drain as u8]);
+    reply(second, request, Err(HostError::Closed));
+    wait(&wake, &inbox, |state| state.data_entry(appends[1]).unwrap().result.is_some());
+    assert_eq!(host.peek_data(appends[1]), Err(HostError::Closed));
+    assert_eq!(host.peek_data(appends[0]), Err(HostError::WouldBlock));
+
+    drop(receipts);
+    wait(&wake, &inbox, |state| state.data_entry(appends[0]).unwrap().result.is_some());
+    assert_eq!(host.peek_data(appends[0]), Err(HostError::Unavailable));
+}
+
+#[test]
 fn interactive_read_is_not_queued_behind_a_slow_mutation() {
     let (_directory, listener, mut host, inbox, wake) = fixture();
     let (entered, started) = mpsc::channel();
@@ -926,15 +919,7 @@ fn interactive_read_is_not_queued_behind_a_slow_mutation() {
         let (read_stream, read) = receive(&listener);
         let Request::Syscall { mutation: sequence, .. } = &read else { panic!("syscall") };
         assert_eq!(*sequence, 0);
-        reply(
-            read_stream,
-            read,
-            Ok(DataResult::Object(crate::runtime::host::ObjectRecord {
-                id: [5; 16],
-                type_id: [7; 16],
-                fields: vec![],
-            })),
-        );
+        reply(read_stream, read, Ok(DataResult::EntryResolved([5; 15])));
         gate.recv().unwrap();
         reply(mutation_stream, mutation, Ok(DataResult::Written));
     });

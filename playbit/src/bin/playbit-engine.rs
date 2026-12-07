@@ -1,10 +1,10 @@
 use playbit::engine::{Engine, failure::write_startup_failure, profile_path};
 fn main() {
     #[cfg(target_os = "macos")]
-    if let Err(error) = playbit::engine::launch_agent::prepare_engine() {
+    let owner = playbit::engine::launch_agent::prepare_engine().unwrap_or_else(|error| {
         playbit::diagnostic!("playbit-engine: {error}");
         std::process::exit(1);
-    }
+    });
     if let Err(error) = playbit::engine::profile::initialize() {
         playbit::diagnostic!("playbit-engine: {error}");
         std::process::exit(1);
@@ -43,6 +43,9 @@ fn main() {
                 &std::env::current_exe()?,
             )? {
                 installation.register_profile(&profile)?;
+            }
+            if let Some(owner) = owner {
+                owner.record()?;
             }
             drop(installation_startup);
         }

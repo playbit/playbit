@@ -59,6 +59,15 @@ impl Shell {
                 }
                 browser::ListNavigation::PreviousColumn => {
                     let id = browser.read(cx).volume.id;
+                    if self.trash_open {
+                        if let Some(control) =
+                            self.navigation_controls.get(&format!("application-trash-{id}"))
+                        {
+                            control.update(cx, |row, cx| row.focus_from_arrow(window, cx));
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     let page = self.visible_volume_page();
                     if let Some(index) = self.volumes[page.ordinary]
                         .iter()
@@ -127,6 +136,7 @@ impl Shell {
             return false;
         }
         self.sidebar_session = Some(id);
+        self.trash_open = false;
         self.sidebar_volumes = volumes;
         self.browser = None;
         self.personal = None;
@@ -176,6 +186,7 @@ impl Shell {
             "join".into(),
             if self.sidebar_volumes { "New volume" } else { "New session" },
             self.browser.is_none()
+                && !self.trash_open
                 && self.personal.is_none()
                 && self.opening.is_none()
                 && self.invitation.is_none()
@@ -405,6 +416,9 @@ impl Shell {
                 rows.insert(pending.position(&self.volumes), Row::Control(pending.control.clone()));
             }
         }
+        if self.shows_trash_row() {
+            rows.push(Row::Control(self.trash_sidebar_row(cx)));
+        }
         let apps = self.application_rows(cx);
         if !apps.is_empty() {
             rows.push(Row::Heading(self.application_section("volume-app-data", "App data", cx)));
@@ -598,20 +612,12 @@ impl Shell {
             .find(|volume| volume.id == id)
     }
 
-    pub(super) fn set_browser_volumes(&self, browser: &mut browser::Browser) {
-        let page = self.visible_volume_page();
-        let mut volumes: Vec<_> = self.volumes[page.ordinary]
-            .iter()
-            .chain(&self.invited_volumes[page.invited])
-            .chain(&self.scoped_volumes)
-            .take(256)
-            .cloned()
-            .collect();
-        if !self.scoped_volumes.is_empty() || !self.invited_volumes.is_empty() {
-            sort_volumes(&mut volumes);
+    pub(super) fn browsed_volume(&self, id: crate::store::Id) -> Option<&crate::store::Volume> {
+        if self.trash_open {
+            self.trashed_volumes.iter().find(|volume| volume.id == id)
+        } else {
+            self.catalog_volume(id)
         }
-        browser.set_volumes(volumes);
-        self.set_browser_invitation(browser);
     }
 
     pub(super) fn select_volume(
@@ -619,10 +625,12 @@ impl Shell {
         volume: crate::store::Volume,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.select_volume_in(volume, None, cx) {
+        let app = self.applications.schema_app_for_volume(volume.id).cloned();
+        if !self.select_volume_in(volume, None, app, cx) {
             return false;
         }
         self.sidebar_volumes = true;
+        self.trash_open = false;
         if self.log_watch.is_some() {
             self.refresh_logs(cx);
         }
@@ -634,6 +642,7 @@ impl Shell {
         &mut self,
         volume: crate::store::Volume,
         session: Option<[u8; 32]>,
+        app: Option<crate::package::AppIdentity>,
         cx: &mut Context<Self>,
     ) -> bool {
         let same_target = |browser: &browser::Browser| {
@@ -651,16 +660,23 @@ impl Shell {
         self.error.clear();
         if let Some(browser) = self.browser.as_ref().filter(|browser| same_target(browser.read(cx)))
         {
-            let selected = browser.update(cx, |browser, cx| browser.show_volume(cx));
+            let selected = browser.update(cx, |browser, cx| {
+                if !browser.show_volume(cx) {
+                    return false;
+                }
+                browser.set_docdb_app(app, cx);
+                true
+            });
             cx.notify();
             return selected;
         }
         let browser = cx.new(|cx| {
             let mut browser = browser::Browser::new(volume, self.send.for_browser(session), cx);
+            browser.set_docdb_app(app, cx);
             browser.set_account(self.account.id, self.account_profile.display_name.as_deref());
             browser.set_permission_names_online(self.ap_status.read(cx).live(), cx);
             browser.set_permission_participant_names(&self.applications.participant_names, cx);
-            self.set_browser_volumes(&mut browser);
+            self.set_browser_invitation(&mut browser);
             browser.set_session_shared_volumes(self.applications.sessions());
             browser
         });
@@ -971,6 +987,9 @@ impl Shell {
                         this.applications.did_navigate();
                     }
                     this.sidebar_volumes = volumes;
+                    if !volumes {
+                        this.trash_open = false;
+                    }
                     this.new_session = None;
                     if leave_volume {
                         this.browser = None;

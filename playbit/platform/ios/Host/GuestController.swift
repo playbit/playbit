@@ -35,7 +35,8 @@ final class GuestController: UIViewController, UITextFieldDelegate {
     private var quitting = false
     private var quitPending = false
     private let stack = UIStackView()
-    private let scroll = UIScrollView()
+    private let scroll = GuestPageScrollView()
+    private lazy var fitViewport = stack.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor, constant: -32)
     private var surface = GuestSurfaceDelivery()
     private let availability = UILabel()
     private let openingAction = UIButton(type: .system)
@@ -114,6 +115,9 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         updateStack.addArrangedSubview(updateMessage); updateStack.addArrangedSubview(updateAction)
         stack.addArrangedSubview(updateStack)
         scroll.addSubview(stack); view.addSubview(scroll)
+        // Constrain the combined height, including chrome and siblings on both
+        // sides of a guest viewport. Fixed content can still scroll as a page.
+        fitViewport.priority = UILayoutPriority(248)
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor), scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor), scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
             stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 16), stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -16), stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16), stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -16), stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32)
@@ -479,12 +483,17 @@ final class GuestController: UIViewController, UITextFieldDelegate {
                     if let old = previous?.view { stack.removeArrangedSubview(old); old.removeFromSuperview() }
                     if let current = guest?.view { stack.addArrangedSubview(current) }
                 }
+                updateScrollViewport()
                 canvas = findCanvasView(guest)
 
             }
             view.setNeedsLayout()
             startFrames()
         }
+    }
+    private func updateScrollViewport() {
+        fitViewport.isActive = GuestStackView.firstViewport(in: guest?.view) != nil
+        scroll.updateScrollTarget(in: guest?.view)
     }
     private func findCanvasView(_ node: GuestNode?) -> CanvasView? {
         guard let node else { return nil }
@@ -502,7 +511,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         let result: GuestNode
         let isContainer = kind == .row || kind == .column
         if let previous, previous.id == id,
-            previous.kind == kind || (isContainer && previous.view is UIStackView) {
+            previous.kind == kind || (isContainer && previous.view is GuestStackView) {
             result = previous
             result.kind = kind
         }
@@ -510,9 +519,12 @@ final class GuestController: UIViewController, UITextFieldDelegate {
             let view: UIView
             switch kind {
             case .column, .row:
-                let container = UIStackView(); container.axis = kind == .row ? .horizontal : .vertical; container.spacing = 8
-                container.alignment = kind == .row ? .center : .fill
+                let container = GuestStackView(); container.spacing = 8
                 view = container
+            case .scroll:
+                let viewport = GuestScrollView()
+                viewport.onDrag = { [weak scroll] in scroll?.guestWillBeginDragging($0) }
+                view = viewport
             case .text:
                 let label = UILabel(); label.numberOfLines = 0; label.adjustsFontForContentSizeCategory = true; view = label
             case .textField:
@@ -536,9 +548,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
             }
             result = GuestNode(kind: kind, id: id, view: view)
         }
-        if let container = result.view as? UIStackView {
-            container.axis = kind == .row ? .horizontal : .vertical
-            container.alignment = kind == .row ? .center : .fill
+        if let container = result.view as? GuestStackView {
             let nodes = node.children
             let old = result.children
             result.children = nodes.enumerated().map { index, child in
@@ -554,6 +564,12 @@ final class GuestController: UIViewController, UITextFieldDelegate {
                     container.insertArrangedSubview(child.view, at: index)
                 }
             }
+            container.layoutScrollBranches(along: kind == .row ? .horizontal : .vertical)
+        } else if let viewport = result.view as? GuestScrollView, let child = node.children.first {
+            let content = reconcile(child, previous: result.children.first, acknowledgment: acknowledgment)
+            viewport.display(content.view)
+            viewport.setComplexBackground(node.complexBackground)
+            result.children = [content]
         } else if let field = result.view as? GuestTextField {
             field.placeholder = node.placeholder; field.isEnabled = !node.disabled
             field.readOnly = node.readOnly
@@ -736,6 +752,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         inputs = GuestInputQueue(); framePending = false
         if let view = guest?.view { stack.removeArrangedSubview(view); view.removeFromSuperview() }
         guest = nil; scene = nil; canvas = nil; version = ""
+        updateScrollViewport()
         suspend(); surface.reset()
     }
     @objc private func logs() {

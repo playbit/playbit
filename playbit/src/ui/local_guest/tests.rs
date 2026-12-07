@@ -1,12 +1,11 @@
-//! Actual TODO Wasm with UI-owned execution and shared authoritative storage.
+//! Actual Shared Note Wasm with UI-owned execution and shared authoritative storage.
 #![allow(
     clippy::unwrap_used,
     reason = "Tests own isolated stores and finite observation deadlines."
 )]
 use super::*;
 use crate::engine::Engine;
-use crate::store::{Access, PersonalVolumeGrant, object_contract::*};
-use playbit_api::ui::CheckState;
+use crate::store::{Access, PersonalVolumeGrant};
 use std::{collections::BTreeMap, sync::mpsc};
 
 struct Fixture {
@@ -15,8 +14,7 @@ struct Fixture {
     wake: Arc<dyn Fn() + Send + Sync>,
     receive: mpsc::Receiver<()>,
     session: String,
-    object: Id,
-    database: crate::store::volume_index::EntryAddress,
+    note: crate::store::volume_index::EntryAddress,
     ids: [Id; 3],
     _directory: tempfile::TempDir,
 }
@@ -31,22 +29,16 @@ impl Fixture {
         let engine = Engine::open_with_wake(directory.path(), move || engine_wake()).unwrap();
         let store = &engine.services.store;
         let initializers = crate::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../../guests/todo/playbit-volumes.json"
+            "../../../../guests/shared-note/playbit-volumes.json"
         ))
         .unwrap();
         let declaration = initializers.for_role(crate::package::AutomaticVolumeRole::Session);
-        let crate::store::InitialDatabaseKind::ObjectDb { objects, .. } =
-            &declaration.databases[0].kind
-        else {
-            panic!("TODO database")
-        };
-        let object = objects[0].id;
         let package = crate::package::signature::testing::signed(
             store,
             Package::create(
                 "test".into(),
-                "TODO".into(),
-                playbit_test_fixtures::Guest::Todo.wasm().to_vec(),
+                "Shared Note".into(),
+                playbit_test_fixtures::Guest::SharedNote.wasm().to_vec(),
                 BTreeMap::new(),
                 &initializers,
             )
@@ -85,9 +77,9 @@ impl Fixture {
             .unwrap()
             .id;
         assert_ne!(root, unrelated, "separate sessions have independent Shared data");
-        let database = crate::store::volume_index::EntryAddress {
+        let note = crate::store::volume_index::EntryAddress {
             volume: root,
-            entry: declaration.databases[0].id,
+            entry: declaration.blobs[0].id,
         };
         let mut apps = Apps::default();
         let ids = [
@@ -114,17 +106,8 @@ impl Fixture {
             .unwrap(),
         ];
         assert_ne!(ids[0], ids[1], "one session may have independent instances");
-        let mut fixture = Self {
-            apps,
-            engine,
-            wake,
-            receive,
-            session,
-            object,
-            database,
-            ids,
-            _directory: directory,
-        };
+        let mut fixture =
+            Self { apps, engine, wake, receive, session, note, ids, _directory: directory };
         fixture.settle();
         fixture
     }
@@ -161,33 +144,26 @@ impl Fixture {
             .unwrap();
         self.apps.advance(true);
     }
-    fn rows(&self, index: usize) -> Vec<(u32, String, CheckState)> {
-        fn visit(view: &ViewNode, rows: &mut Vec<(u32, String, CheckState)>) {
-            match view {
-                ViewNode::Checkbox { id, label, state, .. } => {
-                    rows.push((*id, label.clone(), *state))
-                }
+    fn displays_note(&self, index: usize, expected: &str) -> bool {
+        fn visit(node: &ViewNode, expected: &str) -> bool {
+            match node {
+                ViewNode::Text { text, .. } => text == expected,
                 ViewNode::Theme { child, .. } | ViewNode::ContextMenu { child, .. } => {
-                    visit(child, rows)
+                    visit(child, expected)
                 }
                 ViewNode::Row(children) | ViewNode::Column(children) | ViewNode::List(children) => {
-                    for child in children {
-                        visit(child, rows);
-                    }
+                    children.iter().any(|child| visit(child, expected))
                 }
-                _ => {}
+                _ => false,
             }
         }
-        let mut rows = vec![];
-        visit(self.apps.scene(self.ids[index]).unwrap(), &mut rows);
-        rows
+        visit(self.apps.scene(self.ids[index]).unwrap(), expected)
     }
-    fn done(&self) -> bool {
+    fn saved(&self) -> Vec<u8> {
         let store = &self.engine.services.store;
-        let row = store
-            .read_object(&Access::owner(store.account().id), self.database, self.object)
-            .unwrap();
-        row.fields[&Id::from_bytes([3; 16])].values.as_ref().unwrap() == &vec![Value::Boolean(true)]
+        store
+            .read_blob_entry(&Access::owner(store.account().id), self.note.volume, self.note.entry)
+            .unwrap()
     }
     fn draft(&self, index: usize) -> &str {
         fn find(view: &ViewNode) -> Option<&str> {
@@ -207,11 +183,10 @@ impl Fixture {
 fn completed_edit_refreshes_only_shared_readers_without_engine_execution() {
     let mut f = Fixture::new();
     let unrelated = f.apps.scene(f.ids[2]).unwrap().clone();
-    let target = f.rows(0)[0].0;
-    f.input(0, EventKind::Click, target, &[]);
+    f.input(0, EventKind::Submit, 1, b"Saved note");
     f.settle();
-    assert!(f.done());
-    assert_eq!(f.rows(1)[0].2, CheckState::On);
+    assert!(f.saved() == b"Saved note");
+    assert!(f.displays_note(1, "Saved note"));
     assert_eq!(f.apps.scene(f.ids[2]).unwrap(), &unrelated);
 }
 #[test]
@@ -223,26 +198,21 @@ fn external_commit_refreshes_shared_readers_from_scoped_history_without_ap_notic
     let unrelated = f.apps.scene(f.ids[2]).unwrap().clone();
     let store = &f.engine.services.store;
     store
-        .edit_fields(
-            &Access::owner(store.account().id),
-            f.database,
-            f.object,
-            &BTreeMap::from([(Id::from_bytes([3; 16]), Some(vec![Value::Boolean(true)]))]),
-        )
+        .write_blob(&Access::owner(store.account().id), f.note.volume, f.note.entry, b"Saved note")
         .unwrap();
     // No guest input, live AP notice or synthesized DataChanged event. An
     // explicit storage/management commit uses the same bounded delivery history
     // as an initialization/reconnect merge, on the next actual owner turn.
     f.settle();
-    assert_eq!(f.rows(0)[0].2, CheckState::On);
-    assert_eq!(f.rows(1)[0].2, CheckState::On);
+    assert!(f.displays_note(0, "Saved note"));
+    assert!(f.displays_note(1, "Saved note"));
     assert_eq!(f.draft(1), "Retained independent draft");
     assert_eq!(f.apps.scene(f.ids[2]).unwrap(), &unrelated);
     assert_eq!(f.ids.map(|id| f.apps.generation(id).unwrap()), generations);
     for _ in 0..8 {
         f.apps.advance(true);
     }
-    assert!(f.done(), "observing the committed scene cannot replay an input");
+    assert!(f.saved() == b"Saved note", "observing the committed scene cannot replay an input");
 }
 #[test]
 fn consent_changes_preserve_instance_draft_and_data() {
@@ -274,7 +244,7 @@ fn consent_changes_preserve_instance_draft_and_data() {
     assert!(!f.apps.app(newly_admitted).unwrap().writes.contains(&volume.id));
     f.input(0, EventKind::Click, 2, &[]);
     f.settle();
-    assert!(f.rows(1).iter().any(|(_, title, _)| title == "Private unsubmitted draft"));
+    assert!(f.displays_note(1, "Private unsubmitted draft"));
 }
 #[test]
 fn notice_during_accepted_input_preserves_independent_instance_state() {
@@ -291,48 +261,38 @@ fn notice_during_accepted_input_preserves_independent_instance_state() {
             },
         )
         .unwrap();
-    let target = f.rows(0)[0].0;
-    f.input(0, EventKind::Click, target, &[]);
+    f.input(0, EventKind::Submit, 1, b"Saved note");
     f.settle();
     assert_eq!(f.draft(1), "Independent draft");
-    assert_eq!(f.rows(1)[0].2, CheckState::On);
-    assert_eq!(f.rows(2)[0].2, CheckState::Off);
+    assert!(f.displays_note(1, "Saved note"));
+    assert!(!f.displays_note(2, "Saved note"));
 }
 #[test]
 fn discarded_scene_delivery_does_not_replay_a_durable_edit() {
     let mut f = Fixture::new();
-    let target = f.rows(0)[0].0;
-    f.input(0, EventKind::Click, target, &[]);
+    f.input(0, EventKind::Submit, 1, b"Saved note");
     // No scene reply is observed while the accepted operation completes.
     f.settle();
-    assert!(f.done());
-    assert_eq!(f.rows(1)[0].2, CheckState::On);
+    assert!(f.saved() == b"Saved note");
+    assert!(f.displays_note(1, "Saved note"));
     for _ in 0..8 {
         f.apps.advance(true);
     }
-    assert!(f.done());
-    assert_eq!(
-        f.apps
-            .logs(f.ids[0])
-            .unwrap()
-            .iter()
-            .filter(|line| line.as_str() == "TODO changed")
-            .count(),
-        1
-    );
+    assert!(f.saved() == b"Saved note");
 }
 #[test]
 fn revoked_delivery_after_commit_keeps_independent_session_data_unchanged() {
     let mut f = Fixture::new();
     let independent = f.apps.scene(f.ids[2]).unwrap().clone();
     f.settle();
-    let target = f.rows(0)[0].0;
-    f.input(0, EventKind::Click, target, &[]);
+    f.input(0, EventKind::Submit, 1, b"Saved note");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while f.apps.app(f.ids[0]).unwrap().inbox.waiting() {
-        f.receive.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+    while f.saved() != b"Saved note" {
+        assert!(Instant::now() < deadline);
+        f.apps.advance(true);
+        std::thread::yield_now();
     }
-    assert!(f.done(), "the mutation is durable before delivery is revoked");
+    assert!(f.saved() == b"Saved note", "the mutation is durable before delivery is revoked");
     f.engine
         .services
         .store
@@ -344,9 +304,12 @@ fn revoked_delivery_after_commit_keeps_independent_session_data_unchanged() {
     f.settle();
     assert!(f.apps.scene(f.ids[0]).is_err());
     assert!(f.apps.scene(f.ids[1]).is_err(), "both revoked session instances refuse delivery");
-    assert_eq!(f.rows(2)[0].2, CheckState::Off);
+    assert!(!f.displays_note(2, "Saved note"));
     assert_eq!(f.apps.scene(f.ids[2]).unwrap(), &independent);
-    assert!(f.done(), "late delivery denial cannot undo the accepted Shared write");
+    assert!(
+        f.saved() == b"Saved note",
+        "late delivery denial cannot undo the accepted Shared write"
+    );
 }
 #[test]
 fn instance_capacity_is_independent_of_shared_session_identity() {
@@ -409,6 +372,6 @@ fn deactivation_drains_an_accepted_save_and_its_readback() {
     );
     f.settle();
     assert!(!f.apps.drain_pending(f.ids[0]).unwrap());
-    assert!(f.rows(1).iter().any(|(_, title, _)| title == "Saved before close"));
+    assert!(f.displays_note(1, "Saved before close"));
     f.apps.close(f.ids[0]).unwrap();
 }

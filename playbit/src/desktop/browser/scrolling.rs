@@ -11,9 +11,7 @@ pub(super) struct Scrolling {
     pub directories: BTreeMap<Option<EntryId>, DirectoryViewport>,
     pub details: Entity<Scrollbars>,
     pub permissions: Entity<Scrollbars>,
-    pub records: Entity<Scrollbars>,
-    pub fields: Entity<Scrollbars>,
-    pub list: gpui::UniformListScrollHandle,
+    pub keys: Entity<Scrollbars>,
 }
 
 impl Scrolling {
@@ -21,10 +19,7 @@ impl Scrolling {
         let entries = cx.new(|_| Scrollbars::new(false));
         let details = cx.new(|_| Scrollbars::new(false));
         let permissions = cx.new(|_| Scrollbars::new(false));
-        let records = cx.new(|_| Scrollbars::new(false));
-        let fields = cx.new(|_| Scrollbars::new(false));
-        let list = gpui::UniformListScrollHandle::new();
-        list.0.borrow_mut().base_handle = records.read(cx).handle();
+        let keys = cx.new(|_| Scrollbars::new(false));
         let columns = cx.new(|_| Scrollbars::new(false));
         Self {
             content_columns: cx.new(|_| Scrollbars::with_corner_radius(false, 16.)),
@@ -34,9 +29,7 @@ impl Scrolling {
             directories: BTreeMap::new(),
             details,
             permissions,
-            records,
-            fields,
-            list,
+            keys,
         }
     }
 

@@ -11,7 +11,7 @@ pub struct Declaration {
     clock: kvdb::Clock,
     digest: [u8; 32],
     created_revision: EntryId,
-    kind: std::mem::Discriminant<EntryKind>,
+    kind: u16,
     namespace_kind: Kind,
     namespace: Birth,
     origin: Origin,
@@ -28,11 +28,11 @@ impl Declaration {
         }
         let info = super::super::info(bytes)?;
         let digest = super::super::creation_digest(entry, clock, bytes);
-        let kind = std::mem::discriminant(&info.kind);
+        let kind = super::super::stored_kind(bytes)?.0;
         let namespace_kind = match info.kind {
             EntryKind::Blob { .. } => Kind::File,
             EntryKind::Directory {} => Kind::Directory,
-            EntryKind::KvDb {} | EntryKind::ObjectDb { .. } => Kind::Other,
+            EntryKind::KvDb {} => Kind::Other,
         };
         // Schemas and ACLs were validated by the source decoder. Revision
         // dependency checks need only the immutable kind and creation binding.
@@ -183,7 +183,7 @@ impl Declaration {
             }
             // Schema publication changes no namespace assignment or file content.
             // Its ID must never enter a namespace observation context.
-            EntryChange::Schema { .. } => return Ok(None),
+            EntryChange::LegacySchema {} => return Ok(None),
             EntryChange::Created { .. } => {
                 return Err(Error::InvalidInput("synthetic creation is not a namespace source"));
             }
@@ -196,7 +196,7 @@ impl Declaration {
 #[allow(clippy::unwrap_used, reason = "Tests compare exact canonical source identities.")]
 mod tests {
     use super::*;
-    use crate::store::object_contract::{EntryAcl, Schema};
+    use crate::store::object_contract::EntryAcl;
     use crate::store::volume_index::{DatabaseProtocol, EntryInfo};
 
     fn id(byte: u8) -> EntryId {
@@ -209,7 +209,7 @@ mod tests {
             initial_permissions: EntryAcl::Inherit,
             created_revision: id(2),
             name: "records".into(),
-            kind: EntryKind::ObjectDb { schema: Schema::default() },
+            kind: EntryKind::KvDb {},
             protocol: Some(DatabaseProtocol::Kvdb),
         };
         let bytes = info.canonical().unwrap();
@@ -250,27 +250,21 @@ mod tests {
         assert!(declaration.revision(clock, &edit.canonical().unwrap()).is_err());
     }
     #[test]
-    fn schema_and_synthetic_history_never_introduce_namespace_dependencies() {
+    fn synthetic_history_cannot_introduce_namespace_dependencies() {
         // Schema history has no namespace effect; a synthetic Created wrapper
         // must not fabricate a second event for the same immutable declaration.
         let (declaration, bytes) = declaration();
         let birth = declaration.birth().unwrap();
-        let mut revision = EntryRevision {
+        let revision = EntryRevision {
             revision: id(3),
             creation: declaration.digest,
             origin_clock: 12,
             origin: declaration.origin.clone(),
             observed: vec![birth.fact.id],
-            change: EntryChange::Schema { declaration: Schema::default() },
+            change: EntryChange::Created {
+                info: Box::new(super::super::super::info(&bytes).unwrap()),
+            },
         };
-        assert!(
-            declaration
-                .revision(kvdb::Clock::from_u64(12), &revision.canonical().unwrap())
-                .unwrap()
-                .is_none()
-        );
-        revision.change =
-            EntryChange::Created { info: Box::new(super::super::super::info(&bytes).unwrap()) };
         assert!(
             declaration
                 .revision(kvdb::Clock::from_u64(12), &revision.canonical().unwrap())

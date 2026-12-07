@@ -54,7 +54,7 @@ async function project(account: string, state: unknown, record: AccountRecord): 
         throw Error('Unlock this account’s private credentials before synchronizing');
     }
     if (record.kind === 'display_name') return { ...row, display_name: record.name };
-    if (record.kind === 'app_visibility' || record.kind === 'volume_visibility') return row;
+    if (record.kind === 'app_visibility' || record.kind === 'volume_visibility' || record.kind === 'volume_trash') return row;
     if (record.kind === 'volume_deleted') {
         const deleted = [...new Set([...(row.deleted_volumes ?? []), record.volume])];
         if (deleted.length > 4096) throw Error('Account deletion capacity exceeded');
@@ -69,7 +69,7 @@ async function project(account: string, state: unknown, record: AccountRecord): 
         incoming.volumes.push(replicaCapability(value));
     } else throw Error('Unsupported account record');
     // This also refuses changed capability keys/owners and session identities.
-    const catalog = await availableCatalog(await mergeCatalog(row.catalog, incoming), row.deleted_volumes);
+    const catalog = await mergeCatalog(row.catalog, incoming, row.deleted_volumes);
     if (new TextEncoder().encode(JSON.stringify(catalog)).length > MAX_PLAINTEXT_BYTES) {
         throw Error('Account credential catalog exceeds recovery capacity');
     }
@@ -162,12 +162,18 @@ export class AccountReplica {
             state = await project(this.account, state, record);
         }
     }
-    async inspectSync(current: () => boolean): Promise<void> {
+    async inspectSync(current: () => boolean, deletions?: Set<string>): Promise<void> {
         await this.call('pb_account_sync_prepare', undefined, current);
         for (;;) {
             const bytes = await this.call('pb_account_sync_next', undefined, current);
             if (!bytes.length) return;
-            await this.validate(bytes, current, true);
+            if (deletions) {
+                for (const entry of entries(bytes, true)) {
+                    const record = await this.decode(entry);
+                    if (record?.kind === 'volume_deleted') deletions.add(record.volume);
+                    if (deletions.size > 4096) throw Error('Account deletion capacity exceeded');
+                }
+            } else await this.validate(bytes, current, true);
         }
     }
     async adoptTree(current: () => boolean): Promise<void> {

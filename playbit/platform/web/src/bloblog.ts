@@ -1,6 +1,7 @@
 // AP pages carry full source cuts. Entry identity admission stays in shared Rust.
 import { replicaReceipt, replicaJSON } from './replication.ts';
 import type { ReplicaReceipt } from './replication.ts';
+export const maxBloblogUploads = 16;
 const encoder = new TextEncoder();
 const maxU64 = (1n << 64n) - 1n;
 export interface BloblogPage {

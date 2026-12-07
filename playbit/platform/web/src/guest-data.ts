@@ -12,6 +12,8 @@ export interface DataLifetime<T> {
     retainedRevision: boolean;
 }
 interface Entry<T> {
+    appendWait?: AbortController;
+    persisted?: boolean;
     kind: number;
     revision: string | null;
     mutation: boolean;
@@ -32,7 +34,7 @@ export class GuestData<T> {
     private readonly entries = new Map<bigint, Entry<T>>();
     private disposed = false;
     private mutations = Promise.resolve();
-    private logs = new Map<string, Promise<void>>();
+    private appends = Promise.resolve();
     private changed: (() => void)[] = [];
     private readonly ready: () => void;
     private readonly revision: () => string;
@@ -40,7 +42,7 @@ export class GuestData<T> {
     constructor(work: GuestWork, ready: () => void, revision: () => string) {
         this.work = work; this.ready = ready; this.revision = revision;
     }
-    begin(kind: number, credit: number, execute: () => Promise<{ status: number; value?: T }>, authorize: () => number, lifetime?: DataLifetime<T>, independentRevision=false, log?: string): bigint {
+    begin(kind: number, credit: number, execute: (submitted: () => void, signal?: AbortSignal) => Promise<{ status: number; value?: T }>, authorize: () => number, lifetime?: DataLifetime<T>, independentRevision=false): bigint {
         if (this.disposed) throw new AbiError(-5);
         const authority = authorize(); if (authority) throw new AbiError(authority);
         const mutation = this.work.mutation(kind), slot = this.work.begin(kind, credit);
@@ -53,10 +55,13 @@ export class GuestData<T> {
         }
         const entry: Entry<T> = { kind, revision: independentRevision?null:this.revision(), mutation, done: false, abandoned: false, notified: false, authorize, status: -6, lifetime };
         this.entries.set(slot, entry);
-        const run = () => Promise.resolve().then(() => {
-            if (kind === 13 && entry.abandoned) throw new AbiError(-13);
+        if (kind === 13) {
+            entry.appendWait = new AbortController();
+            if (this.work.draining) entry.appendWait.abort();
+        }
+        const run = (submitted = () => {}) => Promise.resolve().then(() => {
             const authority = authorize(); if (authority) throw new AbiError(authority);
-            return execute();
+            return execute(() => { entry.persisted = true; submitted(); }, entry.appendWait?.signal);
         }).then(result => {
             entry.status = result.status;
             entry.value = result.value; entry.done = true;
@@ -66,16 +71,21 @@ export class GuestData<T> {
             entry.done = true;
             this.work.complete(slot, entry.status);
         }).then(() => {
+            if (this.work.draining && entry.persisted && entry.status === -13 && !entry.abandoned) {
+                this.work.abandon(slot);
+                entry.abandoned = true;
+            }
             if (this.disposed || entry.abandoned) this.remove(slot, entry.abandonedStatus ?? entry.status, false);
             else { this.flushReady(); this.ready(); }
             for (const resolve of this.changed.splice(0)) resolve();
         });
-        if (log !== undefined) {
-            const result = (this.logs.get(log) ?? Promise.resolve()).then(run);
-            this.logs.set(log, result);
-            void result.finally(() => { if (this.logs.get(log) === result) this.logs.delete(log); });
-        } else if (mutation) this.mutations = this.mutations.then(run);
-        else void Promise.resolve().then(run);
+        if (entry.appendWait) {
+            // The next local transaction can start as soon as this batch is on disk.
+            const previous = this.appends, { promise, resolve } = Promise.withResolvers<void>();
+            this.appends = promise;
+            void previous.then(() => run(resolve)).finally(resolve);
+        } else if (mutation) this.mutations = this.mutations.then(() => run());
+        else void Promise.resolve().then(() => run());
         return slot;
     }
     take(generation: bigint, slot: number, kind: number, output: (value: T) => number | bigint): number | bigint {
@@ -110,6 +120,7 @@ export class GuestData<T> {
     disposeOperation(generation: bigint, slot: number): number {
         const handle = (generation << 32n) | BigInt(slot);
         const entry = this.entry(handle);
+        entry.appendWait?.abort();
         this.work.abandon(handle);
         // Abandon delivery only. Accepted I/O and mutation ordering keep their
         // owner and quota until the terminal result is known.
@@ -146,7 +157,8 @@ export class GuestData<T> {
             if (entry.done && !entry.qualifying) {
                 // The guest retries invalidated reads; they do not represent failed mutations.
                 entry.lifetime?.release(entry.value, delivered && status === 0);
-                this.work.release(slot, invalidated || status === -8 && !entry.mutation ? 0 : status, delivered);
+                const detached = entry.persisted && entry.appendWait?.signal.aborted && status === -13;
+                this.work.release(slot, detached || invalidated || status === -8 && !entry.mutation ? 0 : status, delivered);
                 this.entries.delete(slot);
             }
             else {
@@ -157,7 +169,7 @@ export class GuestData<T> {
     }
     flushReady(): void {
         for (const [slot, entry] of this.entries) {
-            if (entry.done && !entry.qualifying && !entry.notified && !entry.abandoned) entry.notified = this.work.ready(slot, entry.kind);
+            if (entry.done && !entry.qualifying && !entry.notified && !entry.abandoned) entry.notified = this.work.ready(slot);
         }
     }
     get failed(): boolean { return this.work.failed; }
@@ -169,9 +181,13 @@ export class GuestData<T> {
         if (this.entries.size) throw new Error("The previous app still has accepted work");
         this.work.reset(); this.disposed = false;
     }
+    drainAppends(): void {
+        for (const entry of this.entries.values()) entry.appendWait?.abort();
+    }
     dispose(): void {
         this.disposed = true;
         for (const [slot, entry] of this.entries) {
+            entry.appendWait?.abort();
             if (!entry.abandoned) this.work.abandon(slot);
             entry.abandoned = true;
             if (entry.done && !entry.qualifying) this.remove(slot, entry.status, false);

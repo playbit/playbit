@@ -3,26 +3,6 @@ use super::*;
 use crate::ui::desktop::zoom::length as ui;
 use gpui::{Focusable, svg};
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum PendingCreate {
-    Database(EntryKind),
-    AppendLog,
-}
-
-impl PendingCreate {
-    pub(super) fn matches(&self, entry: &crate::store::volume_index::VolumeEntry) -> bool {
-        match self {
-            Self::Database(kind) => {
-                *kind == entry.info.kind && entry.info.protocol != Some(DatabaseProtocol::BlobLog)
-            }
-            Self::AppendLog => {
-                matches!(entry.info.kind, EntryKind::KvDb {})
-                    && entry.info.protocol == Some(DatabaseProtocol::BlobLog)
-            }
-        }
-    }
-}
-
 // One candidate beyond the complete namespace capacity. A collision rejection
 // advances this number; a stale page cannot restart an unbounded create loop.
 const DEFAULT_NAME_LIMIT: usize = crate::store::volume_index::namespace::MAX_ENTRIES + 1;
@@ -76,6 +56,20 @@ impl Browser {
         true
     }
 
+    pub(in crate::desktop) fn can_retire_moved_volume(
+        &mut self,
+        account: Id,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // A peer may move this volume between lists while an edit is still raw.
+        // Only a user navigation can submit its unfinished name.
+        self.signed_in_account != Some(account)
+            || (self.retain_local_drafts(cx)
+                && self.renaming.is_none()
+                && self.creating_name.is_none()
+                && !self.files.busy())
+    }
+
     pub(in crate::desktop) fn prepare_navigation(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.prepare_entry_navigation(cx) {
             return false;
@@ -84,7 +78,7 @@ impl Browser {
             self.show_hint("Wait for the file operation to finish before leaving this volume.", cx);
             return false;
         }
-        if self.renaming.is_some() || self.creating_entry.is_some() {
+        if self.renaming.is_some() || self.creating_name.is_some() {
             self.show_hint(
                 "Wait for the entry name to finish saving before leaving this volume.",
                 cx,
@@ -111,31 +105,15 @@ impl Browser {
         true
     }
 
-    pub(super) fn create_entry_in(
-        &mut self,
-        parent: Option<EntryId>,
-        kind: EntryKind,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn create_kv_in(&mut self, parent: Option<EntryId>, cx: &mut Context<Self>) {
         if !self.can_create_entry_in(parent)
-            || self.creating_entry.is_some()
+            || self.creating_name.is_some()
             || self.files.busy()
             || !self.prepare_navigation(cx)
         {
             return;
         }
-        self.submit_creation(parent, PendingCreate::Database(kind), 1, cx);
-    }
-
-    pub(super) fn create_append_log_in(&mut self, parent: Option<EntryId>, cx: &mut Context<Self>) {
-        if !self.can_create_entry_in(parent)
-            || self.creating_entry.is_some()
-            || self.files.busy()
-            || !self.prepare_navigation(cx)
-        {
-            return;
-        }
-        self.submit_creation(parent, PendingCreate::AppendLog, 1, cx);
+        self.submit_creation(parent, 1, cx);
     }
 
     fn next_creation_name(&self, parent: Option<EntryId>, first: usize) -> Option<String> {
@@ -167,7 +145,6 @@ impl Browser {
     pub(super) fn submit_creation(
         &mut self,
         parent: Option<EntryId>,
-        pending: PendingCreate,
         first: usize,
         cx: &mut Context<Self>,
     ) {
@@ -178,34 +155,22 @@ impl Browser {
             cx.notify();
             return;
         };
-        let request = match (&pending, parent) {
-            (PendingCreate::Database(kind), Some(parent)) => Request::CreateDatabaseIn {
+        let request = match parent {
+            Some(parent) => Request::CreateDatabaseIn {
                 session: self.request_session(),
                 volume: self.volume.id,
                 parent,
                 name: name.clone(),
-                kind: Box::new(kind.clone()),
+                kind: Box::new(EntryKind::KvDb {}),
             },
-            (PendingCreate::Database(kind), None) => Request::CreateDatabase {
+            None => Request::CreateDatabase {
                 session: self.request_session(),
                 volume: self.volume.id,
                 name: name.clone(),
-                kind: Box::new(kind.clone()),
-            },
-            (PendingCreate::AppendLog, Some(parent)) => Request::BloblogCreateIn {
-                session: self.request_session(),
-                volume: self.volume.id,
-                parent,
-                name: name.clone(),
-            },
-            (PendingCreate::AppendLog, None) => Request::BloblogCreate {
-                session: self.request_session(),
-                volume: self.volume.id,
-                name: name.clone(),
+                kind: Box::new(EntryKind::KvDb {}),
             },
         };
         if self.submit(request) {
-            self.creating_entry = Some(pending);
             self.creating_name = Some(name);
             self.creating_parent = parent;
         }
@@ -343,7 +308,7 @@ impl Browser {
     }
 
     pub(super) fn rename_from_field(&mut self, entry: EntryId, cx: &mut Context<Self>) {
-        if self.selected != Some(entry) || self.files.busy() || self.creating_entry.is_some() {
+        if self.selected != Some(entry) || self.files.busy() || self.creating_name.is_some() {
             return;
         }
         let Some(original) = self

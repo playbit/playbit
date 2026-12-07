@@ -56,7 +56,6 @@ impl Browser {
         }
         self.restore_permission_draft(cx);
         self.sync_kv_local_draft(cx);
-        self.sync_record_local_draft(cx);
         self.finish_local_draft_open(cx);
         cx.notify();
     }
@@ -138,10 +137,7 @@ impl Browser {
 
     pub(in crate::desktop) fn retain_local_drafts(&mut self, cx: &mut Context<Self>) -> bool {
         self.update_permission_dirty();
-        let result = self
-            .capture_permission_draft(cx)
-            .and_then(|()| self.capture_kv_draft(cx))
-            .and_then(|()| self.capture_record_draft(cx));
+        let result = self.capture_permission_draft(cx).and_then(|()| self.capture_kv_draft(cx));
         if let Err(error) = result {
             self.local_draft_error(&error, cx);
             return false;
@@ -197,7 +193,9 @@ impl Browser {
     }
 
     pub(super) fn restore_permission_draft(&mut self, cx: &mut Context<Self>) {
-        if self.permission_draft_id.is_some() {
+        // A draft repository becoming ready can still contain the earlier edit.
+        // Preserve the live editor when its most recent capture was rejected.
+        if self.permission_draft_id.is_some() || self.dirty || self.adding_grant {
             return;
         }
         let Some(id) = self.find_local_draft(
@@ -278,13 +276,6 @@ impl Browser {
                     return;
                 }
                 self.kv.focus_key = true;
-                self.overview = false;
-            }
-            BrowserDraftBody::Record(_) => {
-                if !self.restore_record_draft(id, cx) {
-                    return;
-                }
-                self.draft_focus = Some(id);
                 self.overview = false;
             }
         }

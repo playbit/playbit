@@ -169,7 +169,6 @@ impl State {
             EventKind::Started
                 | EventKind::IdentityChanged
                 | EventKind::UpdateAvailable
-                | EventKind::ObjectCreationReady
                 | EventKind::FileCopyReady
                 | EventKind::FileSelectionReady
                 | EventKind::DataReady
@@ -202,14 +201,6 @@ impl State {
         let closing = self.work.seal_inputs(self.generation(), count)?;
         self.deactivate();
         Ok(closing)
-    }
-
-    pub(in crate::runtime) fn notify_creation(
-        &mut self,
-        generation: u64,
-        token: u64,
-    ) -> HostResult<()> {
-        self.notify_operation(generation, token, EventKind::ObjectCreationReady)
     }
 
     pub(in crate::runtime) fn notify_data(
@@ -256,6 +247,25 @@ impl State {
                     .then_some(slot.raw())
             })
             .ok_or(HostError::StaleHandle)?;
+        if state.work.draining
+            && let super::PendingOperation::Data {
+                take: playbit_api::abi::syscall::Opcode::BloblogAppendTake,
+                ..
+            } = state.capabilities.operation(crate::capability::Handle(slot))?
+            && matches!(state.host.peek_data(token), Err(HostError::Closed))
+        {
+            // A closing guest releases only its waiter after the profile owns the append.
+            let pending = state.capabilities.operation(crate::capability::Handle(slot))?.clone();
+            let active = state.work.active;
+            crate::runtime::syscall::handles::consume_operation(
+                state,
+                crate::runtime::syscall::handles::operation_handle(slot),
+                pending,
+            );
+            state.work.active = active;
+            state.reap_work();
+            return Ok(());
+        }
         let mut bytes = [0; 8];
         let mut writer = Writer::new(&mut bytes);
         writer.operation_handle(crate::runtime::syscall::handles::operation_handle(slot))?;
@@ -532,6 +542,16 @@ impl State {
             crate::runtime::syscall::audio::cancel_open(self);
         }
         crate::runtime::syscall::channels::deactivate(self);
+        for (_, operation) in self.capabilities.operations() {
+            if let super::PendingOperation::Data {
+                token,
+                take: playbit_api::abi::syscall::Opcode::BloblogAppendTake,
+                ..
+            } = operation
+            {
+                self.host.drain_bloblog_append(*token);
+            }
+        }
         self.work.deactivate();
         self.poll_deadline = None;
         self.volume_watch = None;

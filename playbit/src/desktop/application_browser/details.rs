@@ -126,6 +126,11 @@ struct LocalBuild {
     ready: bool,
 }
 
+pub(super) enum LocalAction {
+    RevealSource,
+    OpenSchema,
+}
+
 enum PageError {
     Retry(String),
     RecheckVisibility(String),
@@ -154,9 +159,11 @@ pub(super) struct Details {
     pub(super) watch_error: Option<String>,
     #[cfg(any(test, feature = "desktop-qualification"))]
     fixture: bool,
-    size_read: Option<Rc<()>>,
-    size_checked: Option<LocalBuild>,
+    pub(super) local_read: Option<Rc<()>>,
+    local_checked: Option<LocalBuild>,
     pub(super) size: Option<u64>,
+    pub(super) has_source: bool,
+    pub(super) has_schema: bool,
     pub(super) history: Option<History>,
     pub(super) history_error: Option<String>,
     next: Option<String>,
@@ -188,7 +195,7 @@ impl Details {
             self.cancel();
             self.target = app.map(|(identity, build)| (account, identity.clone(), build.into()));
             self.size = None;
-            self.size_checked = None;
+            self.recheck_source_on_selection();
             self.history = None;
             self.history_error = None;
             self.next = None;
@@ -202,29 +209,34 @@ impl Details {
         }
     }
 
-    fn request_size(&mut self, local: LocalBuild) -> Option<Rc<()>> {
+    fn request_local(&mut self, local: LocalBuild, action_requested: bool) -> Option<Rc<()>> {
         // Forget lost availability even during a stat. A later import or Ready
         // notification then admits one fresh read after the current read returns.
-        if let Some(checked) = &mut self.size_checked {
+        if let Some(checked) = &mut self.local_checked {
             checked.imported &= local.imported;
             checked.ready &= local.ready;
         }
-        if self.size_read.is_some() || self.size_checked == Some(local) {
+        if self.local_read.is_some() || (!action_requested && self.local_checked == Some(local)) {
             return None;
         }
         let read = Rc::new(());
-        self.size_read = Some(read.clone());
-        self.size_checked = Some(local);
+        self.local_read = Some(read.clone());
+        self.local_checked = Some(local);
         Some(read)
     }
 
-    fn finish_size(&mut self, read: &Rc<()>, size: Option<u64>) {
-        if self.size_read.as_ref().is_some_and(|active| Rc::ptr_eq(active, read)) {
-            self.size_read = None;
-            if self.size_checked.is_some() {
-                self.size = size;
-            }
+    pub(super) fn recheck_source_on_selection(&mut self) {
+        self.local_checked = None;
+        self.has_source = false;
+        self.has_schema = false;
+    }
+
+    fn finish_local(&mut self, read: &Rc<()>) -> bool {
+        if self.local_read.as_ref().is_none_or(|active| !Rc::ptr_eq(active, read)) {
+            return false;
         }
+        self.local_read = None;
+        self.local_checked.is_some()
     }
 
     pub(super) fn needs_history_page(&self) -> bool {
@@ -311,9 +323,11 @@ impl Details {
             watch_owner: None,
             watch_error: None,
             fixture: true,
-            size_read: None,
-            size_checked: None,
+            local_read: None,
+            local_checked: None,
             size,
+            has_source: false,
+            has_schema: false,
             history: Some(history),
             history_error: None,
             next: None,
@@ -336,10 +350,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.applications.details.select(self.account.id, app);
-        if let Some((_, build)) = app
-            && self.applications.details.size.is_none()
+        if let Some((identity, build)) = app
+            && (self.applications.details.size.is_none()
+                || self.applications.details.local_checked.is_none())
         {
-            self.refresh_package_size(build, cx);
+            self.refresh_local_app_details(identity, build, None, cx);
         }
         if self.applications.creating {
             return;
@@ -387,7 +402,13 @@ impl Shell {
         .detach();
     }
 
-    fn refresh_package_size(&mut self, build: &str, cx: &mut Context<Self>) {
+    pub(super) fn refresh_local_app_details(
+        &mut self,
+        identity: &AppIdentity,
+        build: &str,
+        action: Option<LocalAction>,
+        cx: &mut Context<Self>,
+    ) {
         let local = LocalBuild {
             imported: self.applications.imported.iter().any(|app| app.build_id == build),
             ready: self.sessions.iter().any(|row| {
@@ -395,19 +416,53 @@ impl Shell {
                     && matches!(row.build_state, crate::engine::builds::BuildState::Ready)
             }),
         };
-        let Some(read) = self.applications.details.request_size(local) else { return };
+        let Some(read) = self.applications.details.request_local(local, action.is_some()) else {
+            return;
+        };
         let account = self.account.id;
         let sender = self.send.clone();
         let profile = profile_path();
         let build = build.to_owned();
-        let job = cx.background_executor().spawn(async move { package_size(&profile, &build) });
+        let identity = identity.clone();
+        let job = cx.background_executor().spawn({
+            let identity = identity.clone();
+            async move {
+                let source = crate::paths::app_source::find(&profile, &identity);
+                let schema = source.as_deref().and_then(crate::docdb_schema::project_schema);
+                (package_size(&profile, &build), source, schema)
+            }
+        });
         cx.spawn(async move |host, cx| {
-            let size = job.await;
+            let (size, source, schema) = job.await;
             let _ = host.update(cx, |host, cx| {
-                let current = host.account.id == account
+                if host.applications.details.finish_local(&read)
+                    && host.account.id == account
                     && host.send.same_worker(&sender)
-                    && !host.signing_out;
-                host.applications.details.finish_size(&read, if current { size } else { None });
+                    && !host.signing_out
+                {
+                    if host.applications.details.size.is_none() {
+                        host.applications.details.size = size;
+                    }
+                    host.applications.details.has_source = source.is_some();
+                    host.applications.details.has_schema = schema.is_some();
+                    if let Some(action) = action
+                        && !host.sidebar_volumes
+                        && host.applications.selected.as_ref() == Some(&identity)
+                        && host.selected_session_id().is_none()
+                        && !host.applications.root_open
+                    {
+                        match (action, source, schema) {
+                            (LocalAction::RevealSource, Some(path), _) => {
+                                cx.reveal_path(&path);
+                            }
+                            (LocalAction::OpenSchema, _, Some(path)) => {
+                                let target = schema_editor::OpenTarget::LocalPath(path);
+                                cx.defer(move |cx| schema_editor::show_or_open(cx, Some(target)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 cx.notify();
             });
         })
@@ -479,6 +534,62 @@ mod tests {
     use std::io::Read as _;
 
     #[gpui::test]
+    fn app_inspector_opens_the_local_project_schema(cx: &mut gpui::TestAppContext) {
+        // Open the app's schema through its inspector, then reselect after removing the file.
+        let (host, window, _requests) = test_support::host(cx);
+        let project = tempfile::tempdir().expect("temporary project");
+        std::fs::write(project.path().join(crate::package::MANIFEST_FILE), b"")
+            .expect("project manifest");
+        let schema = project.path().join("src/schema.pbdoc-schema");
+        std::fs::create_dir_all(project.path().join("src")).expect("project source directory");
+        std::fs::write(&schema, br#"[{"name":"Task","mode":"root","fields":[]}]"#)
+            .expect("project schema");
+
+        let app = host.update(cx, |host, cx| {
+            let app = AppIdentity { publisher: host.account.id, app_id: "schema-fixture".into() };
+            let build = crate::identifier::encode(&[7; 32]);
+            crate::paths::app_source::remember(&profile_path(), &app, project.path())
+                .expect("record project source");
+            host.applications.scope_refreshing = true;
+            host.apply_imported_app_catalog(vec![crate::store::ImportedApp {
+                app: app.clone(),
+                build_id: build.clone(),
+                name: "Schema fixture".into(),
+            }]);
+            assert!(host.select_application_target(Target::Application(app.clone()), cx));
+            host.applications.details =
+                Details::preview(host.account.id, &app, &build, None, History::default());
+            app
+        });
+        cx.run_until_parked();
+        test_support::focus_button(window, "application-open-schema", cx);
+        test_support::press(window, "space", cx);
+        let editor = cx.update(|cx| {
+            cx.windows()
+                .iter()
+                .find_map(|window| window.downcast::<schema_editor::Editor>())
+                .expect("project schema editor opened")
+        });
+        editor
+            .update(cx, |_, window, _| {
+                assert!(window.accessibility_nodes_for_test().any(|(_, node)| {
+                    node.value() == Some("Task, Root") || node.label() == Some("Task, Root")
+                }));
+            })
+            .expect("project schema is visible in the editor");
+
+        std::fs::remove_file(schema).expect("remove project schema");
+        host.update(cx, |host, cx| {
+            assert!(host.select_application_target(Target::Application(app), cx));
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |host, _| {
+            assert!(host.rendered_host_controls.contains(&"application-show-source"));
+            assert!(!host.rendered_host_controls.contains(&"application-open-schema"));
+        });
+    }
+
+    #[gpui::test]
     fn ready_notification_updates_missing_size_and_preserves_loaded_history(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -517,7 +628,7 @@ mod tests {
         });
         cx.run_until_parked();
         host.read_with(cx, |host, _| {
-            assert!(host.applications.details.size_read.is_none(), "initial stat finished");
+            assert!(host.applications.details.local_read.is_none(), "initial stat finished");
             assert_eq!(host.applications.details.size, None);
         });
         std::fs::write(&path, bytes).expect("download completed");

@@ -3,14 +3,12 @@
 use playbit::{
     engine::Services,
     store::{
-        Access, Id, Result,
+        Access, Result,
         change_feed::CommittedChangeReceiver,
-        object_contract::{FieldDeclaration, Schema, TypeDeclaration, Value, ValueType},
         volume_index::{EntryAddress, EntryKind},
     },
 };
 use std::{
-    collections::BTreeMap,
     io::{Read, Write},
     path::Path,
     sync::{
@@ -19,8 +17,6 @@ use std::{
     },
 };
 
-const TYPE: Id = Id::from_bytes([1; 16]);
-const DONE: Id = Id::from_bytes([2; 16]);
 const VOLUME_NAME: &str = "Native embedding fixture";
 
 pub(crate) struct Host {
@@ -29,7 +25,6 @@ pub(crate) struct Host {
     pending: Arc<AtomicBool>,
     access: Access,
     address: EntryAddress,
-    object: Id,
 }
 
 impl Host {
@@ -53,24 +48,21 @@ impl Host {
             services.store.take_change_receiver().expect("new services have one consumer");
         assert!(changes.readiness().is_none(), "embedding must not allocate a wake socket");
         let access = Access::owner(services.store.account().id);
-        let (address, object) = fixture(&services, &access)?;
-        Ok(Self { services, changes, pending, access, address, object })
+        let address = fixture(&services, &access)?;
+        Ok(Self { services, changes, pending, access, address })
     }
 
     pub(crate) fn value(&self) -> Result<bool> {
-        let object = self.services.store.read_object(&self.access, self.address, self.object)?;
-        match object.fields.get(&DONE).and_then(|cell| cell.values.as_deref()) {
-            Some([Value::Boolean(done)]) => Ok(*done),
+        let chunk = self.services.store.kv_read(&self.access, self.address, b"done", 0, 2, None)?;
+        match chunk.bytes.as_slice() {
+            [0] => Ok(false),
+            [1] => Ok(true),
             _ => Err(playbit::store::Error::corrupt("unexpected embedding host result")),
         }
     }
 
     pub(crate) fn toggle(&self) -> Result<()> {
-        let changes = BTreeMap::from([(DONE, Some(vec![Value::Boolean(!self.value()?)]))]);
-        self.services
-            .store
-            .edit_fields(&self.access, self.address, self.object, &changes)
-            .map(|_| ())
+        self.services.store.kv_put(&self.access, self.address, b"done", &[u8::from(!self.value()?)])
     }
 
     pub(crate) fn advance(&mut self) -> Result<usize> {
@@ -86,7 +78,7 @@ impl Host {
     }
 }
 
-fn fixture(services: &Services, access: &Access) -> Result<(EntryAddress, Id)> {
+fn fixture(services: &Services, access: &Access) -> Result<EntryAddress> {
     let store = &services.store;
     let volumes = store.volumes()?;
     let volume = match volumes.as_slice() {
@@ -94,54 +86,22 @@ fn fixture(services: &Services, access: &Access) -> Result<(EntryAddress, Id)> {
         [volume] if volume.name == VOLUME_NAME && !volume.share_key_with_service => volume.id,
         _ => return Err(playbit::store::Error::InvalidInput("use a dedicated fixture profile")),
     };
-    let wanted = Schema {
-        types: BTreeMap::from([(
-            TYPE,
-            TypeDeclaration {
-                name: "Item".into(),
-                deprecated: false,
-                fields: BTreeMap::from([(
-                    DONE,
-                    FieldDeclaration {
-                        name: "done".into(),
-                        value_type: ValueType::Boolean,
-                        repeated: false,
-                        deprecated: false,
-                    },
-                )]),
-            },
-        )]),
-    };
     let entry = match store.resolve_entry(access, volume, "data") {
         Ok(entry) => entry,
-        Err(playbit::store::Error::NotFound(_)) => store.create_database(
-            access,
-            volume,
-            "data",
-            EntryKind::ObjectDb { schema: wanted.clone() },
-        )?,
+        Err(playbit::store::Error::NotFound(_)) => {
+            store.create_database(access, volume, "data", EntryKind::KvDb {})?
+        }
         Err(error) => return Err(error),
     };
     let address = EntryAddress { volume, entry: entry.id };
-    if store.schema(access, address)? != wanted {
-        return Err(playbit::store::Error::InvalidInput("fixture schema differs"));
-    }
-    let objects = store.query_objects(access, address, TYPE, None, 2)?;
-    let object = match objects.objects.as_slice() {
-        [] => {
-            store
-                .create_object_with_fields(
-                    access,
-                    address,
-                    TYPE,
-                    &BTreeMap::from([(DONE, Some(vec![Value::Boolean(false)]))]),
-                )?
-                .object_id
+    match store.kv_read(access, address, b"done", 0, 2, None) {
+        Ok(_) => (),
+        Err(playbit::store::Error::NotFound(_)) => {
+            store.kv_insert(access, address, b"done", &[0])?
         }
-        [record] => record.object_id,
-        _ => return Err(playbit::store::Error::InvalidInput("fixture needs exactly one item")),
-    };
-    Ok((address, object))
+        Err(error) => return Err(error),
+    }
+    Ok(address)
 }
 
 fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -194,7 +154,7 @@ fn main() {
 #[allow(clippy::unwrap_used, reason = "Tests assert successful fixture operations.")]
 mod tests {
     use super::*;
-    use playbit::store::change_feed::FeedClosure;
+    use playbit::store::{Id, change_feed::FeedClosure};
 
     struct Directory(std::path::PathBuf);
     impl Directory {

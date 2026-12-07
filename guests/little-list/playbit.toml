@@ -1,4 +1,5 @@
 app_id = "little-list"
+required_host_features = ["automatic-volumes.v1", "session-volume.v1"]
 name = "Little List"
 icon = "icon.png"
 build_cmd = "cargo build --target wasm32-unknown-unknown"

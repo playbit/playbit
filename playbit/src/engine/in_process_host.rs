@@ -4,8 +4,6 @@ use crate::runtime::{
     host::*,
     syscall::{HostError, Opcode},
 };
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
 
 mod files;
@@ -33,6 +31,8 @@ pub(crate) fn scoped_revision(
     })
 }
 struct Entry {
+    #[cfg(feature = "connected-engine")]
+    append_drain: Option<tokio::sync::watch::Sender<bool>>,
     generation: u64,
     kind: DataKind,
     volume: crate::store::Id,
@@ -147,7 +147,7 @@ impl Inbox {
             .data_entries()
             .any(|entry| entry.result.is_some() && !entry.notified && !entry.abandoned)
     }
-    pub fn ready(&self) -> Vec<(u64, u64, bool)> {
+    pub fn ready(&self) -> Vec<(u64, u64)> {
         let mut ready = self
             .0
             .files
@@ -166,7 +166,7 @@ impl Inbox {
                         return None;
                     }
                     entry.notified = true;
-                    Some((entry.generation, token, entry.kind == DataKind::Create))
+                    Some((entry.generation, token))
                 })
                 .collect::<Vec<_>>(),
         );
@@ -243,7 +243,6 @@ pub struct InProcessHost {
     bulk: Option<mpsc::SyncSender<Work>>,
     mutations: Option<mpsc::SyncSender<Work>>,
     workers: Option<[std::thread::JoinHandle<()>; 3]>,
-    limits: QueryLimits,
 }
 impl InProcessHost {
     /// Admit File roots and data authority from validated context metadata.
@@ -307,7 +306,6 @@ impl InProcessHost {
         revision: Revision,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<(Self, Inbox)> {
-        let limits = reads.query_limits();
         let shared = Arc::new(Shared {
             data: Mutex::new(None),
             files: Mutex::new(None),
@@ -328,7 +326,6 @@ impl InProcessHost {
                 mutations: Some(mutations),
                 bulk: Some(bulk),
                 workers: Some([read_worker, mutation_worker, bulk_worker]),
-                limits,
                 shared: shared.clone(),
             },
             Inbox(shared),
@@ -437,9 +434,6 @@ impl Host for InProcessHost {
             .ok_or(HostError::Unsupported)?
             .discard(file, list, retention)
     }
-    fn query_limits(&self) -> QueryLimits {
-        self.limits
-    }
     fn supported_features(&self) -> &[&str] {
         self.renderer.features()
     }
@@ -471,29 +465,15 @@ impl Host for InProcessHost {
             Opcode::KvDeleteTake,
             Opcode::EntryResolveBegin,
             Opcode::EntryResolveTake,
-            Opcode::SchemaReadBegin,
-            Opcode::SchemaReadTake,
-            Opcode::SchemaEstablishBegin,
-            Opcode::SchemaEstablishTake,
-            Opcode::ObjectCreateBegin,
-            Opcode::ObjectCreatePoll,
-            Opcode::ObjectQueryBegin,
-            Opcode::ObjectQueryTake,
             Opcode::FileReadBegin,
             Opcode::FileReadTake,
             Opcode::FileWriteBegin,
             Opcode::FileWriteTake,
-            Opcode::ObjectReadBegin,
-            Opcode::ObjectReadTake,
-            Opcode::ObjectEditBegin,
-            Opcode::ObjectEditTake,
         ]
     }
     fn begin_data(&mut self, generation: u64, call: Arc<DataCall>) -> HostResult<u64> {
-        call.operation.validate(self.limits)?;
-        if call.operation.tool_only()
-            || matches!(call.operation, DataOperation::AuthenticatedField { .. })
-        {
+        call.operation.validate()?;
+        if call.operation.tool_only() {
             return Err(HostError::Unsupported);
         }
         let result_limit = call.completion_bytes();
@@ -516,7 +496,7 @@ impl Host for InProcessHost {
                 .lock()
                 .map_err(|_| HostError::Internal)?
                 .as_ref()
-                .map(|binding| binding.transport.bloblog_boundary())
+                .map(|binding| binding.transport.bloblog_boundary(&call))
                 .transpose()?
         } else {
             None
@@ -540,6 +520,11 @@ impl Host for InProcessHost {
             &self.reads
         };
 
+        #[cfg(feature = "connected-engine")]
+        let append_drain = bloblog
+            .as_ref()
+            .filter(|_| kind == DataKind::BloblogAppend)
+            .map(|boundary| boundary.lease.draining.clone());
         let sent = lane.as_ref().ok_or(HostError::Unavailable).and_then(|lane| {
             lane.try_send(Work {
                 token,
@@ -564,6 +549,8 @@ impl Host for InProcessHost {
             .insert(
                 handle,
                 Completion::Data(Box::new(Entry {
+                    #[cfg(feature = "connected-engine")]
+                    append_drain,
                     generation,
                     kind,
                     volume,
@@ -592,11 +579,23 @@ impl Host for InProcessHost {
         }
         result.clone()
     }
+    #[cfg(feature = "connected-engine")]
+    fn drain_bloblog_append(&mut self, token: u64) {
+        let state = self.shared.state.lock().expect("local completion lock poisoned");
+        if let Some(send) = state.data_entry(token).and_then(|entry| entry.append_drain.as_ref()) {
+            send.send_replace(true);
+        }
+    }
+
     fn release_data(&mut self, token: u64) {
         let mut state = self.shared.state.lock().expect("local completion lock poisoned");
         if let Some(entry) = state.data_entry_mut(token) {
             if entry.result.is_none() {
                 entry.abandoned = true;
+                #[cfg(feature = "connected-engine")]
+                if let Some(drain) = &entry.append_drain {
+                    drain.send_replace(true);
+                }
                 entry.channel_cancel.notify_one();
             } else {
                 remove(&mut state, token);
@@ -611,6 +610,10 @@ impl Drop for InProcessHost {
         state.entries.retain(|_, entry| match entry {
             Completion::Data(entry) => {
                 entry.abandoned = true;
+                #[cfg(feature = "connected-engine")]
+                if let Some(drain) = &entry.append_drain {
+                    drain.send_replace(true);
+                }
                 entry.result.is_none()
             }
             Completion::File(_) => true,
@@ -793,6 +796,11 @@ fn run_bloblog(shared: &Arc<Shared>, mut work: Work) {
         Ok(future) => {
             let shared = shared.clone();
             let _ = binding.transport.spawn_channel(async move {
+                if work.call.operation.kind() == DataKind::BloblogAppend {
+                    let result = future.await;
+                    complete_channel(&shared, work, result);
+                    return;
+                }
                 let cancel = shared
                     .state
                     .lock()
@@ -885,7 +893,7 @@ mod tests {
             let token = host.begin_data(1, call.clone()).unwrap();
             wake.recv_timeout(Duration::from_secs(5)).unwrap();
             let result = host.peek_data(token).unwrap();
-            call.validate_result(&result, Default::default()).unwrap();
+            call.validate_result(&result).unwrap();
             match (kind, result.as_ref()) {
                 (DataKind::KvRead, DataResult::KvRead(chunk)) => assert_eq!(chunk.bytes, [0, 128]),
                 (DataKind::KvKeys, DataResult::KvKeys(page)) => {
@@ -906,7 +914,7 @@ mod tests {
         feature = "connected-engine"
     ))]
     #[test]
-    fn native_first_by_id_query_initializes_only_its_scope_and_preserves_edits() {
+    fn native_first_by_id_read_initializes_only_its_scope_and_preserves_edits() {
         // Exercise both real native host setup and local DataHost setup before
         // any name lookup. Reattach each to verify its signed initializer runs
         // lazily once and retained edits and binding authority survive.
@@ -914,8 +922,7 @@ mod tests {
             package::{AutomaticVolumeRole as Role, Package, VolumeInitializers},
             store::{
                 Access, AutomaticVolumeState, EntryId, InitialDatabase, InitialDatabaseKind,
-                InitialObject, RootInitialization,
-                object_contract::{Schema as StoreSchema, TypeDeclaration},
+                RootInitialization,
             },
         };
         fn complete(
@@ -949,26 +956,12 @@ mod tests {
             let services = super::super::Services::open(directory.path(), || {}).unwrap();
             let store = &services.store;
             let entry_id = [1; 15];
-            let type_id = crate::store::Id::from_bytes([7; 16]);
-            let seed = crate::store::Id::from_bytes([8; 16]);
             let initializer = RootInitialization {
                 permissions: Default::default(),
                 databases: vec![InitialDatabase {
                     id: EntryId::from_bytes(entry_id).unwrap(),
                     name: "tasks".into(),
-                    kind: InitialDatabaseKind::ObjectDb {
-                        schema: StoreSchema {
-                            types: BTreeMap::from([(
-                                type_id,
-                                TypeDeclaration {
-                                    name: "Task".into(),
-                                    deprecated: false,
-                                    fields: BTreeMap::new(),
-                                },
-                            )]),
-                        },
-                        objects: vec![InitialObject { id: seed, type_id, fields: BTreeMap::new() }],
-                    },
+                    kind: InitialDatabaseKind::KvDb {},
                 }],
                 blobs: vec![],
             };
@@ -979,7 +972,7 @@ mod tests {
                     "native-first-use".into(),
                     "Native first use".into(),
                     b"\0asm\x01\0\0\0".to_vec(),
-                    BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
                     &initializers,
                 )
                 .unwrap(),
@@ -1007,13 +1000,7 @@ mod tests {
                 access: binding.access.clone(),
                 changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
-            let query = DataOperation::Query {
-                entry_id,
-                type_id: *type_id.as_bytes(),
-                after: None,
-                limit: 32,
-                projection: None,
-            };
+            let query = DataOperation::KvKeys { entry_id, after: None, limit: 32, root: None };
             for fresh in [true, false] {
                 let (send, wake) = mpsc::sync_channel(1);
                 let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -1049,9 +1036,8 @@ mod tests {
                 let first = complete(&mut host, &wake, volume, query.clone()).expect(
                     "first by-ID query must initialize its lazy scope before the read snapshot",
                 );
-                let DataResult::Page(page) = first.as_ref() else { panic!("query page") };
-                assert!(page.objects.contains(seed.as_bytes()));
-                assert_eq!(page.objects.len(), if fresh { 1 } else { 2 });
+                let DataResult::KvKeys(page) = first.as_ref() else { panic!("query page") };
+                assert_eq!(page.keys.len(), usize::from(!fresh));
                 for slot in store.automatic_volumes(&session.id).unwrap() {
                     assert_eq!(
                         slot.state,
@@ -1068,15 +1054,11 @@ mod tests {
                             &mut host,
                             &wake,
                             volume,
-                            DataOperation::Create {
-                                entry_id,
-                                type_id: *type_id.as_bytes(),
-                                fields: vec![]
-                            }
+                            DataOperation::KvPut { entry_id, key: b"key".to_vec(), value: vec![1] }
                         )
                         .unwrap()
                         .as_ref(),
-                        DataResult::Created(_)
+                        DataResult::KvWritten
                     ));
                 } else {
                     store.record_session_denial(&session, "test revoked session").unwrap();
@@ -1121,15 +1103,15 @@ mod tests {
         fn supported_operations(&self) -> &[Opcode] {
             &[]
         }
-        fn schema(&mut self, _: crate::runtime::host::EntryAddress) -> HostResult<Schema> {
+        fn resolve_entry(&mut self, _: Id, _: &str) -> HostResult<[u8; 15]> {
             self.run();
-            Ok(Schema { types: vec![] })
+            Ok([5; 15])
         }
-        fn edit_fields(
+        fn kv_put(
             &mut self,
             _: crate::runtime::host::EntryAddress,
-            _: Id,
-            _: &[FieldChange],
+            _: &[u8],
+            _: &[u8],
         ) -> HostResult<()> {
             self.run();
             Ok(())
@@ -1173,13 +1155,10 @@ mod tests {
     fn edit() -> Arc<DataCall> {
         Arc::new(DataCall {
             volume: [4; 16],
-            operation: DataOperation::Edit {
+            operation: DataOperation::KvPut {
                 entry_id: [5; 15],
-                object_id: [5; 16],
-                fields: vec![FieldChange {
-                    field_id: [6; 16],
-                    values: Some(vec![Value::Boolean(true)]),
-                }],
+                key: b"key".to_vec(),
+                value: vec![1],
             },
         })
     }
@@ -1191,8 +1170,8 @@ mod tests {
             fn supported_operations(&self) -> &[Opcode] {
                 &[]
             }
-            fn schema(&mut self, _: crate::runtime::host::EntryAddress) -> HostResult<Schema> {
-                Ok(Schema { types: vec![] })
+            fn resolve_entry(&mut self, _: Id, _: &str) -> HostResult<[u8; 15]> {
+                Ok([5; 15])
             }
             fn read_file(
                 &mut self,
@@ -1235,7 +1214,7 @@ mod tests {
                 1,
                 Arc::new(DataCall {
                     volume: [4; 16],
-                    operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+                    operation: DataOperation::ResolveEntry { name: "data".into() },
                 }),
             )
             .unwrap();
@@ -1244,7 +1223,7 @@ mod tests {
         let held_bulk = host.peek_data(bulk);
         open(&gate); // Always release the test I/O before assertions/teardown.
         assert!(ready.is_ok());
-        assert!(matches!(interactive.as_deref(), Ok(DataResult::Schema(_))));
+        assert!(matches!(interactive.as_deref(), Ok(DataResult::EntryResolved(_))));
         assert_eq!(held_bulk, Err(HostError::WouldBlock));
         host.release_data(read);
         while !inbox.has_ready() {
@@ -1263,11 +1242,11 @@ mod tests {
         assert_eq!(fixture.host.begin_data(13, edit()), Err(HostError::StaleHandle));
         open(&fixture.gate);
         fixture.wake.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(fixture.inbox.ready(), vec![(12, token, false)]);
+        assert_eq!(fixture.inbox.ready(), vec![(12, token)]);
         assert!(fixture.inbox.ready().is_empty());
         fixture.inbox.defer(token);
-        assert_eq!(fixture.inbox.ready(), vec![(12, token, false)]);
-        assert_eq!(*fixture.host.peek_data(token).unwrap(), DataResult::Edited);
+        assert_eq!(fixture.inbox.ready(), vec![(12, token)]);
+        assert_eq!(*fixture.host.peek_data(token).unwrap(), DataResult::KvWritten);
         fixture.host.release_data(token);
         assert!(fixture.inbox.idle());
         assert_eq!(fixture.host.peek_data(token), Err(HostError::StaleHandle));
@@ -1297,7 +1276,7 @@ mod tests {
                 1,
                 Arc::new(DataCall {
                     volume: [4; 16],
-                    operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+                    operation: DataOperation::ResolveEntry { name: "data".into() },
                 }),
             )
             .unwrap();
@@ -1309,25 +1288,17 @@ mod tests {
         let edit = fixture.host.begin_data(1, edit()).unwrap();
         fixture.wake.recv_timeout(Duration::from_secs(5)).unwrap();
         fixture.revision.store(3, Ordering::Release);
-        assert_eq!(*fixture.host.peek_data(edit).unwrap(), DataResult::Edited);
+        assert_eq!(*fixture.host.peek_data(edit).unwrap(), DataResult::KvWritten);
         assert_eq!(fixture.executed.load(Ordering::Acquire), 2);
         fixture.host.release_data(edit);
     }
-    fn commit_schema(store: &crate::store::LocalStore, volume: crate::store::Id, value: u8) {
+    fn commit_value(store: &crate::store::LocalStore, volume: crate::store::Id, value: u8) {
         store
-            .establish_schema(
+            .kv_put(
                 &crate::store::Access::owner(store.account().id),
-                crate::engine::tests::object_address(volume),
-                &crate::store::object_contract::Schema {
-                    types: BTreeMap::from([(
-                        crate::store::Id::from_bytes([value; 16]),
-                        crate::store::object_contract::TypeDeclaration {
-                            name: "Scoped native declaration".into(),
-                            deprecated: false,
-                            fields: Default::default(),
-                        },
-                    )]),
-                },
+                crate::engine::tests::kv_address(volume),
+                b"key",
+                &[value],
             )
             .unwrap();
     }
@@ -1335,8 +1306,8 @@ mod tests {
     fn native_delivery_retains_unrelated_commits_and_rejects_target_changes() {
         let profile = tempfile::tempdir().unwrap();
         let store = Arc::new(crate::store::LocalStore::open(profile.path()).unwrap());
-        let root = crate::engine::tests::object_volume(&store, "Read target", false).id;
-        let other = crate::engine::tests::object_volume(&store, "Unrelated", false).id;
+        let root = crate::engine::tests::kv_volume(&store, "Read target", false).id;
+        let other = crate::engine::tests::kv_volume(&store, "Unrelated", false).id;
         let backend = super::super::data_host::DataHost {
             store: store.clone(),
             access: crate::store::Access::owner(store.account().id),
@@ -1355,15 +1326,15 @@ mod tests {
                 1,
                 Arc::new(DataCall {
                     volume: *root.as_bytes(),
-                    operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+                    operation: DataOperation::ResolveEntry { name: "data".into() },
                 }),
             )
             .unwrap();
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         let held = host.peek_data(token).unwrap();
-        commit_schema(&store, other, 8);
+        commit_value(&store, other, 8);
         assert!(Arc::ptr_eq(&held, &host.peek_data(token).unwrap()));
-        commit_schema(&store, root, 9);
+        commit_value(&store, root, 9);
         assert_eq!(host.peek_data(token), Err(HostError::Unavailable));
         host.release_data(token);
     }
@@ -1380,21 +1351,21 @@ mod tests {
             fn supported_operations(&self) -> &[Opcode] {
                 &[]
             }
-            fn schema(&mut self, volume: crate::runtime::host::EntryAddress) -> HostResult<Schema> {
+            fn resolve_entry(&mut self, volume: Id, name: &str) -> HostResult<[u8; 15]> {
                 self.calls.fetch_add(1, Ordering::Release);
                 self.started.send(()).unwrap();
                 let mut released = self.gate.0.lock().unwrap();
                 while !*released {
                     released = self.gate.1.wait(released).unwrap();
                 }
-                self.backend.schema(volume)
+                self.backend.resolve_entry(volume, name)
             }
         }
         let profile = tempfile::tempdir().unwrap();
         let store = Arc::new(crate::store::LocalStore::open(profile.path()).unwrap());
-        let target = crate::engine::tests::object_volume(&store, "Target", false).id;
-        let root = crate::engine::tests::object_volume(&store, "Bound root", false).id;
-        let other = crate::engine::tests::object_volume(&store, "Unrelated", false).id;
+        let target = crate::engine::tests::kv_volume(&store, "Target", false).id;
+        let root = crate::engine::tests::kv_volume(&store, "Bound root", false).id;
+        let other = crate::engine::tests::kv_volume(&store, "Unrelated", false).id;
         let calls = Arc::new(AtomicUsize::new(0));
         for (index, changed) in [other, root, target].into_iter().enumerate() {
             let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1425,19 +1396,22 @@ mod tests {
                     1,
                     Arc::new(DataCall {
                         volume: *target.as_bytes(),
-                        operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+                        operation: DataOperation::ResolveEntry { name: "data".into() },
                     }),
                 )
                 .unwrap();
             let entered = started.recv_timeout(Duration::from_secs(5));
             if entered.is_ok() {
-                commit_schema(&store, changed, 16 + index as u8);
+                commit_value(&store, changed, 16 + index as u8);
             }
             open(&gate); // Release accepted I/O even if an observation failed.
             entered.unwrap();
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             if changed == other {
-                assert!(matches!(host.peek_data(token).as_deref(), Ok(DataResult::Schema(_))));
+                assert!(matches!(
+                    host.peek_data(token).as_deref(),
+                    Ok(DataResult::EntryResolved(_))
+                ));
             } else {
                 assert_eq!(host.peek_data(token), Err(HostError::Unavailable));
             }

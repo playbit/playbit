@@ -8,10 +8,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { guestOperations } from "./guest-operations.ts";
 import { bindOperations, supportsDeadline } from "./guest-imports.ts";
-import { prepareGuest } from "./updates.ts";
-import { decodeScene } from "./scene.ts";
 import { bootstrap, createHost, entryId, account, key } from "../tests/host-fixture.mjs";
-const todo = await readFile(new URL("../../../../target/wasm32-unknown-unknown/release/todo.wasm", import.meta.url));
 async function host(existing, shared = false) {
     const profile = bootstrap(encodeId(new Uint8Array(16).fill(0x10)));
     if (shared) {
@@ -51,66 +48,6 @@ function adapter(memory = new WebAssembly.Memory({ initial: 4 }), host) {
     return { operations: guestOperations(services), services, events, logs, memory, calls: () => calls };
 }
 
-test("named web adapters run the compiled TODO, commit a toggle, and reopen it", async () => {
-    const database = await host(undefined, true);
-    async function app(database, invalidateQuery = false) {
-        let instance, scene;
-        let revision = 0;
-        const events = [], logs = [];
-        const work = new GuestWork(events, () => database.exports); work.reset();
-        work.queue({ kind: 1, target: 0, data: new Uint8Array() });
-        const exports = { ...database.exports, pb_web_object_query(...args) {
-            const result = database.exports.pb_web_object_query(...args);
-            if (invalidateQuery && result === 0) {
-                // Opening a lazily requested database changes the captured cut
-                // while the app's first query is still pending.
-                invalidateQuery = false; revision++;
-                work.queue({ kind: 4, target: 0, data: new Uint8Array() });
-            }
-            return result;
-        } };
-        const operations = guestOperations({ memory: () => instance.exports.memory, host: () => exports, revision: () => String(revision), events, work, files: () => ({ cleanup: async () => {} }), log: text => logs.push(text), submit: bytes => { scene = decodeScene(bytes); } });
-        instance = await prepareGuest(todo, operations);
-        operations.refreshVolumes();
-        const turn = () => { work.beginTurn(); try { instance.exports.pb_main(); } finally { work.endTurn(); operations.data.flushReady(); } };
-        const settle = async () => {
-            for (let i = 0; i < 32; i++) {
-                if (operations.data.waiting) await operations.data.wait();
-                if (events.length) turn();
-                else if (!operations.data.pending) return;
-                else throw new Error("Readiness was consumed without taking its result");
-            }
-            throw new Error("Fixture did not settle");
-        };
-        turn(); await settle();
-        return { events, work, logs, turn, settle, scene: () => scene };
-
-    }
-    const first = await app(database, true);
-    assert(first.scene().controls.has(100), JSON.stringify({scene:first.scene().root, logs:first.logs}));
-    assert.equal(first.scene().controls.get(100).state, 0);
-    first.work.queue({ kind: 14, target: 1, data: encodeTextInput("Web phone draft", [{start:0,end:0,inserted_len:15}]) });
-    first.turn(); await first.settle();
-    // A mobile keyboard changes the viewport, not the host's text-input support.
-    for (const height of [600, 331, 1, 600]) {
-        const bytes = new Uint8Array(16), surface = new DataView(bytes.buffer);
-        surface.setUint32(0, 343, true); surface.setUint32(4, height, true);
-        surface.setFloat32(8, 3, true); surface.setUint32(12, 6, true);
-        first.work.queue({ kind: 15, target: 0, data: bytes });
-        first.turn(); await first.settle();
-        assert.equal(first.scene().controls.get(1)?.kind, "input");
-        assert.equal(first.scene().controls.get(1).value, "Web phone draft");
-        assert.equal(first.scene().controls.get(2)?.kind, "button");
-        assert.equal(first.scene().controls.get(100).state, 0);
-    }
-    first.work.queue({ kind: 2, target: 100, data: new Uint8Array() });
-    first.turn(); await first.settle();
-    assert.equal(first.scene().controls.get(100).state, 1);
-    assert.deepEqual(first.logs, ["TODO changed"]);
-    const reopened = await app(await host(database, true));
-    assert.equal(reopened.scene().controls.get(100).state, 1);
-});
-
 test("event probes and malformed destinations preserve the queue and output bytes", () => {
     const { operations, services, events, memory } = adapter();
     const output = new Uint8Array(memory.buffer); output.fill(0xa5); initialize(memory, 16, 24);
@@ -135,11 +72,6 @@ function entry(memory, pointer = 1024) {
     bytes.fill(0); initialize(memory, pointer, 32); data.setUint32(pointer + 8, 1, true); data.setUint32(pointer + 12, 1, true);
     bytes.set(Buffer.from(decodeId(entryId, 15)), 16); return pointer;
 }
-function change(memory, text = 256) {
-    const data = new DataView(memory.buffer); initialize(memory, 64, 40); initialize(memory, 128, 80);
-    data.setUint32(88, 128, true); data.setUint32(92, 1, true); data.setUint32(96, 80, true); data.setUint32(100, 1, true);
-    data.setUint32(136, 1, true); data.setUint32(140, 4, true); data.setUint32(200, text, true);
-}
 test('queued account-dependent mutations recheck authority before using cached mounts', async () => {
     let paused = false, writes = 0;
     const hostMemory = new WebAssembly.Memory({ initial: 4 });
@@ -157,114 +89,6 @@ test('queued account-dependent mutations recheck authority before using cached m
     assert.equal(a.operations.pb_kv_put_begin(entry(memory), 256, key.length, 512, 0), -2);
     assert.equal(writes, 0);
 });
-test("creation rejects invalid nested records before invoking the host", () => {
-    const a = adapter(), data = new DataView(a.memory.buffer);
-    change(a.memory);
-    assert.equal(a.operations.pb_object_create_begin(entry(a.memory), 32, 64, 1, 39), -3);
-    assert.equal(a.operations.pb_object_create_begin(entry(a.memory), 32, 0, 1, 40), -3);
-    data.setUint32(92, 4097, true);
-    assert.equal(a.operations.pb_object_create_begin(entry(a.memory), 32, 64, 1, 40), -9);
-    assert.equal(a.calls(), 0);
-});
-
-test("C record inputs relocate only referenced data, including nested UTF-8", async () => {
-    const memory = new WebAssembly.Memory({ initial: 256 }), hostMemory = new WebAssembly.Memory({ initial: 4 });
-    let staged = 0;
-    const host = { memory: hostMemory, pb_input: length => { staged = length; return 1024; }, pb_output: () => 8,
-        pb_web_object_create(entry, type, fields, count) {
-            assert.equal(count, 1);
-            const data = new DataView(hostMemory.buffer, 1024, staged);
-            assert.equal(data.getUint32(entry, true), 32); assert.equal(data.getUint32(entry + 8, true), 1); assert.equal(data.getUint32(entry + 12, true), 1);
-            assert.equal(data.getUint8(type), 9);
-            const values = data.getUint32(fields + 24, true), text = data.getUint32(values + 72, true);
-            assert.equal(values % 8, 0);
-            assert.equal(new TextDecoder().decode(new Uint8Array(hostMemory.buffer, 1024 + text, 4)), "\u00e5\u00e5");
-            new Uint8Array(hostMemory.buffer, 8, 16).fill(42); return 0;
-        } };
-    const a = adapter(memory, withVolumes(host)), data = new DataView(memory.buffer);
-    data.setUint8(32, 9); change(memory, 0xffff00);
-    new Uint8Array(memory.buffer, 0xffff00, 4).set(new TextEncoder().encode("\u00e5\u00e5"));
-    a.operations.refreshVolumes();
-    const pendingHandle = a.operations.pb_object_create_begin(entry(a.memory), 32, 64, 1, 40); assert(pendingHandle > 0n);
-    await a.operations.data.wait();
-    assert.equal(a.operations.pb_object_create_poll(...parts(pendingHandle), 512), 0);
-    assert(staged < 256, `copied ${staged} bytes from a 16 MiB guest`);
-    assert(new Uint8Array(memory.buffer, 512, 16).every(byte => byte === 42));
-});
-
-test("variable result probes update counts only; invalid array overlap never reaches the host", async () => {
-    const database = await host(), a = adapter(undefined, database.exports), data = new DataView(a.memory.buffer);
-    a.operations.refreshVolumes();
-    const output = new Uint8Array(a.memory.buffer); output.fill(0xa5);
-    new Uint8Array(a.memory.buffer, 32, 64).fill(0); initialize(a.memory, 32, 64); data.setUint32(60, 80, true); data.setUint32(76, 16, true);
-    assert.equal(a.operations.pb_volumes(32), -11);
-    assert.equal(data.getUint32(56, true), 1); assert.equal(data.getUint32(72, true), 1); assert.equal(data.getUint32(88, true), 8);
-    data.setUint32(48, 32, true); data.setUint32(52, 2, true);
-    const before = output.slice();
-    assert.equal(a.operations.pb_volumes(32), -3); assert.equal(a.calls(), 1);
-    assert.deepEqual(output.subarray(48), before.subarray(48));
-});
-
-for (const language of ["c", "rust"]) test(`all independently compiled ${language} operations link through web scalar bindings`, async () => {
-    // Independently compiled probes check lowering, including unsigned clock bits.
-    const module = await WebAssembly.compile(await readFile(new URL(`../../../../target/wasm-lowering/${language}.wasm`, import.meta.url)));
-    const fixture = await readFile(new URL("../../native/wasm-probe/imports.txt", import.meta.url), "utf8");
-    assert.equal(WebAssembly.Module.imports(module).length, 1);
-    const names = fixture.trim().split("\n").map(line => line.split(" ")[0]);
-    const calls = [], callbacks = Object.fromEntries(names.map(name => [name, (...args) => {
-        calls.push([name, args]);
-        return name === "pb_clock_read" ? 0x8877665544332201n
-            : name.endsWith("_begin") || name === "pb_file_open_take" || name === "pb_file_list_open_take"
-                || name === "pb_audio_open_take" || name === "pb_sound_open_pcm" ? 0x7edcba9889abcdefn : -7;
-    }]));
-    const deadline = supportsDeadline();
-    const instance = await WebAssembly.instantiate(module, { playbit: bindOperations(module, callbacks, deadline) });
-    const probe = deadline ? WebAssembly.promising(instance.exports.probe_imports) : instance.exports.probe_imports;
-    assert.equal(await probe(), 0);
-    const supported = names.filter(name => deadline || name !== "pb_event_poll_deadline");
-    assert.equal(calls.length, supported.length);
-    assert.deepEqual(new Set(calls.map(([name]) => name)), new Set(supported));
-    assert.deepEqual(calls.find(([name]) => name === "pb_host_limit")[1], [0x80000001]);
-    const generation = calls.find(([name]) => name === "pb_update_defer")[1][0];
-    assert.equal(typeof generation, "bigint");
-    assert.equal(BigInt.asUintN(64, generation), 0x8877665544332201n);
-    const trace = calls.find(([name]) => name === "pb_trace_record")[1];
-    assert.equal(trace[1], 0x80000001);
-    assert.deepEqual(trace.slice(2), [0x8877665544332202n, 0x8877665544332203n]);
-    assert.deepEqual(calls.find(([name]) => name === "pb_clock_read")[1], []);
-    assert.deepEqual(calls.find(([name]) => name === "pb_audio_open_begin")[1], [0x80000001]);
-    assert.deepEqual(calls.find(([name]) => name === "pb_audio_open_take")[1], [0x7edcba98n, 0x89abcdef]);
-    assert.deepEqual(calls.find(([name]) => name === "pb_sound_play")[1],
-        [0x7edcba98n, 0x89abcdef, 0x80000001, 0x80000002, 0x8877665544332201n, 0x8877665544332202n, 0x80000003]);
-    assert.deepEqual(calls.find(([name]) => name === "pb_sound_seek")[1],
-        [0x7edcba98n, 0x89abcdef, 0x80000001, 0x8877665544332202n]);
-    assert.deepEqual(calls.find(([name]) => name === "pb_sound_set_balance")[1],
-        [0x7edcba98n, 0x89abcdef, 0x80000001, 0x80000002]);
-});
-
-test("maximum nested C inputs admit alignment padding without exceeding the staging bound", async () => {
-    const memory = new WebAssembly.Memory({ initial: 32 }), hostMemory = new WebAssembly.Memory({ initial: 32 });
-    const data = new DataView(memory.buffer);
-    let staged = 0, calls = 0;
-    const host = { memory: hostMemory, pb_input: length => { staged = length; return 8; }, pb_web_object_create: () => { calls++; return -7; } };
-    for (let i = 0; i < 256; i++) {
-        const field = 64 + i * 40, values = 16384 + i * 16 * 80;
-        initialize(memory, field, 40); data.setUint16(field + 8, i, true); data.setUint32(field + 24, values, true);
-        data.setUint32(field + 28, 16, true); data.setUint32(field + 32, 80, true); data.setUint32(field + 36, 1, true);
-        for (let j = 0; j < 16; j++) { initialize(memory, values + j * 80, 80); data.setUint32(values + j * 80 + 8, 1, true); }
-        const last = values + 15 * 80;
-        data.setUint32(last + 12, i === 255 ? 1048576 - 255 : 1, true);
-        data.setUint32(last + 72, 524288 + i, true);
-    }
-    const a = adapter(memory, withVolumes(host)); a.operations.refreshVolumes();
-    const pendingHandle = a.operations.pb_object_create_begin(entry(a.memory, 2097088), 8, 64, 256, 40); assert(pendingHandle > 0n);
-    await a.operations.data.wait();
-    assert.equal(a.operations.pb_object_create_poll(...parts(pendingHandle), 2097120), -7);
-    assert.equal(calls, 1);
-    assert(staged > 1048576 + 256 * 40 + 4096 * 80 + 128, "this input requires the per-field alignment allowance");
-    assert(staged <= 1048576 + 256 * (40 + 7) + 4096 * 80 + 128);
-});
-
 test("host platform identifies the web without memory or data service access", async () => {
     const { operations, calls } = adapter();
     assert.equal(operations.pb_host_platform(), 3); // PB_PLATFORM_WEB.
@@ -349,9 +173,7 @@ test("web limits come from the Rust host through scalar dispatch", async () => {
     const database = await host(), a = adapter(undefined, database.exports);
     const empty = new WebAssembly.Module(Uint8Array.of(0,97,115,109,1,0,0,0));
     const entries = bindOperations(empty, a.operations);
-    assert.equal(entries.pb_syscall(13, 1n, 0n, 0n, 0n, 0n, 0n), 64n);
-    assert.equal(entries.pb_syscall(13, 2n, 0n, 0n, 0n, 0n, 0n), 1048576n);
-    assert.equal(entries.pb_syscall(13, 0xffffffffn, 0n, 0n, 0n, 0n, 0n), -7n);
+    assert.equal(entries.pb_syscall(13, 3n, 0n, 0n, 0n, 0n, 0n), 4194304n);
     const calls = a.calls();
     assert.equal(entries.pb_syscall(13, 0x100000000n, 0n, 0n, 0n, 0n, 0n), -3n);
     assert.equal(entries.pb_syscall(13, 1n, 1n, 0n, 0n, 0n, 0n), -3n);

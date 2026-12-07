@@ -356,6 +356,7 @@ pub struct Status {
     pub account_key_backup: crate::store::AccountKeyBackup,
     pub account: crate::store::Account,
     pub volumes: Vec<crate::store::Volume>,
+    pub trashed_volumes: Vec<crate::store::Volume>,
     pub volume_invitations: Vec<Id>,
     pub volume_invitation_owners: std::collections::BTreeMap<Id, String>,
     /// Sorted IDs of materialized app and session scopes for the desktop catalog.
@@ -403,23 +404,6 @@ impl Drop for SavedAccount {
         use zeroize::Zeroize;
         self.account_key.zeroize();
     }
-}
-
-/// Local operation results. The transport checks the variant expected by its caller.
-#[cfg(feature = "app-host")]
-#[derive(Debug, serde::Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct ObjectResult {
-    pub database: crate::store::volume_index::EntryAddress,
-    pub object: crate::store::object_contract::ObjectFields,
-}
-
-#[cfg(feature = "app-host")]
-#[derive(Debug, serde::Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct ObjectPageResult {
-    pub database: crate::store::volume_index::EntryAddress,
-    pub type_id: Id,
-    pub after: Option<Id>,
-    pub page: crate::store::ObjectPage,
 }
 
 #[cfg(feature = "app-host")]
@@ -559,8 +543,8 @@ pub enum Reply {
         volume: Id,
         accept: bool,
     },
-    VolumeDeleted {
-        volume: Id,
+    VolumeTrashed {
+        trashed: Id,
     },
     SessionPrepared(#[rkyv(with = rkyv::with::AsBox)] PreparedSession),
     VolumeEntry {
@@ -607,17 +591,6 @@ pub enum Reply {
         volume: Id,
         entry: crate::store::EntryId,
     },
-    Schema {
-        database: crate::store::volume_index::EntryAddress,
-        ok: bool,
-    },
-    ObjectCreated(#[rkyv(with = rkyv::with::AsBox)] ObjectResult),
-    Object(#[rkyv(with = rkyv::with::AsBox)] ObjectResult),
-    Objects(#[rkyv(with = rkyv::with::AsBox)] ObjectPageResult),
-    ObjectRemoved {
-        database: crate::store::volume_index::EntryAddress,
-        object: Id,
-    },
     OrderSessions {
         ordered: bool,
     },
@@ -645,6 +618,21 @@ pub enum Reply {
     AppBuildsNotice {
         error: Option<String>,
     },
+    IncognitoProgress {
+        message: String,
+    },
+    IncognitoReady {
+        session: Box<crate::store::Session>,
+        instance: Box<super::session_instance::SessionInstance>,
+        incarnation: Id,
+        #[rkyv(with = super::ipc::codec::UnixPath)]
+        path: std::path::PathBuf,
+    },
+    IncognitoEnded,
+    IncognitoWatching {
+        instance: Id,
+    },
+    IncognitoClaimed,
 }
 // Small controls share this root. Large payloads live out of line through
 // rkyv's AsBox adapter, without changing their owned Rust representation.
@@ -666,6 +654,24 @@ impl ArchivedReply {
             Q::WorkOffline { enabled } => {
                 matches!(self, Self::WorkOffline { enabled: found } if found == enabled)
             }
+            Q::StartIncognito { .. } => matches!(
+                self,
+                Self::IncognitoProgress { .. }
+                    | Self::IncognitoReady { .. }
+                    | Self::IncognitoClaimed
+                    | Self::IncognitoEnded
+            ),
+            Q::WaitIncognitoEnd { instance } => {
+                matches!(self, Self::IncognitoEnded)
+                    || matches!(self, Self::IncognitoWatching { instance: watched } if watched.0 == *instance.as_bytes())
+            }
+            Q::IncognitoInstance { instance } => {
+                matches!(self, Self::IncognitoEnded)
+                    || matches!(self, Self::IncognitoReady {instance: value, ..} if value.id.0 == *instance.as_bytes())
+            }
+            Q::UpdateIncognito { .. } => {
+                matches!(self, Self::Developer(reply) if matches!(reply.as_ref(), ArchivedDeveloperReply::Updated { .. }))
+            }
             Q::UiZoom { root, scale } => {
                 matches!(self, Self::UiZoom { root: found, scale: value }
                     if found.as_ref().map(|id| id.0) == root.map(|id| *id.as_bytes())
@@ -680,8 +686,12 @@ impl ArchivedReply {
                 matches!(self, Self::VolumeInvitationDecided { volume: found, accept: decision }
                     if found.0 == *volume.as_bytes() && decision == accept)
             }
-            Q::DeleteVolume { volume } => {
-                matches!(self, Self::VolumeDeleted { volume: found } if found.0 == *volume.as_bytes())
+            Q::TrashVolume { volume } => {
+                matches!(self, Self::VolumeTrashed { trashed } if trashed.0 == *volume.as_bytes())
+            }
+            Q::RestoreVolume { volume } => {
+                matches!(self, Self::Diagnostic(reply) if matches!(reply.as_ref(),
+                    ArchivedDiagnosticReply::VolumeRestored { restored } if restored.0 == *volume.as_bytes()))
             }
             Q::DuplicateVolume { volume } => {
                 matches!(self, Self::Diagnostic(reply) if matches!(reply.as_ref(), ArchivedDiagnosticReply::VolumeDuplicated { source, .. } if source.0 == *volume.as_bytes()))
@@ -741,11 +751,6 @@ impl ArchivedReply {
             | Q::CreateAppSession { .. } | Q::CreateBuildSession { .. }
             | Q::PrepareApp { .. } | Q::SignPackage { .. } | Q::AuthenticatePackage { .. } | Q::CreateSession { .. }) => {
                 self.matches_developer(request)
-            },
-            #[rustfmt::skip]
-            request @ (Q::Schema { .. } | Q::CreateObject { .. } | Q::ReadObject { .. }
-            | Q::EditObject { .. } | Q::RemoveObject { .. } | Q::Objects { .. }) => {
-                self.matches_objects(request)
             },
         }
     }
@@ -1079,27 +1084,6 @@ impl ArchivedReply {
             _ => false,
         }
     }
-
-    fn matches_objects(&self, request: &super::Request) -> bool {
-        use super::Request as Q;
-        match request {
-            Q::Schema { database, .. } => matches!(self, Self::Schema { database: got, .. }
-                if matches_address(got, database)),
-            Q::CreateObject { database, type_id, .. } => matches!(self, Self::ObjectCreated(result)
-                if matches_address(&result.database, database) && result.object.type_id.0 == *type_id.as_bytes()),
-            Q::ReadObject { database, object, .. } | Q::EditObject { database, object, .. } => {
-                matches!(self, Self::Object(result) if matches_address(&result.database, database)
-                    && result.object.object_id.0 == *object.as_bytes())
-            }
-            Q::RemoveObject { database, object, .. } => matches!(self,
-                Self::ObjectRemoved { database: got, object: id } if matches_address(got, database)
-                    && id.0 == *object.as_bytes()),
-            Q::Objects { database, type_id, after, .. } => matches!(self, Self::Objects(result)
-                if matches_address(&result.database, database) && result.type_id.0 == *type_id.as_bytes()
-                    && result.after.as_ref().map(|id| id.0) == after.map(|id| *id.as_bytes())),
-            _ => false,
-        }
-    }
 }
 
 #[cfg(feature = "app-host")]
@@ -1152,6 +1136,9 @@ pub struct VolumeUsage {
 #[derive(Debug, serde::Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[serde(untagged)]
 pub enum DiagnosticReply {
+    VolumeRestored {
+        restored: Id,
+    },
     VolumeDuplicated {
         source: Id,
         volume: crate::store::Volume,
@@ -1296,6 +1283,7 @@ mod tests {
                 permissions: Default::default(),
                 created_clock: 5,
                 name_clock: 6,
+                trash_since_ms: None,
             },
         };
         let bytes = codec::encode(&reply, codec::MAX_ARCHIVE).unwrap();
@@ -1596,7 +1584,7 @@ mod tests {
         let volume = volume.id;
         check(&mut engine, Request::LabelVolume { volume, label: "Renamed".into() });
         let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../guests/todo/playbit-volumes.json"
+            "../../../guests/scorekeeper/playbit-volumes.json"
         ))
         .unwrap()
         .for_role(crate::package::AutomaticVolumeRole::Session);
@@ -1606,43 +1594,6 @@ mod tests {
                 volume: Id::generate().unwrap(),
                 name: "Initialized".into(),
                 declaration: Box::new(declaration.clone()),
-            },
-        );
-        let crate::store::InitialDatabaseKind::ObjectDb { schema, .. } =
-            &declaration.databases[0].kind
-        else {
-            panic!("object database");
-        };
-        let access = crate::store::Access::owner(engine.services.store.account().id);
-        let entry = engine
-            .services
-            .store
-            .create_database(
-                &access,
-                volume,
-                "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: schema.clone() },
-            )
-            .unwrap();
-        let database = crate::store::volume_index::EntryAddress { volume, entry: entry.id };
-        check(&mut engine, Request::Schema { session: None, database, schema: schema.clone() });
-        check(
-            &mut engine,
-            Request::CreateObject {
-                session: None,
-                database,
-                type_id: Id::from_bytes([1; 16]),
-                fields: std::collections::BTreeMap::new(),
-            },
-        );
-        check(
-            &mut engine,
-            Request::Objects {
-                session: None,
-                database,
-                type_id: Id::from_bytes([1; 16]),
-                after: None,
-                limit: 64,
             },
         );
         let Reply::VolumeEntry { .. } = check(
@@ -1736,7 +1687,6 @@ mod tests {
         let status = engine.status_snapshot().unwrap();
         assert!(status.volumes.iter().any(|entry| entry.id == volume.id));
         assert!(!status.pending.is_empty());
-        assert!(!status.examples.is_empty());
         let bytes = codec::encode(&status, codec::MAX_ARCHIVE).unwrap();
         let archived = codec::access::<ArchivedStatus>(&bytes).unwrap();
         assert!(matches!(archived.transfer.kind, ArchivedTransferKind::Idle));

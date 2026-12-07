@@ -25,7 +25,6 @@ mod files;
 mod initial_blobs;
 mod key_value;
 mod live;
-mod objects;
 mod operations;
 mod package;
 mod publication;
@@ -38,10 +37,7 @@ use crate::store::{
     Volume as VolumeRecord,
     object_contract::{Acl, Permission},
 };
-use crate::store::{
-    DatabaseId, EntryId, Id,
-    object_contract::{Schema, Value},
-};
+use crate::store::{DatabaseId, EntryId, Id};
 use kvdb::{
     CreateOptions, Db, Lww, SyncSender,
     sync::{PreparedInspection, PreparedSync, SyncStatus},

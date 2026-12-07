@@ -27,7 +27,7 @@ is never narrowed or interpreted as a status code.
 Wasm guests import `pb_syscall` from the `playbit` module. The interface uses the
 calling convention described above; permission checks remain independent.
 Required host features use exact names from the [operation registry](syscall.rs),
-such as `object.schema.read.begin` and `object.schema.read.take`. Discovery names
+such as `kv.read.begin` and `kv.read.take`. Discovery names
 supported operations; permission checks still apply. New optional semantics
 need a separate feature name. Never reuse an opcode
 number, record field or feature name.
@@ -91,7 +91,7 @@ flowchart TD
 ```
 
 The boundary adds no worker, queue, timer or network dependency. Record and
-array admission stays within existing call/query limits and the local readiness
+array admission stays within existing call limits and the local readiness
 and startup budgets. Layout tests do not establish UI or timing qualification.
 
 ```mermaid
@@ -116,7 +116,7 @@ against guest memory before accessing data.
 
 # Asynchronous data
 
-Schema, object, file, KV and bloblog I/O use Begin/Take (creation names its Take `Poll`).
+File, KV and bloblog I/O use Begin/Take.
 Begin copies validated nested inputs and returns an operation handle; no guest
 pointer survives that call. Backend work runs outside the guest turn. Resume on
 the exact ready event, then Take the retained completion. Pending and short
@@ -141,29 +141,12 @@ accepted work; windowless ownership does not promise work surviving app Quit.
 
 # Host resource limits
 
-`Context::host_limit(HostLimit::QueryRecords)`, `QueryValueBytes` and `ViewBytes` query the
-instance's fixed ceilings. C uses the inline `pb_host_limit(ctx, PB_LIMIT_*)`
+`Context::host_limit(HostLimit::ViewBytes)` returns the instance's encoded scene size limit. C uses the inline `pb_host_limit(ctx, PB_LIMIT_*)`
 wrapper over opcode `0xd`, with the kind in scalar slot `a` and the remaining
 slots zero. The result is a positive `i32` ceiling or a negative status; unknown
 kinds return `Unsupported`. There are no new public C exports, guest imports or output records.
 A runtime that does not implement this opcode also returns `Unsupported` through
 the existing dispatch boundary; limit discovery does not require 1:1 linking.
-
-`QueryRecords` bounds the requested page size, even for IDs-only queries.
-`QueryValueBytes` counts aggregate logical values across the page: text and byte
-lengths, one byte per bool, eight per integer/float, 32 per reference and 40 per
-file metadata value. It excludes descriptor/record framing, scratch and other app
-allocations. Results can contain fewer rows to meet store resource constraints.
-Apps still honor the returned cursor and `BufferTooSmall` counts. Capability
-discovery separately establishes whether the host supports `object.query.begin` and `object.query.take`.
-
-Embedders override `Host::query_limits()`. The runtime validates and captures the
-limits before app callbacks; they cannot change within an instance. Requested
-row counts are checked before host query execution. A host must also bound its
-own workspace and output construction before allocation; runtime result
-validation rejects over-budget aggregate payload before copying to app memory.
-Desktop and web keep 64 records / 1 MiB. Bounded embedding fixtures exercise
-eight records / 8 KiB; this is not a total heap or physical latency qualification.
 
 `ViewBytes` bounds the entire encoded `ViewSubmit` input, including framing.
 Embedders select `Host::view_bytes_limit()`; the runtime captures a positive bound
@@ -248,56 +231,6 @@ sequenceDiagram
     end
 ```
 
-```mermaid
-sequenceDiagram
-    participant App
-    participant ABI as pb_syscall
-    participant Runtime
-    participant Host
-    App->>ABI: HostLimit(kind)
-    ABI->>Runtime: Read captured instance ceiling
-    Runtime-->>App: Positive limit or Unsupported
-    App->>ABI: ObjectQueryBegin(page size, projection)
-    ABI->>Runtime: Admit and own request
-    Runtime-->>App: Operation handle
-    Runtime->>Host: Execute authorized bounded query outside guest turn
-    Host-->>Runtime: Retained records and continuation cursor
-    Runtime-->>App: Exact DataReady handle
-    App->>ABI: ObjectQueryTake(handle, output)
-    Runtime->>Runtime: Check aggregate value bytes and output capacity
-    Runtime-->>App: Copy result#59; short output retains the same completion
-```
-
-# Object queries
-
-`pb_object_query` accepts a volume handle and `PBQuery`: type ID, optional
-exclusive `after` ID, a positive row limit within the host ceiling, and optional projection of 1–256 distinct
-field IDs. Flags distinguish an absent cursor/projection. Empty explicit
-projections, duplicate fields, unknown flags and nonzero reserved fields are
-invalid. Omit the projection for an IDs-only query.
-
-`PBPage` returns object records, field records, values and byte storage in separate
-arrays. Ranges index those arrays; they never contain host pointers. Objects
-have strictly increasing IDs and the requested type. A projected record includes
-only requested fields. A field not stored is omitted; a stored tombstone has
-`present=0`. An empty stored value list has `present=1` and a zero-length range.
-Field ordering carries no meaning.
-
-Pages contain at most 64 complete objects and 1 MiB of logical value payload;
-hosts may advertise and enforce smaller per-instance ceilings.
-The local store additionally bounds query scratch to 16 MiB and each object to
-4,096 values. Selected cells are bounded before decoding; unrequested fields are
-not loaded. A page may end early to meet resource bounds. Its continuation cursor
-is the last returned ID and excludes that ID from the next query. A record that
-cannot fit returns `LimitExceeded`; no field or value is silently truncated.
-
-Output capacity does not influence page selection. Retrying after `BufferTooSmall`
-is a new read with fresh authorization and a fresh snapshot. Intervening edits
-may change required counts or the page. Current session access, provisioning,
-personal-volume consent, revocation and object ACLs are checked on each call.
-TODO requests title and completion fields together; Shared Note uses an IDs-only
-query for object lookup.
-
 # Available volumes
 
 `pb_volumes` returns volume records, tag ranges and text. Handles are opaque
@@ -373,7 +306,7 @@ are unchanged; none may carry `OPTIONAL_EVENT_KIND_BIT` (`0x80000000`).
 | 2, 3, 13, 14 (`Click`, `Submit`, `Frame`, `TextChanged`) | Admitted control input and requested canvas frame delivery |
 | 22–26 (`WindowPointer`, `WindowKeyboard`, `WindowScroll`, `WindowGesture`, `WindowGamepad`) | Opt-in window input. See [the event payload reference](../../syscalls.md#window-input). |
 | 4–6, 10, 15, 17 (`DataChanged`, `PresenceChanged`, `UpdateAvailable`, `Wake`, `SurfaceChanged`, `VolumesChanged`) | Existing data, environment and execution notifications |
-| 7–9, 16 (`ObjectCreationReady`, `FileCopyReady`, `FileSelectionReady`, `DataReady`) | Operation completion |
+| 8–9, 16 (`FileCopyReady`, `FileSelectionReady`, `DataReady`) | Operation completion |
 | 18–19 (`ChannelMessage`, `ChannelStatus`) | Ordered channel data and terminal state |
 
 `IdentityChanged` (`0x80000015`) uses advisory ID 21. Target zero and an
@@ -417,40 +350,6 @@ flowchart TD
     Stop --> Deliver[Deliver previously admitted known snapshot once]
     Deliver --> Error[Return or trap Unsupported in this turn]
 ```
-
-# Asynchronous schemas
-
-`pb_schema_establish_begin` validates and owns all nested type, field and name
-inputs before returning an operation handle. `pb_schema_read_begin` captures
-the scoped volume. Neither performs storage I/O. Their matching take operations
-return `WouldBlock` until the exact operation is ready. Schema-read short outputs
-change only required counts and retain the same snapshot for another take.
-Terminal results consume the handle. The Rust SDK exposes
-`begin_establish_schema`/`take_establish_schema` and
-`begin_read_schema`/`take_read_schema`.
-
-Read delivery checks current grants. A known successful Establish receipt remains
-available after a mount is withdrawn; it never permits repeating an uncertain
-mutation.
-
-# Object creation
-
-`pb_object_create` accepts a volume handle, type ID, and an array of `PBFieldInput`.
-Each field has an ID, a presence flag, and an array of typed values. Duplicate
-fields and malformed nested values are invalid. The fixed result is the object
-ID. The adapter admits that output and every nested input before checked creation
-publishes data; invalid output cannot leave behind an empty object.
-
-`pb_object_create_begin` admits asynchronous creation with all initial fields and returns a
-scoped operation handle. Its matching poll returns `WouldBlock` while pending;
-terminal success or failure consumes the handle. File-copy and file-selection
-operations share the bounded handle allocator but cannot use each other's
-handles. Consumed slots are reused with an incremented per-slot generation.
-
-All capability handles are positive 63-bit values: the slot occupies the low
-32 bits and the per-slot generation occupies the high 31 bits. Slots are local
-to one guest thread; the instance epoch is separate. Exhausted generations retire
-the slot instead of wrapping. Language wrappers expose no separate struct layout.
 
 # Asynchronous files
 
@@ -519,19 +418,6 @@ sequenceDiagram
     G->>H: take(handle, output spans)
     H-->>G: Pending, short retained snapshot, or terminal result
 ```
-
-# Authenticated field completions
-
-`pb_object_field_read_authenticated_begin` owns the volume/object/field request
-and returns a generation-bound operation handle. The host performs one authorized
-atomic read on its data worker. `DataReady` identifies that operation.
-`pb_object_field_read_authenticated_take` copies only retained memory, including
-values, opaque revision and provenance from the same snapshot. It rechecks current
-read authority. `WouldBlock` and `BufferTooSmall` retain the operation; short output
-publishes required counts only. A fresh read requires a distinct Begin. Terminal
-success/error consumes the operation, and an invalid destination does not consume
-it. Native hosts and Wasm grants use the existing common data executor and limits;
-a host lacking authenticated storage returns `Unsupported` explicitly.
 
 # Trace events
 

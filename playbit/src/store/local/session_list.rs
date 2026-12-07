@@ -27,6 +27,27 @@ impl LocalStore {
         Ok(self.metadata.begin_read()?.has(self.removed_app_key(app).as_bytes())?)
     }
 
+    /// Background session discovery follows current membership. Running apps and
+    /// invitations explicitly presented after removal retain their own work.
+    #[cfg(feature = "connected-engine")]
+    pub(crate) fn session_sync_requested(
+        &self,
+        session: &Session,
+        active: &[String],
+    ) -> Result<bool> {
+        if active.contains(&session.id) || !self.app_removed(&session.app)? {
+            return Ok(true);
+        }
+        match self.pending_invitation(&session.id) {
+            Ok(pending) => {
+                Ok(!pending.paused
+                    && !self.pending_join_superseded(&session.app, Some(&pending))?)
+            }
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     // A pending capability can learn its app identity after removal. Only a
     // link explicitly supplied after that app's last removal can restore it.
     pub(super) fn pending_join_superseded(

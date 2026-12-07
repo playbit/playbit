@@ -137,7 +137,7 @@ const IosScene *pb_ios_reply_scene(const IosReply *);
 void pb_ios_reply_free(IosReply *);
 typedef struct {
     uint32_t kind, id, style, state, window_input;
-    uint8_t disabled, multiline, read_only;
+    uint8_t disabled, multiline, read_only, complex_background;
     const uint8_t *text;
     size_t text_len;
     const uint8_t *placeholder;

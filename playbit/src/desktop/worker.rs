@@ -565,6 +565,7 @@ impl Worker {
         }
         let status_enrolled = self.status_response(&request, &mut response, internal);
         if response.result.is_ok()
+            && !matches!(request, Request::TransferStatus)
             && let Some(kind) = transfer_kind
         {
             self.transfer = matches!(kind, TransferKind::Running | TransferKind::Canceling);
@@ -579,6 +580,9 @@ impl Worker {
             _ => None,
         };
         response.credit = credit;
+        if !self.refresh.ready_to_deliver(&request, internal, &mut response) {
+            return true;
+        }
         if !self.respond(response) {
             return false;
         }
@@ -643,10 +647,11 @@ mod tests {
                 .unwrap();
             }
         });
-        let request = Request::BloblogCreate {
+        let request = Request::CreateDatabase {
             session: None,
             volume: crate::store::Id::from_bytes([1; 16]),
             name: "Untitled".into(),
+            kind: Box::new(crate::store::volume_index::EntryKind::KvDb {}),
         };
         for (message, collision) in
             [("entry name already exists", true), ("storage failure", false)]

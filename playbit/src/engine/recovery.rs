@@ -61,13 +61,22 @@ impl Vault {
     fn decrypt(&self, account: Id, secret: &[u8; 16]) -> Result<Vec<u8>> {
         let ciphertext =
             self.ciphertext.as_ref().ok_or("no credential backup exists for this account")?;
-        Ok(recovery::open(
-            account,
-            self.revision,
-            &crate::store::account_key::backup_key(account, secret)?,
-            &recovery::decode_ciphertext(ciphertext)?,
-        )?)
+        open_catalog(account, self.revision, secret, ciphertext)
     }
+}
+
+fn open_catalog(
+    account: Id,
+    revision: u64,
+    secret: &[u8; 16],
+    ciphertext: &str,
+) -> Result<Vec<u8>> {
+    Ok(recovery::open(
+        account,
+        revision,
+        &crate::store::account_key::backup_key(account, secret)?,
+        &recovery::decode_ciphertext(ciphertext)?,
+    )?)
 }
 
 pub(crate) fn local_status(store: &crate::store::LocalStore) -> Result<Option<RecoveryStatus>> {
@@ -153,7 +162,7 @@ pub(crate) fn after_sign_in(
 
 pub(super) fn save(
     remote: &mut crate::engine::remote::Remote,
-    store: &crate::store::LocalStore,
+    store: &std::sync::Arc<crate::store::LocalStore>,
 ) -> Result<RecoveryStatus> {
     let mut state = store.recovery_state()?.ok_or("prepare and save your account key first")?;
     if !state.acknowledged {
@@ -188,27 +197,91 @@ pub(crate) fn restore_credentials(
     }
     let vault = vault?;
     let catalog = vault.decrypt(store.account().id, secret)?;
+    restore_catalog(remote, store, secret, vault.revision, &catalog, canceled)
+}
+
+/// Key sign-in may have protected the account key before the account replica
+/// existed on this profile. Only an authenticated, existing vault unlocks it.
+pub(super) fn restore_protected_credentials(
+    remote: &mut crate::engine::remote::Remote,
+    store: &crate::store::LocalStore,
+    canceled: Option<&crate::engine::cancellation::Canceled>,
+) -> Result<()> {
+    if store.recovery_state()?.is_some() {
+        return Ok(());
+    }
+    let account = store.account().id;
+    let Some(secret) = store.prepared_account_key(account)? else { return Ok(()) };
+    let vault = remote.credential_vault(store)?;
+    if vault.revision == 0 {
+        return Ok(());
+    }
+    let catalog = match vault.decrypt(account, &secret) {
+        Ok(catalog) => catalog,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<crate::store::Error>(),
+                Some(crate::store::Error::AccessDenied(_))
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    if matches!(
+        restore_catalog(remote, store, &secret, vault.revision, &catalog, canceled)?,
+        RecoveryStatus::Canceled
+    ) {
+        return Err(crate::engine::remote::CanceledOperation.into());
+    }
+    Ok(())
+}
+
+fn restore_catalog(
+    remote: &mut crate::engine::remote::Remote,
+    store: &crate::store::LocalStore,
+    secret: &[u8; 16],
+    revision: u64,
+    catalog: &[u8],
+    canceled: Option<&crate::engine::cancellation::Canceled>,
+) -> Result<RecoveryStatus> {
+    let is_canceled = || canceled.is_some_and(crate::engine::cancellation::Canceled::raised);
+    if is_canceled() {
+        return Ok(RecoveryStatus::Canceled);
+    }
+    // An empty vault can accompany a locally retained invitation. Establish
+    // terminal deletions for both the vault and this profile before unlocking.
+    let catalog_value: Value = serde_json::from_slice(catalog)?;
+    let result = remote.pull_recovery_fences(store, secret);
+    if is_canceled() {
+        return Ok(RecoveryStatus::Canceled);
+    }
+    result?;
+    let recovered = remote.recover_catalog_worlds(store, catalog);
+    if is_canceled() {
+        return Ok(RecoveryStatus::Canceled);
+    }
+    recovered?;
     store.protect_account_key(store.account().id, secret)?;
-    let Some((sessions, volumes)) = store.import_recovery_catalog(&catalog, || !is_canceled())?
+    let Some((sessions, volumes)) = store.import_recovery_catalog(catalog, || !is_canceled())?
     else {
         return Ok(RecoveryStatus::Canceled);
     };
     let local = store.recovery_catalog()?;
-    let synchronized_digest =
-        if serde_json::from_slice::<Value>(&catalog)? == serde_json::from_slice::<Value>(&local)? {
-            Some(blake3::hash(&local).to_hex().to_string())
-        } else {
-            None
-        };
+    let synchronized_digest = if catalog_value == serde_json::from_slice::<Value>(&local)? {
+        Some(blake3::hash(&local).to_hex().to_string())
+    } else {
+        None
+    };
     store.save_recovery_state(&RecoveryState {
         secret: *secret,
         acknowledged: true,
-        revision: vault.revision,
+        revision,
         synchronized_digest,
         pending: None,
     })?;
     Ok(RecoveryStatus::Ready {
-        revision: vault.revision,
+        revision,
         pending_save: false,
         restored_sessions: Some(sessions),
         restored_volumes: Some(volumes),
@@ -217,18 +290,26 @@ pub(crate) fn restore_credentials(
 
 pub(crate) fn backup_credentials(
     remote: &mut crate::engine::remote::Remote,
-    store: &crate::store::LocalStore,
+    store: &std::sync::Arc<crate::store::LocalStore>,
 ) -> Result<()> {
     let Some(mut state) = store.recovery_state()?.filter(|s| s.acknowledged) else {
         return Ok(());
     };
-    let local = store.recovery_catalog()?;
-    let digest = blake3::hash(&local).to_hex().to_string();
+    if state.revision > 0 && store.has_pending_backup_deletions()? {
+        // A cold account bootstrap can also repair a World. Finish it before
+        // choosing a replay or taking the new vault's credential snapshot.
+        remote.publish_backup_deletions(store)?;
+    }
+    let mut local = store.recovery_catalog()?;
+    let mut digest = blake3::hash(&local).to_hex().to_string();
     if state.pending.is_none() && state.synchronized_digest.as_ref() == Some(&digest) {
         return Ok(());
     }
+    let mut retained = superseded_upload(store, &state)?;
     let mut latest = None;
-    if let Some(upload) = state.pending.clone() {
+    if let Some(upload) = state.pending.clone()
+        && retained.is_none()
+    {
         match remote.put_credential_vault(store, &upload) {
             Ok(vault) => {
                 acknowledge_recovery(store, &mut state, &upload, vault)?;
@@ -241,6 +322,10 @@ pub(crate) fn backup_credentials(
                 if vault.revision <= upload.expected_revision {
                     return Err(error);
                 }
+                // This CAS lost. Its encrypted body can still be the only
+                // copy of a capability from an earlier merge. Carry that
+                // snapshot into the next operation alongside the winning vault.
+                retained = Some(open_upload(store.account().id, &state, &upload)?);
                 latest = Some(vault);
             }
         }
@@ -249,26 +334,29 @@ pub(crate) fn backup_credentials(
         Some(value) => value,
         None => remote.credential_vault(store)?,
     };
-    if vault.revision < state.revision {
-        return Err("credential backup is older than this device’s acknowledgment".into());
-    }
-    let merged = if vault.revision == 0 {
-        local
-    } else {
-        match vault.decrypt(store.account().id, &state.secret) {
-            Ok(remote) => store.merge_recovery_catalog(&remote)?,
-            Err(error) => {
-                if state.revision == 0 {
-                    // Another device completed setup first. Never overwrite
-                    // its backup with a secret this device just generated.
-                    state.acknowledged = false;
-                    state.pending = None;
-                    store.save_recovery_state(&state)?;
-                }
-                return Err(error);
-            }
+    if let Some(pending) = retained.as_mut()
+        && state.pending.as_ref().is_some_and(|upload| {
+            upload.expected_revision > 0
+                && vault.revision > upload.expected_revision
+                && vault.ciphertext.as_deref() != Some(upload.ciphertext.as_str())
+        })
+    {
+        // Checkpoint the authenticated account after observing the winning
+        // vault. Its publisher may have deleted a volume held only by this
+        // pending ciphertext while this device was disconnected.
+        // Applying that deletion can queue the local owner's stronger
+        // withdrawal record. Publish it before capturing the rebased upload.
+        remote.publish_backup_deletions(store)?;
+        if !remote.account_initialized() {
+            return Err("the account must be initialized before rebasing the pending backup".into());
         }
-    };
+        if let Some(normalized) = store.normalize_recovery_backup(pending)? {
+            *pending = normalized;
+        }
+        local = store.recovery_catalog()?;
+        digest = blake3::hash(&local).to_hex().to_string();
+    }
+    let merged = merge_backup(store, &mut state, &vault, local, retained.as_deref())?;
     let revision = vault.revision.checked_add(1).ok_or("credential backup revision exhausted")?;
     let ciphertext = recovery::encode_ciphertext(&recovery::seal(
         store.account().id,
@@ -287,6 +375,64 @@ pub(crate) fn backup_credentials(
     let result = remote.put_credential_vault(store, &upload)?;
     acknowledge_recovery(store, &mut state, &upload, result)?;
     Ok(())
+}
+
+/// A Save can survive quitting before its AP response. Replay its immutable
+/// operation unless the profile proves its keys were replaced or deleted.
+fn superseded_upload(
+    store: &crate::store::LocalStore,
+    state: &RecoveryState,
+) -> Result<Option<Vec<u8>>> {
+    let Some(upload) = &state.pending else { return Ok(None) };
+    if !store.has_superseded_recovery_credentials()? {
+        return Ok(None);
+    }
+    let catalog = open_upload(store.account().id, state, upload)?;
+    Ok(store.normalize_recovery_backup(&catalog)?)
+}
+
+fn open_upload(account: Id, state: &RecoveryState, upload: &RecoveryUpload) -> Result<Vec<u8>> {
+    let revision =
+        upload.expected_revision.checked_add(1).ok_or("credential backup revision exhausted")?;
+    open_catalog(account, revision, &state.secret, &upload.ciphertext)
+}
+
+fn merge_backup(
+    store: &crate::store::LocalStore,
+    state: &mut RecoveryState,
+    vault: &Vault,
+    local: Vec<u8>,
+    pending: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let observed = state
+        .pending
+        .as_ref()
+        .map_or(state.revision, |upload| state.revision.max(upload.expected_revision));
+    if vault.revision < observed {
+        return Err("credential backup is older than this device’s acknowledgment".into());
+    }
+    let latest = if vault.revision == 0 {
+        None
+    } else {
+        let decrypted = match vault.decrypt(store.account().id, &state.secret) {
+            Ok(clear) => clear,
+            Err(error) => {
+                if state.revision == 0 {
+                    // Another device completed setup first. Keep its backup.
+                    state.acknowledged = false;
+                    state.pending = None;
+                    store.save_recovery_state(state)?;
+                }
+                return Err(error);
+            }
+        };
+        Some(store.normalize_recovery_backup(&decrypted)?.unwrap_or(decrypted))
+    };
+    Ok(match (latest.as_deref(), pending) {
+        (latest, Some(pending)) => store.merge_recovery_catalog_with_pending(latest, pending)?,
+        (Some(remote), None) => store.merge_recovery_catalog(remote)?,
+        (None, None) => local,
+    })
 }
 
 fn acknowledge_recovery(

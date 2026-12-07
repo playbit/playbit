@@ -20,13 +20,12 @@ fn main() {
             br#"{
             "permissions":{"grants":[]},
             "databases":[{"id":"2d7dWtQMvj9WttA3mMnX","name":"records",
-                "kind":{"type":"object_db","schema":{"types":{}},"objects":[]}}],
+                "kind":{"type":"kv_db"}}],
             "blobs":[]
         }"#,
         )
         .expect("C probe declaration");
-        let root =
-            store.prepare_app_root("C native", &declaration).expect("prepare C probe root");
+        let root = store.prepare_app_root("C native", &declaration).expect("prepare C probe root");
         std::fs::write(std::path::Path::new(&path).join("c-probe-root.bin"), root.id.as_bytes())
             .expect("write binary C probe root identity");
         return;

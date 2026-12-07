@@ -9,6 +9,8 @@ pub struct Engine {
     channel: crate::release_channel::ReleaseChannel,
     pub(super) gauges: super::gauges::Gauges,
     #[cfg(all(not(target_os = "ios"), feature = "process"))]
+    pub(super) incognito: incognito::Registry,
+    #[cfg(all(not(target_os = "ios"), feature = "process"))]
     pub(super) session_instances: session_instance::registry::Registry,
     #[cfg(all(not(target_os = "ios"), feature = "process"))]
     pub(super) purging_app: Option<crate::package::AppIdentity>,
@@ -19,6 +21,8 @@ pub struct Engine {
     #[cfg(all(not(target_os = "ios"), feature = "process"))]
     pub(super) file_service: Option<file_service::State>,
     pub(super) changes: ChangeToken,
+    #[cfg(all(target_os = "macos", feature = "process"))]
+    pub(super) finder_drives: Option<file_provider::Coordinator>,
     #[cfg(all(target_os = "macos", feature = "process"))]
     pub(super) provider_revision: Option<(Id, u64)>,
     // One coalesced notification batch; never a retained mutation history.
@@ -33,14 +37,15 @@ pub struct Engine {
     pub(super) invitation: Option<invitation::Invitation>,
     pub(crate) bootstrap_pending: bool,
     pub(super) pending_join: Option<String>,
-    pub(super) joined_for_open: Option<String>,
+    pub(super) opening_result: Option<reply::TransferStatus>,
     pub(super) network_request_waiter: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) network_response: Option<std::result::Result<reply::Reply, String>>,
     pub(crate) completion: Completion,
     pub(crate) transfer_result: reply::TransferStatus,
+    pub(super) catalog_denials: Vec<(String, Id)>,
     pub(crate) availability_cache: String,
     pub(crate) account_ready_cache: bool,
-    pub(crate) updates: BTreeMap<String, UpdateStatus>,
+    pub(crate) updates: BTreeMap<String, updates::SessionUpdate>,
     pub(crate) service_observer: Option<ServiceObserver>,
 }
 impl Engine {
@@ -129,6 +134,8 @@ impl Engine {
         Ok(Self {
             channel: remote.channel(),
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
+            incognito: Default::default(),
+            #[cfg(all(not(target_os = "ios"), feature = "process"))]
             session_instances,
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
             purging_app: None,
@@ -140,10 +147,12 @@ impl Engine {
             file_service: None,
             changes,
             #[cfg(all(target_os = "macos", feature = "process"))]
+            finder_drives: None,
+            #[cfg(all(target_os = "macos", feature = "process"))]
             provider_revision: services.store.delivery_provider_revision(None, None).0,
             bootstrap_pending: remote.enrolled() && !remote.offline(),
             pending_join: None,
-            joined_for_open: None,
+            opening_result: None,
             remote: Some(remote),
             network,
             background: None,
@@ -153,6 +162,7 @@ impl Engine {
             network_response: None,
             completion,
             transfer_result: reply::TransferStatus::default(),
+            catalog_denials: Vec::new(),
             availability_cache,
             account_ready_cache: false,
             updates: BTreeMap::new(),
@@ -186,6 +196,10 @@ impl Engine {
     pub(crate) fn state_changed(&mut self) {
         self.changes.sequence =
             self.changes.sequence.checked_add(1).expect("local change sequence exhausted");
+        #[cfg(all(target_os = "macos", feature = "process"))]
+        if let Some(drives) = &mut self.finder_drives {
+            drives.changed();
+        }
         crate::trace::mark("engine.state_changed");
         self.sample_gauges();
     }
@@ -233,7 +247,11 @@ impl Engine {
             );
         }
         self.bootstrap_pending = false;
-        self.remote.as_mut().ok_or("A network operation is in progress")?.sync(&self.services.store)
+        let active = self.active_sessions();
+        self.remote
+            .as_mut()
+            .ok_or("A network operation is in progress")?
+            .sync_with_active(&self.services.store, &active)
     }
     pub fn join(&mut self, invitation: &str) -> Result<Session> {
         let seed = crate::store::parse_session_link(invitation, self.channel)?;
@@ -286,7 +304,7 @@ impl Engine {
         )?;
         self.finish_update(&session.id, Ok(prepared));
         if let Some(update) = self.updates.get(&session.id) {
-            return Err(update.message.clone().into());
+            return Err(update.status().message.clone().into());
         }
         let retained = self.services.store.session(&session.id)?;
         self.services.store.admit_binding(
@@ -325,8 +343,6 @@ impl Engine {
                 | Request::VolumeDetails { .. }
                 | Request::EntryDetails { .. }
                 | Request::EntryRevisions { .. }
-                | Request::ReadObject { .. }
-                | Request::Objects { .. }
                 | Request::RecoveryStatus
         );
         let result = self.dispatch_inner(request);
@@ -364,7 +380,7 @@ impl Engine {
                 return Err("change waits require local IPC admission".into());
             }
             #[rustfmt::skip]
-            Request::Syscall { .. } | Request::ToolContextOpen { .. }
+            Request::WaitIncognitoEnd { .. } | Request::StartIncognito { .. } | Request::UpdateIncognito { .. } | Request::IncognitoInstance { .. } | Request::Syscall { .. } | Request::ToolContextOpen { .. }
             | Request::ToolContextClose { .. } | Request::InstanceEvents { .. }
             | Request::InstanceInspect { .. } | Request::InstanceStopReason { .. } | Request::InstanceList { .. }
             | Request::InstanceConfigurations { .. } | Request::InstanceConfiguration { .. } | Request::InstanceRestore { .. } | Request::InstanceMounts { .. }
@@ -401,7 +417,7 @@ impl Engine {
                 return Err("developer operations require asynchronous owner admission".into());
             }
             #[rustfmt::skip]
-            Request::DuplicateVolume { .. } | Request::DuplicateEntry { .. } | Request::Usage { .. } | Request::PayloadSize { .. } | Request::FileCreate { .. } | Request::FileCreateIn { .. } | Request::FileRead { .. }
+            Request::RestoreVolume { .. } | Request::DuplicateVolume { .. } | Request::DuplicateEntry { .. } | Request::Usage { .. } | Request::PayloadSize { .. } | Request::FileCreate { .. } | Request::FileCreateIn { .. } | Request::FileRead { .. }
             | Request::FileWrite { .. } | Request::RecoverEntry { .. } | Request::RejectedEntries { .. } => {
                 return Err("diagnostic operations require asynchronous owner admission".into());
             }
@@ -421,11 +437,8 @@ impl Engine {
             | Request::EntryDetails { .. } | Request::EntryRevisions { .. }
             | Request::CreateDatabase { .. } | Request::CreateDatabaseIn { .. } | Request::RenameEntry { .. } | Request::RenameEntryComponent { .. } | Request::KvRename { .. }
             | Request::RemoveEntry { .. } | Request::EntryPermissions { .. }
-            | Request::DecideVolumeInvitation { .. } | Request::DeleteVolume { .. } | Request::LabelVolume { .. } | Request::CreateVolume { .. }
+            | Request::DecideVolumeInvitation { .. } | Request::TrashVolume { .. } | Request::LabelVolume { .. } | Request::CreateVolume { .. }
             | Request::InitializeRoot { .. } | Request::InitializeApp { .. } | Request::AppVolumes { .. } | Request::AutomaticVolumes { .. } | Request::OpenAppVolume { .. } | Request::OpenAutomaticVolume { .. } | Request::SessionReference { .. } | Request::BloblogCreate { .. } | Request::BloblogCreateIn { .. }
-            | Request::Schema { .. } | Request::CreateObject { .. }
-            | Request::ReadObject { .. } | Request::EditObject { .. }
-            | Request::RemoveObject { .. } | Request::Objects { .. }
             | Request::OrderSessions { .. } | Request::ForgetSession { .. }
             | Request::Invitation { .. }) => self.dispatch_local(request)?,
         })
@@ -547,6 +560,65 @@ impl Engine {
     pub(super) fn status_snapshot(&mut self) -> Result<reply::Status> {
         self.status_with_invitations(self.services.store.pending_invitations()?)
     }
+    fn account_sync_status(
+        &self,
+        sessions: &[Session],
+        volumes: &[crate::store::Volume],
+    ) -> Result<(reply::TransferStatus, BTreeMap<String, UpdateStatus>)> {
+        let mut transfer = self.transfer_status();
+        let mut updates = BTreeMap::new();
+        if self.updates.is_empty() && transfer.kind != reply::TransferKind::Failed {
+            return Ok((transfer, updates));
+        }
+        let active = self.active_sessions();
+        let requested = |id: &str| -> Result<bool> {
+            if sessions.iter().any(|session| session.id == id) {
+                return Ok(true);
+            }
+            match self.services.store.catalog_session(id) {
+                Ok(session) => Ok(self.services.store.session_sync_requested(&session, &active)?),
+                // A failed first open can precede catalog insertion. Keep it
+                // only while its invitation or an owner still exists.
+                Err(crate::store::Error::NotFound(_)) if active.iter().any(|owner| owner == id) => {
+                    Ok(true)
+                }
+                Err(crate::store::Error::NotFound(_)) => {
+                    match self.services.store.pending_invitation_paused(id) {
+                        Ok(paused) => Ok(!paused),
+                        Err(crate::store::Error::NotFound(_)) => Ok(false),
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                Err(error) => Err(error.into()),
+            }
+        };
+        for (id, update) in &self.updates {
+            if requested(id)? {
+                updates.insert(id.clone(), update.status().clone());
+            }
+        }
+        if transfer.kind == reply::TransferKind::Failed
+            && let Some(id) = transfer.session.as_deref()
+            && !requested(id)?
+        {
+            // The explicit Sync ticket retains its completed result. If the first
+            // failure was retired, show the first remaining actionable denial.
+            transfer = reply::TransferStatus::default();
+            for (id, volume) in self.catalog_denials.iter().skip(1) {
+                if requested(id)? {
+                    let name = volumes.iter().find(|v| v.id == *volume).map(|v| v.name.as_str());
+                    transfer = reply::TransferStatus {
+                        kind: reply::TransferKind::Failed,
+                        session: Some(id.clone()),
+                        message: Some(remote::catalog_denial_message(*volume, name)),
+                        ..Default::default()
+                    };
+                    break;
+                }
+            }
+        }
+        Ok((transfer, updates))
+    }
     fn status_with_invitations(
         &mut self,
         invitations: Vec<crate::store::InvitationPreview>,
@@ -556,7 +628,7 @@ impl Engine {
         self.network.refresh_builds(self.services.store.clone(), self.completion.wake.clone())?;
         let listing = self.services.store.volume_listing()?;
         let volumes = listing.volumes;
-        let automatic_volume_ids = self.services.store.automatic_volume_ids(&volumes)?;
+        let automatic_volume_ids = self.services.store.automatic_volume_ids(&volumes, &sessions)?;
         let invitation_status = self.invitation_status();
         let desktop_invitation = match &invitation_status {
             Some(selected) if selected.state != reply::InvitationState::Paused => {
@@ -564,6 +636,7 @@ impl Engine {
             }
             _ => None,
         };
+        let (transfer, updates) = self.account_sync_status(&sessions, &volumes)?;
         let status = reply::Status {
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
             startup: self.session_instances.startup_progress(),
@@ -576,6 +649,7 @@ impl Engine {
             volumes,
             automatic_volume_ids,
             volume_invitations: listing.invitations,
+            trashed_volumes: listing.trashed_volumes,
             volume_invitation_owners: listing.owners,
             examples: crate::examples::EXAMPLES
                 .iter()
@@ -607,14 +681,14 @@ impl Engine {
             builds: self.network.builds.states(),
             app_names: self.services.store.session_app_names()?,
             recent_sessions: self.services.store.recent_sessions()?,
-            updates: self.updates.clone(),
+            updates,
             invitations,
             desktop_invitation,
             enrolled: self.enrolled(),
             email: self.email(),
             invitation_status,
             recovery: recovery::local_status(&self.services.store)?,
-            transfer: self.transfer_status(),
+            transfer,
             pending: self.services.store.pending_operations()?,
             availability: self.availability()?,
         };
@@ -681,16 +755,9 @@ impl Engine {
             },
 
             #[rustfmt::skip]
-            request @ (Request::DecideVolumeInvitation { .. } | Request::DeleteVolume { .. } | Request::LabelVolume { .. } | Request::CreateVolume { .. }
+            request @ (Request::DecideVolumeInvitation { .. } | Request::TrashVolume { .. } | Request::LabelVolume { .. } | Request::CreateVolume { .. }
             | Request::InitializeRoot { .. }) => {
                 self.dispatch_local_volumes(request, &access)?
-            },
-
-            #[rustfmt::skip]
-            request @ (Request::Schema { .. } | Request::CreateObject { .. }
-            | Request::ReadObject { .. } | Request::EditObject { .. }
-            | Request::RemoveObject { .. } | Request::Objects { .. }) => {
-                self.dispatch_local_objects(request, &access)?
             },
 
             #[rustfmt::skip]
@@ -820,58 +887,6 @@ impl Engine {
         })
     }
 
-    fn dispatch_local_objects(
-        &mut self,
-        request: Request,
-        access: &Access,
-    ) -> Result<reply::Reply> {
-        use reply::Reply;
-        Ok(match request {
-            Request::Schema { database, schema, .. } => {
-                self.services.store.establish_schema(access, database, &schema)?;
-                Reply::Schema { database, ok: true }
-            }
-            Request::CreateObject { database, type_id, fields, .. } => {
-                Reply::ObjectCreated(reply::ObjectResult {
-                    database,
-                    object: self
-                        .services
-                        .store
-                        .create_object_with_fields(access, database, type_id, &fields)?,
-                })
-            }
-            Request::ReadObject { database, object, .. } => Reply::Object(reply::ObjectResult {
-                database,
-                object: self.services.store.read_object(access, database, object)?,
-            }),
-            Request::EditObject { database, object, fields, .. } => {
-                Reply::Object(reply::ObjectResult {
-                    database,
-                    object: self.services.store.edit_fields(access, database, object, &fields)?,
-                })
-            }
-            Request::RemoveObject { database, object, .. } => {
-                self.services.store.remove_object(access, database, object)?;
-                Reply::ObjectRemoved { database, object }
-            }
-            Request::Objects { database, type_id, after, limit, .. } => {
-                Reply::Objects(reply::ObjectPageResult {
-                    database,
-                    type_id,
-                    after,
-                    page: self.services.store.query_objects(
-                        access,
-                        database,
-                        type_id,
-                        after,
-                        limit as usize,
-                    )?,
-                })
-            }
-            _ => unreachable!("owner dispatch routes only objects operations here"),
-        })
-    }
-
     fn dispatch_local_volumes(
         &mut self,
         request: Request,
@@ -887,9 +902,9 @@ impl Engine {
                 self.services.store.decide_volume_invitation(volume, accept)?;
                 Reply::VolumeInvitationDecided { volume, accept }
             }
-            Request::DeleteVolume { volume } => {
-                self.services.store.delete_volume(volume)?;
-                Reply::VolumeDeleted { volume }
+            Request::TrashVolume { volume } => {
+                self.services.store.trash_volume(volume)?;
+                Reply::VolumeTrashed { trashed: volume }
             }
             Request::CreateVolume { name, share_key_with_service } => {
                 Reply::Volume(self.services.store.create_volume(&name, share_key_with_service)?)
@@ -914,6 +929,7 @@ impl Engine {
                 self.services.store.session(&session)?;
                 self.cancel_session_open(&session)?;
                 self.services.store.forget_session(&session)?;
+                self.retire_failed_open(&session);
                 self.stop_invitation_watch(&session);
                 self.updates.remove(&session);
                 let active = self.active_sessions();
@@ -951,13 +967,7 @@ impl Request {
             | Self::FileCreate { volume, session, .. }
             | Self::FileCreateIn { volume, session, .. }
             | Self::PayloadSize { volume, session, .. } => (*volume, session),
-            Self::EntryRevisions { address, session, .. }
-            | Self::Schema { database: address, session, .. }
-            | Self::CreateObject { database: address, session, .. }
-            | Self::ReadObject { database: address, session, .. }
-            | Self::EditObject { database: address, session, .. }
-            | Self::RemoveObject { database: address, session, .. }
-            | Self::Objects { database: address, session, .. } => (address.volume, session),
+            Self::EntryRevisions { address, session, .. } => (address.volume, session),
             Self::KvRename { mutation, session } => (mutation.address.volume, session),
             _ => return None,
         };

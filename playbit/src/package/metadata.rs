@@ -150,7 +150,7 @@ pub fn check_native(
 mod tests {
     use super::*;
     fn manifest() -> Manifest {
-        Manifest::from_source(include_str!("../../../guests/todo/playbit.toml")).unwrap()
+        Manifest::from_source(include_str!("../../tests/fixtures/trace-app/playbit.toml")).unwrap()
     }
     fn wasm(bytes: &[u8]) -> Vec<u8> {
         use wasm_encoder::{CustomSection, Module};
@@ -213,7 +213,10 @@ mod tests {
         let mut manifest = manifest();
         let hash = fingerprint(&manifest).unwrap();
         let package = manifest
-            .bundle(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../guests/todo"), wasm(&hash))
+            .bundle(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/trace-app"),
+                wasm(&hash),
+            )
             .unwrap();
         let digest = package.digest();
         let sections = [("__pbmeta", hash.as_slice()), ("__pbbundle", digest.as_slice())];
@@ -224,7 +227,7 @@ mod tests {
         assert!(check_native(&manifest, &package, &macho(&duplicate)).is_err());
         let different = package.renamed("Different").unwrap();
         assert!(check_native(&manifest, &different, &macho(&sections)).is_err());
-        manifest.app_id = "todo.testing".into();
+        manifest.app_id = "trace-fixture.testing".into();
         assert!(check_native(&manifest, &package, &macho(&sections)).is_err());
     }
 }

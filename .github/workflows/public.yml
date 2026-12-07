@@ -95,7 +95,18 @@ jobs:
                   tar -xzf source.tar.gz -C "$GITHUB_WORKSPACE"
                   test ! -e "$GITHUB_WORKSPACE/service"
                   test ! -e "$GITHUB_WORKSPACE/publish-source"
+            - name: Check for cached Rust, Clippy and cross-target libraries
+              id: cached-rust
+              if: runner.environment == 'self-hosted'
+              run: |
+                  if installed=$(RUSTUP_AUTO_INSTALL=0 rustup component list --installed --toolchain 1.99.0) &&
+                      grep -Eq '^clippy-.*-apple-darwin$' <<< "$installed" &&
+                      grep -Fxq 'rust-std-wasm32-unknown-unknown' <<< "$installed" &&
+                      grep -Fxq 'rust-std-aarch64-apple-ios' <<< "$installed"; then
+                      echo 'ready=true' >> "$GITHUB_OUTPUT"
+                  fi
             - uses: dtolnay/rust-toolchain@1.99.0
+              if: steps.cached-rust.outputs.ready != 'true'
               with:
                   targets: wasm32-unknown-unknown, aarch64-apple-ios
                   components: clippy

@@ -46,8 +46,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Choose an environment to continue."].exists)
         select("Public")
         XCTAssertTrue(app.textFields["sign-in-email"].isEnabled)
-        select("Testing")
-        XCTAssertTrue(app.staticTexts["testing-channel"].waitForExistence(timeout: 5))
+        try selectTestingBeforeSignIn(app)
         let capture = XCTAttachment(screenshot: app.screenshot())
         capture.name = "Ordinary Testing sign-in before enrollment"
         capture.lifetime = .keepAlways
@@ -99,36 +98,6 @@ final class Phase1Tests: XCTestCase {
         capture.name = "Database selected after a cold Files document open"; capture.lifetime = .keepAlways; add(capture)
     }
 
-    func testDatabaseBrowserCreatesAndEditsObjectRecordOffline() throws {
-        // Native field editing must publish only the selected field and survive a restart.
-        let savedTitle = "Offline record \(UUID().uuidString.prefix(8))"
-        let app = XCUIApplication()
-        app.launchArguments = ["--phase1-qualify", "--phase1-database-browser"]
-        func openRecords() {
-            XCTAssertTrue(app.buttons["Volumes"].waitForExistence(timeout: 20))
-            app.buttons["Volumes"].tap()
-            let personal = app.cells.containing(.staticText, identifier: "Personal notes").firstMatch
-            XCTAssertTrue(personal.waitForExistence(timeout: 10)); personal.tap()
-            let database = app.cells.containing(.staticText, identifier: "data.pbdb").firstMatch
-            XCTAssertTrue(database.waitForExistence(timeout: 10)); database.tap()
-            let type = app.cells.containing(.staticText, identifier: "Todo").firstMatch
-            XCTAssertTrue(type.waitForExistence(timeout: 10)); type.tap()
-        }
-        app.launch()
-        openRecords()
-        app.buttons["Add"].tap()
-        let field = app.cells.containing(.staticText, identifier: "title").firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 10)); field.tap()
-        app.cells.containing(.staticText, identifier: "Add value").firstMatch.tap()
-        let value = app.textViews["database-field-value"]
-        XCTAssertTrue(value.waitForExistence(timeout: 10)); value.tap(); value.typeText(savedTitle)
-        app.buttons["Done"].tap(); app.buttons["Save"].tap()
-        XCTAssertTrue(app.staticTexts[savedTitle].waitForExistence(timeout: 10))
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Native object record after offline edit"; capture.lifetime = .keepAlways; add(capture)
-        app.terminate(); app.launch()
-        openRecords()
-        XCTAssertTrue(app.cells.containing(.staticText, identifier: savedTitle).firstMatch.waitForExistence(timeout: 10))
-    }
     func testDatabaseBrowserEditsOfflineAndRetainsSavedValue() throws {
         // Exercise the real local store, native editor, and process restart without AP access.
         let savedValue = "Saved offline \(UUID().uuidString.prefix(8))"
@@ -330,6 +299,57 @@ final class Phase1Tests: XCTestCase {
     private func sessionRows(_ app: XCUIApplication) -> XCUIElementQuery {
         app.cells.matching(NSPredicate(format: "identifier BEGINSWITH %@", "session-row:"))
     }
+    // A virtualized or partly covered row can exist even when a tap lands on the Testing toolbar.
+    private func tapSessionRow(_ row: XCUIElement, in app: XCUIApplication) {
+        let table = app.tables["sessions-list"]
+        let top = max(table.frame.minY, app.navigationBars.firstMatch.frame.maxY)
+        let bottom = app.staticTexts["testing-channel"].frame.minY
+        for _ in 0..<32 {
+            let frame = row.frame
+            if frame.isEmpty || frame.maxY >= bottom {
+                table.swipeUp(velocity: .slow)
+            } else if frame.midY < top {
+                table.swipeDown(velocity: .slow)
+            } else {
+                XCTAssertTrue(row.isHittable)
+                row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                return
+            }
+        }
+        XCTFail("Could not scroll the retained session row into view")
+    }
+    private func matchingSession(in app: XCUIApplication, reference: String) -> String? {
+        let rows = sessionRows(app)
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10))
+        guard (1...32).contains(rows.count) else { XCTFail("Use a bounded isolated session list"); return nil }
+        let all = rows.allElementsBoundByIndex
+        let byName = Dictionary(grouping: all, by: { $0.label })
+        var preferred: [String] = [], unknown: [String] = []
+        for row in all {
+            let id = retainedID(row)
+            if byName[row.label]?.count == 1 || row.value == nil {
+                unknown.append(id) // Singleton and older rows can omit a reference subtitle.
+            } else if let subtitle = row.value as? String,
+                      let prefix = subtitle.split(separator: " ").first?.split(separator: ".").first,
+                      prefix.utf8.count >= 8, reference.hasPrefix(prefix) {
+                preferred.append(id)
+            }
+        }
+        for id in preferred + unknown {
+            tapSessionRow(app.cells["session-row:" + id], in: app)
+            XCTAssertTrue(app.navigationBars["Editing Session"].waitForExistence(timeout: 5))
+            let details = app.cells["session-detail-0-0"]
+            let loaded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard details.exists, let value = details.value as? String else { return false }
+                return Identifier.validSessionCode(value)
+            }, object: nil)
+            let matched = XCTWaiter.wait(for: [loaded], timeout: 10) == .completed && (details.value as? String) == reference
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(app.navigationBars["Editing Sessions"].waitForExistence(timeout: 5))
+            if matched { return id }
+        }
+        return nil
+    }
     private func retainedID(_ row: XCUIElement) -> String {
         String(row.identifier.dropFirst("session-row:".count))
     }
@@ -367,7 +387,7 @@ final class Phase1Tests: XCTestCase {
         join.tap()
         let input = app.textFields["guest-input-1"]
         guard input.waitForExistence(timeout: 60) else {
-            XCTFail("Live join did not open the shared TODO"); return
+            XCTFail("Live join did not open the shared Little List"); return
         }
         input.tap(); input.typeText(task + "\n")
         let row = app.buttons.matching(NSPredicate(format: "label == %@", task)).firstMatch
@@ -509,13 +529,18 @@ final class Phase1Tests: XCTestCase {
     // account and the code actually delivered to its mailbox; no auth fixtures.
     private func selectTestingBeforeSignIn(_ app: XCUIApplication) throws {
         func openSelector() throws {
-            if !app.buttons["environment-menu"].exists {
-                guard app.buttons["Sign in"].firstMatch.waitForExistence(timeout: 20) else {
-                    throw NSError(domain: "LiveQualification", code: 6, userInfo: [NSLocalizedDescriptionKey: "No ordinary environment selector before sign-in"])
-                }
-                app.buttons["Sign in"].firstMatch.tap()
+            let menu = app.buttons["environment-menu"]
+            let signIn = app.navigationBars["Sessions"].buttons["Sign in"]
+            let available = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                menu.exists || (signIn.exists && signIn.isHittable)
+            }, object: nil)
+            guard XCTWaiter.wait(for: [available], timeout: 20) == .completed else {
+                throw NSError(domain: "LiveQualification", code: 6, userInfo: [NSLocalizedDescriptionKey: "No ordinary environment selector before sign-in"])
             }
-            guard app.buttons["environment-menu"].waitForExistence(timeout: 20) else {
+            if !menu.exists && signIn.isHittable {
+                signIn.tap()
+            }
+            guard menu.waitForExistence(timeout: 20) else {
                 throw NSError(domain: "LiveQualification", code: 7, userInfo: [NSLocalizedDescriptionKey: "Environment selector did not open"])
             }
         }
@@ -707,14 +732,14 @@ final class Phase1Tests: XCTestCase {
         let environment = ProcessInfo.processInfo.environment
         guard environment["PLAYBIT_TESTFLIGHT_ACCEPTANCE"] == "1",
               let reference = environment["PLAYBIT_LIVE_SESSION_REFERENCE"],
-              let task = environment["PLAYBIT_LIVE_TASK"],
-              let peerTask = environment["PLAYBIT_LIVE_PEER_TASK"], task != peerTask,
-              !task.isEmpty, !peerTask.isEmpty, task.utf8.count <= 256, peerTask.utf8.count <= 256,
-              !task.unicodeScalars.contains(where: { $0.value < 32 }),
-              !peerTask.unicodeScalars.contains(where: { $0.value < 32 }) else {
-            throw XCTSkip("Requires the exact installed TestFlight build, isolated account/session and distinct peer task")
+              let note = environment["PLAYBIT_LIVE_NOTE"],
+              let peerNote = environment["PLAYBIT_LIVE_PEER_NOTE"], note != peerNote,
+              !note.isEmpty, !peerNote.isEmpty, note.utf8.count <= 256, peerNote.utf8.count <= 256,
+              !note.unicodeScalars.contains(where: { $0.value < 32 }),
+              !peerNote.unicodeScalars.contains(where: { $0.value < 32 }) else {
+            throw XCTSkip("Requires the exact installed TestFlight build, isolated account/session and distinct peer note")
         }
-        try liveSharedJourney(XCUIApplication(), reference: reference, task: task, peerTask: peerTask,
+        try liveSharedJourney(XCUIApplication(), reference: reference, note: note, peerNote: peerNote,
                               simulator: false)
         #endif
     }
@@ -735,7 +760,7 @@ final class Phase1Tests: XCTestCase {
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [fixtureArrived], timeout: 90), .completed)
         struct Fixture: Decodable {
-            let email, account, catalog, reference, task, peerTask: String
+            let email, account, catalog, reference, note, peerNote: String
         }
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: fixtureFile))
         try FileManager.default.removeItem(at: fixtureFile)
@@ -758,20 +783,18 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(app.buttons["new-session"].waitForExistence(timeout: 60))
         XCTAssertEqual(try testFlightAccount(app), fixture.account)
         checkLiveCatalog(app, fixture.catalog)
-        try liveSharedJourney(app, reference: fixture.reference, task: fixture.task, peerTask: fixture.peerTask,
+        try liveSharedJourney(app, reference: fixture.reference, note: fixture.note, peerNote: fixture.peerNote,
                               simulator: true)
         #else
         throw XCTSkip("Requires an iPhone Simulator")
         #endif
     }
 
-    private func liveSharedJourney(_ app: XCUIApplication, reference: String, task: String, peerTask: String,
+    private func liveSharedJourney(_ app: XCUIApplication, reference: String, note: String, peerNote: String,
                                    simulator: Bool) throws {
         continueAfterFailure = false
         // The app resolves this secret code. Observe its internal ID below.
-        XCTAssertTrue(reference.utf8.count == 22 && reference.allSatisfy {
-            "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains($0)
-        }, "Requires a complete Testing session reference")
+        XCTAssertTrue(Identifier.validSessionCode(reference), "Requires a complete Testing session reference")
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let intent = directory.appendingPathComponent("playbit-testflight-acceptance-intent")
         let ready = directory.appendingPathComponent("playbit-testflight-peer-ready")
@@ -782,7 +805,7 @@ final class Phase1Tests: XCTestCase {
         for file in [intent, ready, edited, check, confirmed, peerEvidence] {
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "Retain and inspect the original attempt before another run")
         }
-        try Data((reference + "\n" + task + "\n" + peerTask).utf8).write(to: intent, options: .atomic)
+        try Data((reference + "\n" + note + "\n" + peerNote).utf8).write(to: intent, options: .atomic)
         defer { app.terminate() }
         app.launch()
         let account = try testFlightAccount(app)
@@ -808,53 +831,28 @@ final class Phase1Tests: XCTestCase {
         app.terminate(); app.launch()
         XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 30))
         app.navigationBars["Sessions"].buttons["Edit sessions"].tap()
-        let rows = sessionRows(app)
-        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10))
-        let count = rows.count
-        XCTAssertTrue((1...32).contains(count), "Use a bounded isolated session list")
-        var matchedSession: String?
-        for index in 0..<min(count, 32) {
-            let row = rows.element(boundBy: index)
-            let identity = retainedID(row)
-            row.tap()
-            let details = app.cells["session-detail-0-0"]
-            let loaded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                guard details.exists, let value = details.value as? String else { return false }
-                return value.utf8.count == 22 && value.allSatisfy {
-                    "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains($0)
-                }
-            }, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 10), .completed,
-                           "Session details did not load a complete reference")
-            let matches = (details.value as? String) == reference
-            app.navigationBars.buttons.element(boundBy: 0).tap()
-            XCTAssertTrue(app.navigationBars["Editing Sessions"].waitForExistence(timeout: 5))
-            if matches { matchedSession = identity; break }
-        }
-        guard let session = matchedSession else {
+        guard let session = matchingSession(in: app, reference: reference) else {
             XCTFail("The supplied reference did not match a retained native session"); return
         }
         app.navigationBars["Editing Sessions"].buttons["Done"].tap()
         let sessionRow = app.cells["session-row:" + session]
         func openSession() {
-            XCTAssertTrue(sessionRow.waitForExistence(timeout: 30)); sessionRow.tap()
+            XCTAssertTrue(sessionRow.waitForExistence(timeout: 30))
+            tapSessionRow(sessionRow, in: app)
             XCTAssertTrue(app.textFields["guest-input-1"].waitForExistence(timeout: 30))
         }
         openSession()
         let input = app.textFields["guest-input-1"]
-        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label == %@", task)).firstMatch.exists,
-                       "Use a fresh unique local task")
-        input.tap(); input.typeText(task + "\n")
-        let local = app.buttons.matching(NSPredicate(format: "label == %@", task)).firstMatch
-        XCTAssertTrue(local.waitForExistence(timeout: 10)); local.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
-            NSPredicate(format: "value == 'Done'"), object: local)], timeout: 10), .completed)
+        let local = app.staticTexts[note]
+        XCTAssertFalse(local.exists, "Use unique local note text")
+        saveNote(input, note)
+        XCTAssertTrue(local.waitForExistence(timeout: 10))
         app.terminate(); app.launch(); openSession()
-        XCTAssertTrue(local.waitForExistence(timeout: 10)); XCTAssertEqual(local.value as? String, "Done")
-        let incoming = app.buttons.matching(NSPredicate(format: "label == %@", peerTask)).firstMatch
-        XCTAssertFalse(incoming.exists, "Peer task must be created after this connection retires")
+        XCTAssertTrue(local.waitForExistence(timeout: 10))
+        let incoming = app.staticTexts[peerNote]
+        XCTAssertFalse(incoming.exists, "Peer must replace the note after this connection retires")
         app.terminate()
-        let binding = Data((session + "\n" + peerTask).utf8)
+        let binding = Data((session + "\n" + peerNote).utf8)
         try binding.write(to: ready, options: .atomic)
         func waitForPeer(_ path: URL) throws {
             let observed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -865,9 +863,14 @@ final class Phase1Tests: XCTestCase {
         }
         try waitForPeer(edited)
         app.launch(); openSession()
-        XCTAssertTrue(incoming.waitForExistence(timeout: 30)); incoming.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
-            NSPredicate(format: "value == 'Done'"), object: incoming)], timeout: 10), .completed)
+        if !incoming.waitForExistence(timeout: 10) {
+            let reload = app.buttons["Reload"]
+            if reload.exists && reload.isEnabled { reload.tap() }
+            XCTAssertTrue(incoming.waitForExistence(timeout: 20))
+        }
+        let reply = peerNote + " received"
+        saveNote(input, reply)
+        XCTAssertTrue(app.staticTexts[reply].waitForExistence(timeout: 10))
         try binding.write(to: check, options: .atomic)
         try waitForPeer(confirmed)
         let attributes = try FileManager.default.attributesOfItem(atPath: peerEvidence.path)
@@ -890,7 +893,7 @@ final class Phase1Tests: XCTestCase {
             "method": simulator ? "ios-simulator-shared-v1" : "ios-testflight-shared-native-v2",
             "case": simulator ? "testLiveSimulatorSharedAcceptance" : "testLiveTestFlightAcceptance",
             "channel": "testing", "account": account, "session": session,
-            "session_reference": reference, "local_task": task, "peer_task": peerTask, "entry_action": entryAction,
+            "session_reference": reference, "local_note": note, "peer_note": peerNote, "entry_action": entryAction,
             "steps": simulator ? ["launch", "sign_in", "catalog", "edit", "reopen", "reconnect"] : ["edit", "reopen", "reconnect"],
             "peer": "observed-inbound-and-outbound"], options: .sortedKeys)
         let result = XCTAttachment(data: evidence, uniformTypeIdentifier: "public.json")
@@ -1151,7 +1154,7 @@ final class Phase1Tests: XCTestCase {
               let address = environment["PLAYBIT_LIVE_EMAIL"],
               let session = environment["PLAYBIT_LIVE_SESSION"],
               let task = environment["PLAYBIT_LIVE_RETAINED_TASK"] else {
-            throw XCTSkip("Requires an isolated live account key and retained TODO")
+            throw XCTSkip("Requires an isolated live account key and retained Little List")
         }
         let keyFile = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("playbit-live-recovery-key.txt")
@@ -1188,7 +1191,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 60))
         XCTAssertEqual(row.value as? String, "Done")
         let capture = XCTAttachment(screenshot: app.screenshot())
-        capture.name = "Account key unlocks retained live TODO without email"
+        capture.name = "Account key unlocks retained live Little List item without email"
         capture.lifetime = .keepAlways; add(capture)
         app.terminate(); app.launch()
         XCTAssertTrue(retained.waitForExistence(timeout: 30))
@@ -1307,11 +1310,6 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(join.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["new-session-instruction"].exists)
         XCTAssertTrue(app.buttons["new-session-close"].isHittable)
-        let example = app.cells["example-open:shared-todo"]
-        XCTAssertTrue(example.exists)
-        XCTAssertTrue(app.buttons["example-source:shared-todo"].exists)
-        XCTAssertTrue(example.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "other beta testers share this list")).firstMatch.exists)
-        XCTAssertGreaterThan(example.frame.maxY, app.frame.midY, "Short native list should be bottom aligned")
         XCTAssertTrue(app.cells["new-session-sign-in"].exists)
         XCTAssertEqual(app.cells.matching(NSPredicate(format: "identifier BEGINSWITH %@", "app-row:")).count, 0)
         let sheet = XCTAttachment(screenshot: app.screenshot())
@@ -1357,7 +1355,7 @@ final class Phase1Tests: XCTestCase {
         newSession.tap()
         let rows = app.cells.matching(NSPredicate(format: "identifier BEGINSWITH %@", "app-row:"))
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            rows.count == 4 && rows.descendants(matching: .staticText).matching(identifier: "TODO").count == 2
+            rows.count == 4 && rows.descendants(matching: .staticText).matching(identifier: "Shared Note").count == 2
                 && app.staticTexts["No artwork"].exists && app.staticTexts["Offline notes"].exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed)
@@ -1371,7 +1369,7 @@ final class Phase1Tests: XCTestCase {
         let before = rows.allElementsBoundByIndex.map(\.identifier)
         app.buttons["new-session-refresh"].tap()
         let refreshed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            rows.count == 4 && rows.descendants(matching: .staticText).matching(identifier: "TODO").count == 2
+            rows.count == 4 && rows.descendants(matching: .staticText).matching(identifier: "Shared Note").count == 2
                 && app.buttons["new-session-refresh"].isEnabled
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [refreshed], timeout: 30), .completed)
@@ -1456,7 +1454,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(input.waitForExistence(timeout: 30))
         let task = "Catalog bound-root launch " + UUID().uuidString
         input.tap(); input.typeText(task + "\n")
-        let taskRow = app.buttons.matching(NSPredicate(format: "label == %@", task)).firstMatch
+        let taskRow = app.staticTexts[task]
         XCTAssertTrue(taskRow.waitForExistence(timeout: 10))
         app.navigationBars.buttons["Sessions"].tap()
         XCTAssertEqual(sessionRows(app).count, retained.count + 1)
@@ -1636,15 +1634,12 @@ final class Phase1Tests: XCTestCase {
         app.cells["session-row:" + rootSession].tap()
         let input = app.textFields["guest-input-1"]
         XCTAssertTrue(input.waitForExistence(timeout: 30))
-        let task = "Offline catalog retry " + UUID().uuidString
-        input.tap(); input.typeText(task + "\n")
-        let row = app.buttons.matching(NSPredicate(format: "label == %@", task)).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 10)); row.tap()
-        XCTAssertEqual(row.value as? String, "Done")
+        let note = "Offline catalog retry " + UUID().uuidString
+        saveNote(input, note)
+        XCTAssertTrue(app.staticTexts[note].waitForExistence(timeout: 10))
         app.terminate(); app.launch()
         app.cells["session-row:" + rootSession].tap()
-        XCTAssertTrue(row.waitForExistence(timeout: 30))
-        XCTAssertEqual(row.value as? String, "Done")
+        XCTAssertTrue(app.staticTexts[note].waitForExistence(timeout: 30))
         XCTAssertFalse(app.navigationBars["New Session"].exists)
         app.terminate()
     }
@@ -1763,7 +1758,7 @@ final class Phase1Tests: XCTestCase {
         let ids = rows.allElementsBoundByIndex.map { retainedID($0) }
         XCTAssertEqual(Set(ids).count, 3)
         XCTAssertTrue(ids.allSatisfy { Identifier.valid($0, bytes: 32) })
-        for row in rows.allElementsBoundByIndex { XCTAssertTrue(row.staticTexts["todo"].exists) }
+        for row in rows.allElementsBoundByIndex { XCTAssertTrue(row.staticTexts["shared-note"].exists) }
         XCTAssertEqual(rows.allElementsBoundByIndex.filter { ($0.value as? String)?.contains("Production") == true }.count, 2)
         XCTAssertEqual(rows.allElementsBoundByIndex.filter { ($0.value as? String)?.contains("Development") == true }.count, 1)
         let named = XCTAttachment(screenshot: app.screenshot())
@@ -1840,6 +1835,41 @@ final class Phase1Tests: XCTestCase {
         XCTAssertFalse(app.cells["session-row:" + original[2]].exists)
         rows.firstMatch.tap()
         XCTAssertTrue(app.textFields["guest-input-1"].waitForExistence(timeout: 30))
+    }
+
+    func testSharedNoteSessionBeyondTestingToolbarOpensDetails() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["PLAYBIT_CHANNEL"] = "testing"
+        app.launchArguments = ["--phase1-qualify", "--phase1-session-list", "--phase1-profile", "scroll",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        app.launch()
+        app.navigationBars["Sessions"].buttons["Edit sessions"].tap()
+        let rows = sessionRows(app)
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertEqual(rows.count, 3)
+        let row = rows.element(boundBy: 2)
+        let subtitle = try XCTUnwrap(row.value as? String)
+        let prefix = try XCTUnwrap(subtitle.components(separatedBy: " • ").first)
+        XCTAssertGreaterThanOrEqual(prefix.utf8.count, 8)
+        XCTAssertEqual(rows.allElementsBoundByIndex.filter { ($0.value as? String)?.hasPrefix(prefix) == true }.count, 1)
+        let channel = app.staticTexts["testing-channel"]
+        XCTAssertTrue(channel.exists)
+        XCTAssertGreaterThanOrEqual(row.frame.midY, channel.frame.minY)
+        tapSessionRow(row, in: app)
+        XCTAssertTrue(app.navigationBars["Editing Session"].waitForExistence(timeout: 5))
+        let detail = app.cells["session-detail-0-0"]
+        let matches = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard let value = detail.value as? String else { return false }
+            return Identifier.validSessionCode(value) && value.hasPrefix(prefix)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [matches], timeout: 5), .completed,
+                       "Session details did not match the selected row")
+        let reference = try XCTUnwrap(detail.value as? String)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertEqual(matchingSession(in: app, reference: reference), retainedID(row))
     }
 
     func testSessionsLargeTextAndLandscapeKeepActionsReachable() {
@@ -1982,7 +2012,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(input.waitForExistence(timeout: 30))
         let task = "Retained after sign-out"
         input.tap(); input.typeText(task + "\n")
-        let saved = app.buttons.matching(NSPredicate(format: "label == %@", task)).firstMatch
+        let saved = app.staticTexts[task]
         XCTAssertTrue(saved.waitForExistence(timeout: 5))
         app.navigationBars.buttons["Sessions"].tap()
         // Reenter Account using the same durable fixture, without reseeding data.
@@ -2329,14 +2359,13 @@ final class Phase1Tests: XCTestCase {
         let input = app.textFields["guest-input-1"]
         XCTAssertTrue(input.waitForExistence(timeout: 40))
         input.tap(); input.typeText(title + "\n")
-        let todo = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
-        XCTAssertTrue(todo.waitForExistence(timeout: 10))
-        XCTAssertEqual(todo.value as? String, "Not done")
+        let item = app.staticTexts[String(title)]
+        XCTAssertTrue(item.waitForExistence(timeout: 10))
         app.terminate()
         app.launchArguments = ["--phase1-qualify", "--w7-panic-on-input"]
         app.launch()
         XCTAssertTrue(row.waitForExistence(timeout: 40)); row.tap()
-        XCTAssertTrue(todo.waitForExistence(timeout: 40))
+        XCTAssertTrue(item.waitForExistence(timeout: 40))
         let restart = app.buttons["Restart Playbit"]
         // Physical-device XCTest reports the deliberately aborted app; the
         // simulator may not. Match only one crash report, not any assertion.
@@ -2351,7 +2380,7 @@ final class Phase1Tests: XCTestCase {
             return true
         }
         XCTExpectFailure("W7 intentionally aborts the failed engine process", options: expectedAbort)
-        todo.tap()
+        app.buttons["Save"].tap()
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 15))
         app.launchArguments = ["--phase1-qualify"]
         app.launch()
@@ -2363,13 +2392,12 @@ final class Phase1Tests: XCTestCase {
         stopped.lifetime = .keepAlways; add(stopped)
         restart.tap()
         XCTAssertTrue(row.waitForExistence(timeout: 40)); row.tap()
-        XCTAssertTrue(todo.waitForExistence(timeout: 40))
-        XCTAssertEqual(todo.value as? String, "Not done", "The failed action must not replay")
-        todo.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
-            NSPredicate(format: "value == 'Done'"), object: todo)], timeout: 10), .completed)
+        XCTAssertTrue(item.waitForExistence(timeout: 40))
+        let replacement = "Recovered " + UUID().uuidString
+        saveNote(input, replacement)
+        XCTAssertTrue(app.staticTexts[replacement].waitForExistence(timeout: 10))
         let recovered = XCTAttachment(screenshot: app.screenshot())
-        recovered.name = "W7 retained TODO accepts new input after restart"
+        recovered.name = "W7 retained Shared Note accepts new input after restart"
         recovered.lifetime = .keepAlways; add(recovered)
     }
 
@@ -2437,6 +2465,26 @@ final class Phase1Tests: XCTestCase {
         app.terminate()
     }
 
+    private func saveNote(_ input: XCUIElement, _ value: String) {
+        // A tap in a horizontally scrolled field may place the caret in
+        // the middle. Clear the visible prefix, then the remaining suffix.
+        for _ in 0..<4 {
+            let previous = input.value as? String ?? ""
+            if previous.isEmpty || previous == input.placeholderValue { break }
+            input.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+            input.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count))
+        }
+        let cleared = input.value as? String ?? ""
+        XCTAssertTrue(cleared.isEmpty || cleared == input.placeholderValue)
+        input.tap()
+        input.typeText(value)
+        XCTAssertEqual(input.value as? String, value)
+        let save = XCUIApplication().buttons["Save"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: save)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed)
+        input.typeText("\n")
+    }
+
     func testSharedNoteFileSaveSurvivesRestart() {
         // Save and replace UTF-8 through the guest, then verify each file after restart.
         continueAfterFailure = false
@@ -2455,23 +2503,7 @@ final class Phase1Tests: XCTestCase {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: save)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed)
         let text = "iPhone File API — café 東京 " + UUID().uuidString.prefix(8)
-        func replaceDraft(_ value: String) {
-            // A tap in a horizontally scrolled field may place the caret in
-            // the middle. Clear the visible prefix, then the remaining suffix.
-            for _ in 0..<4 {
-                let previous = input.value as? String ?? ""
-                if previous.isEmpty || previous == input.placeholderValue { break }
-                input.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
-                input.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count))
-            }
-            let cleared = input.value as? String ?? ""
-            XCTAssertTrue(cleared.isEmpty || cleared == input.placeholderValue)
-            input.tap()
-            input.typeText(value)
-            XCTAssertEqual(input.value as? String, value)
-            input.typeText("\n")
-        }
-        replaceDraft(text)
+        saveNote(input, text)
         XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["\(text.utf8.count) bytes · Shared file"].exists)
         XCTAssertTrue(save.isEnabled)
@@ -2487,7 +2519,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 30))
         XCTAssertEqual(input.value as? String, text)
         let replacement = "Replaced — 東京"
-        replaceDraft(replacement)
+        saveNote(input, replacement)
         XCTAssertTrue(app.staticTexts[replacement].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["\(replacement.utf8.count) bytes · Shared file"].exists)
         XCTAssertTrue(save.isEnabled)
@@ -2500,39 +2532,7 @@ final class Phase1Tests: XCTestCase {
         reopened.lifetime = .keepAlways; add(reopened)
     }
 
-    func testTodoSurvivesProcessRestart() {
-        let app = XCUIApplication()
-        app.launchArguments = ["--phase1-qualify"]
-        app.launch()
-        let row = sessionRows(app).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 40))
-        let sessionID = retainedID(row)
-        XCTAssertTrue(Identifier.valid(sessionID, bytes: 32))
-        row.tap()
-        let input = app.textFields["guest-input-1"]
-        XCTAssertTrue(input.waitForExistence(timeout: 40))
-        XCTAssertTrue(app.staticTexts["Offline; local data is retained"].exists)
-        let title = "iPhone restart " + UUID().uuidString.prefix(8)
-        input.tap(); input.typeText(title + "\n")
-        let todo = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
-        XCTAssertTrue(todo.waitForExistence(timeout: 15))
-        todo.tap()
-        let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Done"), object: todo)
-        XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 10), .completed)
-        XCTAssertTrue(app.staticTexts["Offline; local data is retained"].exists)
-        let first = XCTAttachment(screenshot: app.screenshot()); first.name = "TODO after edit"; first.lifetime = .keepAlways; add(first)
-        app.terminate(); app.launch()
-        XCTAssertTrue(row.waitForExistence(timeout: 40))
-        XCTAssertEqual(retainedID(row), sessionID)
-        row.tap()
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch.waitForExistence(timeout: 40))
-        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch.value as? String, "Done")
-        app.navigationBars.buttons["App"].tap()
-        app.buttons["Copy invitation"].tap()
-        XCTAssertTrue(app.staticTexts["Invitation copied"].waitForExistence(timeout: 5))
-        let restored = XCTAttachment(screenshot: app.screenshot()); restored.name = "TODO after process restart"; restored.lifetime = .keepAlways; add(restored)
-    }
-    func testTodoSurfaceChangesPreserveFocusedDraftAndData() {
+    func testNoteSurfaceChangesPreserveFocusedDraftAndData() {
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = XCUIApplication()
@@ -2540,22 +2540,18 @@ final class Phase1Tests: XCTestCase {
         app.launch()
         let session = sessionRows(app).firstMatch
         XCTAssertTrue(session.waitForExistence(timeout: 40)); session.tap()
-        let input = app.textFields["guest-input-1"], addButton = app.buttons["guest-control-2"]
+        let input = app.textFields["guest-input-1"], save = app.buttons["guest-control-2"]
         XCTAssertTrue(input.waitForExistence(timeout: 40))
-        func layout(_ compact: Bool) {
-            let positioned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                guard input.exists, addButton.exists, input.frame.width > 0 else { return false }
-                return compact ? addButton.frame.minY >= input.frame.maxY :
-                    abs(addButton.frame.midY - input.frame.midY) < 2 && addButton.frame.minX >= input.frame.maxX
-            }, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [positioned], timeout: 10), .completed)
+        func checkLayout() {
+            XCTAssertTrue(input.isHittable)
+            XCTAssertTrue(save.exists && save.frame.minY >= input.frame.maxY)
         }
-        layout(true)
+        checkLayout()
         var draft = "Surface " + UUID().uuidString.prefix(8)
         input.tap(); input.typeText(draft)
         for orientation: UIDeviceOrientation in [.landscapeLeft, .portrait, .landscapeRight, .portrait] {
             XCUIDevice.shared.orientation = orientation
-            layout(orientation == .portrait)
+            checkLayout()
             XCTAssertEqual(input.value as? String, draft)
             XCTAssertTrue(app.keyboards.firstMatch.exists)
             // typeText requires retained first-responder ownership; do not tap again.
@@ -2565,58 +2561,35 @@ final class Phase1Tests: XCTestCase {
             capture.lifetime = .keepAlways; add(capture)
         }
         input.typeText("\n")
-        let task = app.buttons.matching(NSPredicate(format: "label == %@", draft)).firstMatch
-        XCTAssertTrue(task.waitForExistence(timeout: 10)); task.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
-            NSPredicate(format: "value == %@", "Done"), object: task)], timeout: 10), .completed)
+        XCTAssertTrue(app.staticTexts[draft].waitForExistence(timeout: 10))
         app.terminate(); app.launch()
         XCTAssertTrue(session.waitForExistence(timeout: 40)); session.tap()
-        XCTAssertTrue(task.waitForExistence(timeout: 40)); XCTAssertEqual(task.value as? String, "Done")
-        layout(true)
+        XCTAssertTrue(app.staticTexts[draft].waitForExistence(timeout: 40))
+        checkLayout()
     }
 
-    func testTodoDraftAndAddControls() {
+    func testNoteDraftAndSaveControls() {
         let app = XCUIApplication()
         app.launchArguments = ["--phase1-qualify"]
         app.launch()
         let session = sessionRows(app).firstMatch
         XCTAssertTrue(session.waitForExistence(timeout: 40)); session.tap()
         let input = app.textFields["guest-input-1"]
-        let addButton = app.buttons["guest-control-2"]
-        XCTAssertTrue(input.waitForExistence(timeout: 40)); XCTAssertTrue(addButton.exists)
-        XCTAssertFalse(addButton.isEnabled)
-        let title = "Native Add " + UUID().uuidString.prefix(8)
-        input.tap(); input.typeText(String(title))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: addButton)], timeout: 10), .completed)
-        addButton.tap()
-        let todo = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
-        XCTAssertTrue(todo.waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == nil OR value == '' OR value == placeholderValue"), object: input)], timeout: 10), .completed)
-        XCTAssertFalse(addButton.isEnabled)
-        input.tap(); input.typeText("Retained draft")
-        todo.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Done"), object: todo)], timeout: 10), .completed)
-        XCTAssertEqual(input.value as? String, "Retained draft")
-        XCTAssertTrue(app.keyboards.firstMatch.exists)
-        input.typeText(" after toggle")
-        XCTAssertEqual(input.value as? String, "Retained draft after toggle")
-        // Releasing outside a checkbox cancels without toggling.
-        todo.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).press(forDuration: 0.15, thenDragTo: app.navigationBars.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)))
-        XCTAssertEqual(todo.value as? String, "Done")
-        input.typeText("\n")
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "Retained draft after toggle")).firstMatch.waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == nil OR value == '' OR value == placeholderValue"), object: input)], timeout: 10), .completed)
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Native TODO draft retained through checkbox reply"; capture.lifetime = .keepAlways; add(capture)
-        input.tap(); input.typeText("Navigation retains this instance")
+        let save = app.buttons["Save"]
+        XCTAssertTrue(input.waitForExistence(timeout: 40))
+        let title = "Native Save " + UUID().uuidString
+        input.tap(); input.typeText(title)
+        XCTAssertTrue(save.isEnabled); save.tap()
+        XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 10))
+        input.tap(); input.typeText(" draft")
         app.navigationBars.buttons["Sessions"].tap()
         XCTAssertTrue(session.waitForExistence(timeout: 10)); session.tap()
         XCTAssertTrue(input.waitForExistence(timeout: 10))
-        XCTAssertEqual(input.value as? String, "Navigation retains this instance")
+        XCTAssertEqual(input.value as? String, title + " draft")
         app.navigationBars.buttons["App"].tap(); app.buttons["Quit app"].tap()
         XCTAssertTrue(session.waitForExistence(timeout: 10)); session.tap()
-        XCTAssertTrue(input.waitForExistence(timeout: 10))
-        XCTAssertEqual(input.value as? String, input.placeholderValue)
-        XCTAssertEqual(todo.value as? String, "Done", "Quit retains the committed checkbox")
+        XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 10))
+        XCTAssertEqual(input.value as? String, title)
     }
 
     func testPersonalConsentPreservesGuestDraftAndSavedChoices() {
@@ -2819,7 +2792,17 @@ final class Phase1Tests: XCTestCase {
         retained.name = "Late result leaves the reopened chooser intact"; retained.lifetime = .keepAlways; add(retained)
     }
 
-    func testTodoLogsShowActualRepeatedOutputAndKeepDraft() {
+    private func enterOversizedNote(_ app: XCUIApplication, _ input: XCUIElement) {
+        UIPasteboard.general.string = String(repeating: "a", count: 8193)
+        input.press(forDuration: 1.1)
+        let paste = app.buttons["Paste"].exists ? app.buttons["Paste"] : app.menuItems["Paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 5)); paste.tap()
+        XCTAssertTrue(app.staticTexts[noteLimitMessage].waitForExistence(timeout: 10))
+    }
+
+    private var noteLimitMessage: String { "This note can contain up to 8,192 UTF-8 bytes." }
+
+    func testNoteLogsShowActualRepeatedOutputAndKeepDraft() {
         let app = XCUIApplication()
         app.launchArguments = ["--phase1-qualify"]
         app.launch()
@@ -2831,29 +2814,14 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(app.staticTexts["No logs yet"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.navigationBars.buttons["Copy"].isEnabled)
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        input.tap(); input.typeText("First logged task\nSecond logged task\n")
-        let first = app.buttons["First logged task"]
-        XCTAssertTrue(first.waitForExistence(timeout: 10)); first.tap()
-        input.tap(); input.typeText("Draft beside logs")
+        enterOversizedNote(app, input)
+        app.buttons["Save"].tap()
         app.navigationBars.buttons["App"].tap(); app.buttons["Logs"].tap()
-        let capture = XCTAttachment(screenshot: app.screenshot())
-        capture.name = "Actual TODO log output"; capture.lifetime = .keepAlways; add(capture)
-        XCTAssertTrue(app.staticTexts["TODO added"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.staticTexts.matching(identifier: "TODO added").count, 2)
-        XCTAssertTrue(app.staticTexts["TODO changed"].exists)
+        XCTAssertGreaterThanOrEqual(app.staticTexts.matching(identifier: noteLimitMessage).count, 2)
         app.navigationBars.buttons["Copy"].tap()
-        XCTAssertTrue(app.staticTexts["Copied 3 lines"].waitForExistence(timeout: 5))
+        XCTAssertTrue((UIPasteboard.general.string ?? "").components(separatedBy: noteLimitMessage).count >= 3)
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(input.waitForExistence(timeout: 5))
-        XCTAssertEqual(input.value as? String, "Draft beside logs")
-        input.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).press(forDuration: 1.1)
-        let selectAll = app.buttons["Select All"].exists ? app.buttons["Select All"] : app.menuItems["Select All"]
-        XCTAssertTrue(selectAll.waitForExistence(timeout: 5)); selectAll.tap()
-        let paste = app.buttons["Paste"].exists ? app.buttons["Paste"] : app.menuItems["Paste"]
-        XCTAssertTrue(paste.waitForExistence(timeout: 5)); paste.tap()
-        let copied = input.value as? String ?? ""
-        XCTAssertEqual(copied.components(separatedBy: "TODO added").count, 3)
-        XCTAssertTrue(copied.contains("TODO changed"))
+        XCTAssertEqual((input.value as? String)?.count, 8193)
     }
 
     func testLogFailureKeepsSnapshotAndCanReopen() {
@@ -2864,9 +2832,8 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(session.waitForExistence(timeout: 40)); session.tap()
         let input = app.textFields["guest-input-1"]
         XCTAssertTrue(input.waitForExistence(timeout: 40))
-        input.tap()
-        input.typeText((0..<32).map { "Log \($0)\n" }.joined())
-        XCTAssertTrue(app.buttons["Log 31"].waitForExistence(timeout: 10))
+        enterOversizedNote(app, input)
+        for _ in 0..<32 { app.buttons["Save"].tap() }
         app.navigationBars.buttons["App"].tap(); app.buttons["Logs"].tap()
         let failure = app.staticTexts["session is not running"]
         XCTAssertTrue(failure.waitForExistence(timeout: 10))
@@ -2875,17 +2842,16 @@ final class Phase1Tests: XCTestCase {
         // neither hit testing nor existence alone proves visual conformance.
         let capture = XCTAttachment(screenshot: app.screenshot())
         capture.name = "Visible read failure with retained log snapshot"; capture.lifetime = .keepAlways; add(capture)
-        XCTAssertTrue(app.staticTexts["TODO added"].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts[noteLimitMessage].firstMatch.exists)
         app.navigationBars.buttons["Retry"].tap()
         XCTAssertTrue(failure.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["TODO added"].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts[noteLimitMessage].firstMatch.exists)
         // Back to the guest, then Sessions. Reopening starts the retained guest
         // normally; the qualification hook stops it only once.
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(session.waitForExistence(timeout: 5)); session.tap()
         XCTAssertTrue(input.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["Log 31"].exists)
         app.navigationBars.buttons["App"].tap(); app.buttons["Logs"].tap()
         XCTAssertTrue(app.staticTexts["No logs yet"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.navigationBars.buttons["Copy"].isEnabled)
@@ -2893,16 +2859,152 @@ final class Phase1Tests: XCTestCase {
         XCTAssertFalse(failure.exists)
     }
 
-    func testTodoNativeSelectionAndClipboard() {
+    @MainActor func testSiblingScrollViewsShareTheRowAfterResizing() {
+        let row = GuestStackView()
+        row.spacing = 8
+        let lists = [GuestScrollView(), GuestScrollView()]
+        for (index, list) in lists.enumerated() {
+            let buttons = UIStackView()
+            buttons.axis = .vertical
+            for item in 1...40 {
+                let button = UIButton(type: .system)
+                button.setTitle(index == 0 ? "Collection item \(item)" : "Item \(item)", for: .normal)
+                button.heightAnchor.constraint(equalToConstant: 44).isActive = true
+                buttons.addArrangedSubview(button)
+            }
+            list.display(buttons)
+            // Both a direct viewport and a column containing one take a share.
+            if index == 0 {
+                let column = GuestStackView(arrangedSubviews: [list])
+                column.layoutScrollBranches(along: .vertical)
+                row.addArrangedSubview(column)
+            } else { row.addArrangedSubview(list) }
+        }
+        let label = UILabel()
+        label.text = "|"
+        row.insertArrangedSubview(label, at: 1)
+        row.layoutScrollBranches(along: .horizontal)
+        for size in [CGSize(width: 343, height: 480), CGSize(width: 608, height: 320)] {
+            row.frame = CGRect(origin: .zero, size: size)
+            row.layoutIfNeeded()
+            XCTAssertEqual(label.bounds.width, label.intrinsicContentSize.width, accuracy: 0.5)
+            for list in lists {
+                XCTAssertEqual(list.bounds.width, (size.width - label.bounds.width - 2 * row.spacing) / 2, accuracy: 0.5)
+                XCTAssertEqual(list.contentSize.width, list.bounds.width, accuracy: 0.5)
+                XCTAssertEqual(list.bounds.height, size.height, accuracy: 0.5)
+                XCTAssertGreaterThan(list.contentSize.height, list.bounds.height)
+            }
+        }
+    }
+
+    @MainActor func testColumnSharesViewportHeightAroundNestedFixedControls() {
+        let lists = [GuestScrollView(), GuestScrollView()]
+        for list in lists {
+            let content = UIView()
+            content.heightAnchor.constraint(equalToConstant: 1600).isActive = true
+            list.display(content)
+        }
+        let branch = GuestStackView()
+        branch.spacing = 8
+        for _ in 0..<4 {
+            let button = UIButton(type: .system)
+            button.heightAnchor.constraint(equalToConstant: 44).isActive = true
+            branch.addArrangedSubview(button)
+        }
+        branch.addArrangedSubview(lists[0])
+        branch.layoutScrollBranches(along: .vertical)
+        let column = GuestStackView(arrangedSubviews: [branch, lists[1]])
+        column.spacing = 8
+        column.layoutScrollBranches(along: .vertical)
+
+        let host = UIView()
+        column.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(column)
+        let fit = column.heightAnchor.constraint(equalTo: host.heightAnchor)
+        fit.priority = UILayoutPriority(248)
+        NSLayoutConstraint.activate([column.topAnchor.constraint(equalTo: host.topAnchor),
+            column.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            column.widthAnchor.constraint(equalTo: host.widthAnchor), fit])
+        for height: CGFloat in [400, 240] {
+            host.frame = CGRect(x: 0, y: 0, width: 343, height: height)
+            host.layoutIfNeeded()
+            let available = height - 4 * 44 - 5 * column.spacing
+            let share = max(44, available / 2)
+            for list in lists { XCTAssertEqual(list.bounds.height, share, accuracy: 0.5) }
+            XCTAssertEqual(column.bounds.height, 2 * share + 4 * 44 + 5 * column.spacing, accuracy: 0.5)
+        }
+    }
+
+    @MainActor func testStatusBarTargetFollowsPageAndListDragsAcrossSceneUpdates() {
+        let page = GuestPageScrollView()
+        let list = GuestScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 44))
+        let column = GuestStackView(arrangedSubviews: [list])
+        column.layoutScrollBranches(along: .vertical)
+        page.addSubview(column)
+        page.updateScrollTarget(in: column)
+        XCTAssertTrue(list.scrollsToTop)
+        XCTAssertFalse(page.scrollsToTop)
+
+        page.scrollViewWillBeginDragging(page)
+        page.updateScrollTarget(in: column)
+        list.contentSize = CGSize(width: 600, height: 20)
+        page.guestWillBeginDragging(list)
+        XCTAssertTrue(page.scrollsToTop)
+        XCTAssertFalse(list.scrollsToTop)
+
+        list.contentSize.height = 600
+        page.guestWillBeginDragging(list)
+        page.updateScrollTarget(in: column)
+        XCTAssertTrue(list.scrollsToTop)
+        XCTAssertFalse(page.scrollsToTop)
+        page.updateScrollTarget(in: nil)
+        XCTAssertTrue(page.scrollsToTop)
+        XCTAssertFalse(list.scrollsToTop)
+    }
+
+    @MainActor func testArtworkEdgeReappearsAfterScrolling() async throws {
+        let scroll = GuestScrollView(frame: CGRect(x: 0, y: 0, width: 375, height: 400))
+        let art = UIView()
+        art.backgroundColor = .white
+        art.heightAnchor.constraint(equalToConstant: 1200).isActive = true
+        scroll.display(art)
+        scroll.setComplexBackground(true)
+        scroll.layoutIfNeeded()
+        XCTAssertEqual(scroll.contentSize.width, scroll.bounds.width)
+        // Sample the last column of artwork, outside the native thumb itself.
+        func edgeBrightness() -> UInt8 {
+            var pixel: UInt8 = 0
+            withUnsafeMutablePointer(to: &pixel) { bytes in
+                let context = CGContext(data: bytes, width: 1, height: 1, bitsPerComponent: 8,
+                    bytesPerRow: 1, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+                context.translateBy(x: 1 - scroll.bounds.maxX, y: -scroll.bounds.midY)
+                scroll.layer.render(in: context)
+            }
+            return pixel
+        }
+        scroll.setContentOffset(CGPoint(x: 0, y: 100), animated: false)
+        scroll.layoutIfNeeded()
+        XCTAssertLessThan(edgeBrightness(), 100)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertGreaterThan(edgeBrightness(), 245)
+    }
+
+    func testListNativeSelectionAndClipboard() {
         let app = XCUIApplication()
         app.launchArguments = ["--phase1-qualify"]
         app.launch()
         let session = sessionRows(app).firstMatch
-        XCTAssertTrue(session.waitForExistence(timeout: 40)); session.tap()
+        XCTAssertTrue(session.waitForExistence(timeout: 40))
+        let sessionID = retainedID(session)
+        session.tap()
         let input = app.textFields["guest-input-1"]
         XCTAssertTrue(input.waitForExistence(timeout: 40))
         let draft = "Clipboard draft"
-        input.tap(); input.typeText(draft)
+        let label = "Clipboard list item"
+        input.tap(); input.typeText(label + "\n")
+        XCTAssertTrue(app.buttons[label].waitForExistence(timeout: 5))
+        input.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: label.count))
+        input.typeText(draft)
         func editCommand(_ title: String) -> XCUIElement {
             let button = app.buttons[title].firstMatch
             return button.exists ? button : app.menuItems[title].firstMatch
@@ -2936,12 +3038,12 @@ final class Phase1Tests: XCTestCase {
         selectAll()
         // The first outside tap dismisses UIKit's edit menu without activating
         // the control underneath. Preserve selection, then perform the toggle.
-        app.staticTexts["TODO"].tap()
+        app.staticTexts["Little List"].tap()
         XCTAssertFalse(editCommand("Copy").exists)
-        let todo = app.buttons.matching(NSPredicate(format: "label == %@", "Try Playbit offline")).firstMatch
-        let before = todo.value as? String
-        todo.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != %@", before ?? ""), object: todo)], timeout: 10), .completed)
+        let item = app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch
+        let before = item.value as? String
+        item.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != %@", before ?? ""), object: item)], timeout: 10), .completed)
         XCTAssertEqual(input.value as? String, draft)
         XCTAssertTrue(app.keyboards.firstMatch.exists)
         // This must replace the retained selection, rather than append at a
@@ -2949,6 +3051,57 @@ final class Phase1Tests: XCTestCase {
         input.typeText("Replacement draft")
         XCTAssertEqual(input.value as? String, "Replacement draft")
         let retained = XCTAttachment(screenshot: app.screenshot()); retained.name = "Selection survives checkbox update"; retained.lifetime = .keepAlways; add(retained)
+        app.navigationBars.buttons["App"].tap(); app.buttons["Logs"].tap()
+        let waiting = app.staticTexts.matching(identifier: "Shared log read waiting for sync.")
+        XCTAssertTrue(waiting.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(waiting.count, 1)
+        XCTAssertTrue(app.staticTexts["Task added locally."].exists)
+        XCTAssertTrue(app.staticTexts["Task completion changed locally."].exists)
+        let logs = XCTAttachment(screenshot: app.screenshot())
+        logs.name = "Offline list developer logs"; logs.lifetime = .keepAlways; add(logs)
+        app.terminate(); app.launch()
+        let reopened = app.cells["session-row:" + sessionID]
+        XCTAssertTrue(reopened.waitForExistence(timeout: 40)); reopened.tap()
+        XCTAssertTrue(item.waitForExistence(timeout: 30))
+        XCTAssertEqual(item.value as? String, "Done")
+
+        // Fill the list while editing, then drag from a checkbox. A drag must
+        // move the rows without toggling the touched row or moving the editor.
+        input.tap()
+        input.typeText(String(repeating: "x\n", count: 16))
+        let last = app.buttons["guest-control-116"]
+        XCTAssertTrue(last.waitForExistence(timeout: 10))
+        let keyboard = app.keyboards.firstMatch
+        let editorFrame = input.frame
+        let touched = app.buttons["guest-control-102"]
+        let initialRowY = touched.frame.midY
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let start = origin.withOffset(CGVector(dx: touched.frame.midX, dy: initialRowY))
+        let end = origin.withOffset(CGVector(dx: touched.frame.midX, dy: item.frame.midY))
+        let visibleBottom = keyboard.frame.minY
+        XCTAssertGreaterThan(last.frame.maxY, visibleBottom)
+        for _ in 0..<12 where last.frame.maxY > visibleBottom {
+            start.press(forDuration: 0.15, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        let scrolled = XCTAttachment(screenshot: app.screenshot())
+        scrolled.name = "List scrolled from a checkbox with the keyboard open"
+        scrolled.lifetime = .keepAlways; add(scrolled)
+        XCTAssertLessThan(touched.frame.midY, initialRowY)
+        XCTAssertEqual(touched.value as? String, "Not done")
+        XCTAssertEqual(input.frame, editorFrame)
+        XCTAssertTrue(keyboard.exists)
+        XCTAssertLessThanOrEqual(last.frame.maxY, visibleBottom)
+        XCTAssertTrue(last.isHittable)
+        last.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
+            NSPredicate(format: "value == %@", "Done"), object: last)], timeout: 5), .completed)
+        // Tap the clock in the system status bar to return to the first row.
+        let statusBar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch
+        XCTAssertTrue(statusBar.waitForExistence(timeout: 5))
+        statusBar.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
+            NSPredicate(format: "hittable == true"), object: item)], timeout: 5), .completed)
+        XCTAssertEqual(touched.frame.midY, initialRowY, accuracy: 1)
     }
 
     func testBasicControlsGallery() {

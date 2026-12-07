@@ -65,54 +65,6 @@ impl Host for LocalHost {
     fn resolve_entry(&mut self, volume: Id, name: &str) -> HostResult<[u8; 15]> {
         self.data.resolve_entry(volume, name)
     }
-    fn schema(&mut self, entry: EntryAddress) -> HostResult<Schema> {
-        self.data.schema(entry)
-    }
-    fn establish_schema(&mut self, entry: EntryAddress, schema: &Schema) -> HostResult<()> {
-        self.data.establish_schema(entry, schema)
-    }
-    fn create_object(
-        &mut self,
-        entry: EntryAddress,
-        ty: Id,
-        fields: &[FieldChange],
-    ) -> HostResult<Id> {
-        self.data.create_object(entry, ty, fields)
-    }
-    fn read_object(
-        &mut self,
-        entry: EntryAddress,
-        object: Id,
-        fields: &[Id],
-    ) -> HostResult<ObjectRecord> {
-        self.data.read_object(entry, object, fields)
-    }
-    fn edit_fields(
-        &mut self,
-        entry: EntryAddress,
-        object: Id,
-        fields: &[FieldChange],
-    ) -> HostResult<()> {
-        self.data.edit_fields(entry, object, fields)
-    }
-    fn query_objects(
-        &mut self,
-        entry: EntryAddress,
-        ty: Id,
-        after: Option<Id>,
-        limit: u32,
-        fields: Option<&[Id]>,
-    ) -> HostResult<ObjectPage> {
-        self.data.query_objects(entry, ty, after, limit, fields)
-    }
-    fn read_authenticated_field(
-        &mut self,
-        entry: EntryAddress,
-        object: Id,
-        field: Id,
-    ) -> HostResult<Option<AuthenticatedFieldRead>> {
-        self.data.read_authenticated_field(entry, object, field)
-    }
     fn file_metadata(&mut self, entry: EntryAddress) -> HostResult<(u64, [u8; 32])> {
         self.data.file_metadata(entry)
     }
@@ -161,14 +113,7 @@ mod tests {
         let store = &engine.services.store;
         let volume = store.create_volume("Connected fixture", false).unwrap();
         let access = Access::owner(store.account().id);
-        let entry = store
-            .create_database(
-                &access,
-                volume.id,
-                "data",
-                EntryKind::ObjectDb { schema: Default::default() },
-            )
-            .unwrap();
+        let entry = store.create_database(&access, volume.id, "data", EntryKind::KvDb {}).unwrap();
         let changed = Arc::new(AtomicBool::new(false));
         let mut host = LocalHost {
             data: DataHost {
@@ -184,7 +129,7 @@ mod tests {
         let address = EntryAddress { volume_id: *volume.id.as_bytes(), entry_id };
         store.rename_entry(&access, volume.id, entry.id, "renamed").unwrap();
         assert!(host.resolve_entry(address.volume_id, "data").is_err());
-        assert_eq!(host.schema(address).unwrap(), Schema::default());
+        assert!(host.kv_keys(address, None, None, 1).unwrap().keys.is_empty());
         assert!(!changed.load(Ordering::Acquire));
     }
 }

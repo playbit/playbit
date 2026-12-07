@@ -15,7 +15,7 @@ spec.loader.exec_module(module)
 
 
 class DeveloperResourcesTests(unittest.TestCase):
-    def test_todo_starter_selects_session_with_only_declared_features(self):
+    def test_note_starter_selects_session_with_only_declared_features(self):
         repo = Path(__file__).resolve().parents[3]
         with tempfile.TemporaryDirectory() as directory:
             original = Path(directory) / "Original.app/Contents"
@@ -29,19 +29,18 @@ class DeveloperResourcesTests(unittest.TestCase):
             cargo = (repo / "playbit/sdk/rust/template/Cargo.toml").read_bytes()
             (incoming / "Cargo.toml").write_bytes(cargo)
             module.write_template_guest(incoming, "little-list")
-            destination = Path(directory) / "TODO.app"
-            module.stage_todo_fixture(original.parent, destination)
+            destination = Path(directory) / "Note.app"
+            module.stage_note_fixture(original.parent, destination)
             template = destination / "Contents/Resources/project-template"
-            self.assertEqual(sorted(path.name for path in (template / "src").iterdir()), ["app.rs"])
+            self.assertEqual(sorted(path.name for path in (template / "src").iterdir()), ["app.rs", "note.rs"])
             self.assertEqual((template / "Cargo.toml").read_bytes(), cargo)
             app = (template / "src/app.rs").read_text()
             features = tomllib.loads((repo / "playbit/sdk/rust/template/Cargo.toml").read_text())["features"]
             used = set(re.findall(r'feature\s*=\s*"([^"\n]+)"', app))
             self.assertLessEqual(used, set(features), "staged guest must compile with check-cfg warnings denied")
-            self.assertEqual(app.count("let root = available.volume(VolumeRole::Session);"), 1)
-            self.assertIn("let root = root.ok_or(Error::NotFound)?.handle;", app)
+            self.assertIn("const VOLUME_ROLE: VolumeRole = VolumeRole::Session;", app)
             self.assertEqual((template / "playbit-volumes.json").read_bytes(),
-                             (repo / "guests/todo/playbit-volumes.json").read_bytes())
+                             (repo / "guests/shared-note/playbit-volumes.json").read_bytes())
 
     def test_installed_crate_and_template_match_sources(self):
         # Stage the actual resources and compare the SDK bytes with this build's source.

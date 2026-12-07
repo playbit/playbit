@@ -26,7 +26,7 @@ fn claim_config(
     personal: bool,
     restore_host_mounts: bool,
 ) -> Context {
-    let root = crate::engine::tests::object_volume(&f.engine.services.store, "Files", false);
+    let root = crate::engine::tests::kv_volume(&f.engine.services.store, "Files", false);
     let session = f.engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
     let extra_volumes = if personal {
         let volume = f.engine.services.store.create_volume("Personal files", false).unwrap().id;
@@ -83,7 +83,7 @@ fn claim_automatic_config(
     use crate::store::{BuildSelector, SessionCreation};
     let store = &f.engine.services.store;
     let initializers = VolumeInitializers::from_json(include_bytes!(
-        "../../../../../guests/todo/playbit-volumes.json"
+        "../../../../../guests/scorekeeper/playbit-volumes.json"
     ))
     .unwrap();
     let package = crate::package::signature::testing::signed(
@@ -383,13 +383,9 @@ fn automatic_shared_changes_advance_process_event_data_revision() {
     };
     assert!(initialized.data_revision > first.data_revision);
     let owner = crate::store::Access::owner(store.account().id);
-    let entry = store.resolve_entry(&owner, shared, "data").unwrap();
+    let entry = store.resolve_entry(&owner, shared, "scores").unwrap();
     store
-        .create_object(
-            &owner,
-            EntryAddress { volume: shared, entry: entry.id },
-            Id::from_bytes([1; 16]),
-        )
+        .kv_put(&owner, EntryAddress { volume: shared, entry: entry.id }, b"key", b"changed")
         .unwrap();
     for _ in 0..8 {
         f.turn();
@@ -447,7 +443,7 @@ fn automatic_shared_changes_advance_process_event_data_revision() {
     assert_ne!(selected.revision, backing.revision);
 }
 
-fn exchange(
+pub(super) fn exchange(
     f: &mut Fixture,
     context: Context,
     sequence: &mut u64,
@@ -467,7 +463,7 @@ fn host_root(f: &mut Fixture, context: Context, sequence: &mut u64) -> HostResul
     let mount = f.engine.session_instances.descriptor(context.instance).unwrap().host_mounts[0].id;
     exchange(f, context, sequence, file_service::Request::HostRoot { mount })
 }
-fn call(
+pub(super) fn call(
     f: &mut Fixture,
     context: Context,
     sequence: &mut u64,
@@ -476,7 +472,7 @@ fn call(
 ) -> HostResult<Output> {
     exchange(f, context, sequence, file_service::Request::Operation(Call { file, action }))
 }
-fn file(output: Output) -> u64 {
+pub(super) fn file(output: Output) -> u64 {
     let Output::File { handle } = output else { panic!("file handle") };
     handle
 }
@@ -1008,59 +1004,20 @@ fn coalesced_personal_withdrawal_regrant_never_reauthorizes_old_file_roots() {
         // the additional per-volume check, even when a dependency changed.
         assert_eq!(checks(&f), before + 1);
     }
-    // Object payload updates in any dependency do not alter its binding
-    // authority. Database creation above/below still changes the index.
-    use crate::store::{
-        object_contract::{FieldDeclaration, Schema, TypeDeclaration, Value, ValueType},
-        volume_index::{EntryAddress, EntryKind},
-    };
-    use std::collections::BTreeMap;
-    let type_id = Id::from_bytes([1; 16]);
-    let field_id = Id::from_bytes([2; 16]);
-    let schema = Schema {
-        types: BTreeMap::from([(
-            type_id,
-            TypeDeclaration {
-                name: "Note".into(),
-                deprecated: false,
-                fields: BTreeMap::from([(
-                    field_id,
-                    FieldDeclaration {
-                        name: "Text".into(),
-                        value_type: ValueType::Text,
-                        repeated: false,
-                        deprecated: false,
-                    },
-                )]),
-            },
-        )]),
-    };
+    // KV writes change content without changing binding authority.
+    use crate::store::volume_index::{EntryAddress, EntryKind};
     for volume in [binding.root, personal] {
         let entry = f
             .engine
             .services
             .store
-            .create_database(
-                &access,
-                volume,
-                "objects",
-                EntryKind::ObjectDb { schema: schema.clone() },
-            )
+            .create_database(&access, volume, "values", EntryKind::KvDb {})
             .unwrap();
         let address = EntryAddress { volume, entry: entry.id };
-        let object = f.engine.services.store.create_object(&access, address, type_id).unwrap();
+        f.engine.services.store.kv_put(&access, address, b"key", b"initial").unwrap();
         f.engine.maintain_files().unwrap();
         let before = checks(&f);
-        f.engine
-            .services
-            .store
-            .edit_fields(
-                &access,
-                address,
-                object.object_id,
-                &BTreeMap::from([(field_id, Some(vec![Value::Text("Changed".into())]))]),
-            )
-            .unwrap();
+        f.engine.services.store.kv_put(&access, address, b"key", b"changed").unwrap();
         f.engine.maintain_files().unwrap();
         assert_eq!(checks(&f), before);
     }

@@ -63,8 +63,9 @@ fuzz_target!(|data: &[u8]| {
         }
         2 => construct_bundle(data),
         4 => {
-            let manifest = Manifest::from_source(include_str!("../../../guests/todo/playbit.toml"))
-                .expect("fixture manifest");
+            let manifest =
+                Manifest::from_source(include_str!("../../tests/fixtures/trace-app/playbit.toml"))
+                    .expect("fixture manifest");
             let _ = playbit::package::metadata::check_wasm(&manifest, data);
             let package = Package::new(
                 "test".into(),

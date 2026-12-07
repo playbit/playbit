@@ -171,8 +171,6 @@ fn retained_bytes(request: &Request) -> Option<usize> {
         | Request::CreateDatabaseIn { name, kind, .. } => {
             match kind.as_ref() {
                 crate::store::volume_index::EntryKind::KvDb {} => {}
-                crate::store::volume_index::EntryKind::ObjectDb { schema }
-                    if schema.types.is_empty() => {}
                 _ => return None,
             }
             name.capacity()
@@ -182,10 +180,6 @@ fn retained_bytes(request: &Request) -> Option<usize> {
         Request::EntryPermissions { permissions, retained_permissions, .. } => {
             permissions_heap(permissions)?
                 .checked_add(retained_permissions.as_ref().map_or(Some(0), acl_heap)?)?
-        }
-        Request::Schema { schema, .. } => schema_heap(schema)?,
-        Request::CreateObject { fields, .. } | Request::EditObject { fields, .. } => {
-            fields_heap(fields)?
         }
         Request::SelectPersonalVolumes { session, grants } => session.capacity().checked_add(
             grants
@@ -210,7 +204,8 @@ fn retained_bytes(request: &Request) -> Option<usize> {
         | Request::RetryAccountKeyBackup
         | Request::PrepareSignIn
         | Request::Status
-        | Request::DeleteVolume { .. }
+        | Request::TrashVolume { .. }
+        | Request::RestoreVolume { .. }
         | Request::DecideVolumeInvitation { .. }
         | Request::DuplicateVolume { .. }
         | Request::DuplicateEntry { .. }
@@ -220,9 +215,6 @@ fn retained_bytes(request: &Request) -> Option<usize> {
         | Request::EntryDetails { .. }
         | Request::EntryRevisions { .. }
         | Request::RejectedEntries { .. }
-        | Request::Objects { .. }
-        | Request::ReadObject { .. }
-        | Request::RemoveObject { .. }
         | Request::RemoveEntry { .. }
         | Request::StartSync
         | Request::WorkOffline { .. }
@@ -250,46 +242,6 @@ fn acl_heap(acl: &crate::store::object_contract::Acl) -> Option<usize> {
         bytes = bytes.checked_add(
             grant.permissions.capacity().checked_mul(std::mem::size_of::<Permission>())?,
         )?;
-    }
-    Some(bytes)
-}
-
-fn map_heap<K, V>(count: usize) -> Option<usize> {
-    let node = std::mem::size_of::<(K, V)>().checked_mul(12)?.checked_add(512)?;
-    count.checked_mul(node)
-}
-
-fn schema_heap(schema: &crate::store::object_contract::Schema) -> Option<usize> {
-    use crate::store::object_contract::{FieldDeclaration, TypeDeclaration};
-    let mut bytes = map_heap::<crate::store::Id, TypeDeclaration>(schema.types.len())?;
-    for ty in schema.types.values() {
-        bytes = bytes
-            .checked_add(ty.name.capacity())?
-            .checked_add(map_heap::<crate::store::Id, FieldDeclaration>(ty.fields.len())?)?;
-        for field in ty.fields.values() {
-            bytes = bytes.checked_add(field.name.capacity())?;
-        }
-    }
-    Some(bytes)
-}
-
-fn fields_heap(
-    fields: &std::collections::BTreeMap<
-        crate::store::Id,
-        Option<Vec<crate::store::object_contract::Value>>,
-    >,
-) -> Option<usize> {
-    use crate::store::object_contract::Value;
-    let mut bytes = map_heap::<crate::store::Id, Option<Vec<Value>>>(fields.len())?;
-    for values in fields.values().flatten() {
-        bytes = bytes.checked_add(values.capacity().checked_mul(std::mem::size_of::<Value>())?)?;
-        for value in values {
-            bytes = bytes.checked_add(match value {
-                Value::Text(value) => value.capacity(),
-                Value::Bytes(value) => value.capacity(),
-                _ => 0,
-            })?;
-        }
     }
     Some(bytes)
 }
@@ -370,6 +322,7 @@ impl RequestSender {
             Request::PayloadSize { session: self.1.map(Box::new), volume, entry },
             Some(cancelled.clone()),
             false,
+            None,
             None,
         )?;
         Ok(SizeRead { admission, cancelled, wake: self.0.send.clone() })
@@ -489,10 +442,13 @@ impl RequestSender {
         })
     }
     pub(super) fn enqueue(&self, request: Request) -> Result<u64, &'static str> {
-        self.enqueue_request(request, None, false, None)
+        self.enqueue_request(request, None, false, None, None)
+    }
+    pub(super) fn enqueue_at(&self, epoch: u64, request: Request) -> Result<u64, &'static str> {
+        self.enqueue_request(request, None, false, None, Some(epoch))
     }
     pub(super) fn join_dialog_request(&self, request: Request) -> Result<u64, &'static str> {
-        self.enqueue_request(request, None, true, None)
+        self.enqueue_request(request, None, true, None, None)
     }
     pub(super) fn remove_app(
         &self,
@@ -500,7 +456,7 @@ impl RequestSender {
         hold: Option<super::drafts::ErasureHold>,
     ) -> Result<u64, &'static str> {
         let receipt = hold.as_ref().map(|hold| hold.receipt.clone());
-        let result = self.enqueue_request(request, None, false, hold);
+        let result = self.enqueue_request(request, None, false, hold, None);
         if result.is_err()
             && let Some(receipt) = receipt
         {
@@ -514,11 +470,15 @@ impl RequestSender {
         cancelled: Option<Arc<AtomicBool>>,
         join_dialog: bool,
         draft_erasure: Option<super::drafts::ErasureHold>,
+        expected_epoch: Option<u64>,
     ) -> Result<u64, &'static str> {
         let optional_read =
             cancelled.is_some() || matches!(request, Request::GetAccountDisplayNames { .. });
         let result = (|| {
             let epoch = self.0.gate.admission()?;
+            if expected_epoch.is_some_and(|expected| epoch != expected) {
+                return Err(RETIRED);
+            }
             let bytes = retained_bytes(&request)
                 .ok_or("This operation is not supported by the app window")?;
             let mut credit = self.reserve(bytes)?;

@@ -21,47 +21,13 @@ pub(super) fn permission_refresh_required(error: &str) -> bool {
 pub(in crate::desktop) struct Failure(Target);
 enum Target {
     Lookup(Request),
-    PayloadSize {
-        volume: Id,
-        entry: Option<EntryId>,
-    },
-    VolumePermissions {
-        volume: Id,
-    },
-    Rename {
-        volume: Id,
-        entry: EntryId,
-        name: String,
-    },
-    Create {
-        volume: Id,
-        pending: creation::PendingCreate,
-        name: String,
-        parent: Option<EntryId>,
-        name_collision: bool,
-    },
-    Record {
-        database: EntryAddress,
-        kind: Kind,
-    },
+    PayloadSize { volume: Id, entry: Option<EntryId> },
+    VolumePermissions { volume: Id },
+    Rename { volume: Id, entry: EntryId, name: String },
+    Create { volume: Id, name: String, parent: Option<EntryId>, name_collision: bool },
     File(files::Pending),
-    History {
-        address: EntryAddress,
-        after: Option<HistoryCursor>,
-    },
-    Permissions {
-        volume: Id,
-        entry: EntryId,
-    },
-}
-
-enum Kind {
-    Create(Id),
-    Edit(Id, Vec<Id>),
-    Remove(Id),
-    Read(Id),
-    Page(Id, Option<Id>),
-    Schema,
+    History { address: EntryAddress, after: Option<HistoryCursor> },
+    Permissions { volume: Id, entry: EntryId },
 }
 
 impl Failure {
@@ -69,7 +35,7 @@ impl Failure {
         request: &Request,
         error: &(dyn std::error::Error + 'static),
     ) -> Option<Self> {
-        // These four store operations reject this exact name conflict before
+        // These store operations reject this exact name conflict before
         // committing an entry. An uncertain exchange with the same text is not
         // a rejection and must never authorize another creation attempt.
         if !error.is::<crate::engine::ipc::RejectedReply>()
@@ -114,40 +80,20 @@ impl Failure {
                 name: name.clone(),
             }));
         }
-        if let Request::CreateDatabase { volume, name, kind, .. } = request {
+        if let Request::CreateDatabase { volume, name, .. } = request {
             return Some(Self(Target::Create {
                 volume: *volume,
-                pending: creation::PendingCreate::Database(*kind.clone()),
                 name: name.clone(),
                 parent: None,
                 name_collision: false,
             }));
         }
-        if let Request::BloblogCreate { volume, name, .. } = request {
-            return Some(Self(Target::Create {
-                volume: *volume,
-                pending: creation::PendingCreate::AppendLog,
-                name: name.clone(),
-                parent: None,
-                name_collision: false,
-            }));
-        }
-        if let Request::CreateDatabaseIn { volume, parent, name, kind, .. } = request {
+        if let Request::CreateDatabaseIn { volume, parent, name, .. } = request {
             return Some(Self(Target::Create {
                 volume: *volume,
                 parent: Some(*parent),
                 name: name.clone(),
                 name_collision: false,
-                pending: creation::PendingCreate::Database(*kind.clone()),
-            }));
-        }
-        if let Request::BloblogCreateIn { volume, parent, name, .. } = request {
-            return Some(Self(Target::Create {
-                volume: *volume,
-                parent: Some(*parent),
-                name: name.clone(),
-                name_collision: false,
-                pending: creation::PendingCreate::AppendLog,
             }));
         }
         if matches!(
@@ -165,20 +111,7 @@ impl Failure {
         if let Some(file) = files::Pending::for_request(request) {
             return Some(Self(Target::File(file)));
         }
-        let (database, kind) = match request {
-            Request::CreateObject { database, type_id, .. } => (*database, Kind::Create(*type_id)),
-            Request::EditObject { database, object, fields, .. } => {
-                (*database, Kind::Edit(*object, fields.keys().copied().collect()))
-            }
-            Request::RemoveObject { database, object, .. } => (*database, Kind::Remove(*object)),
-            Request::ReadObject { database, object, .. } => (*database, Kind::Read(*object)),
-            Request::Objects { database, type_id, after, .. } => {
-                (*database, Kind::Page(*type_id, *after))
-            }
-            Request::Schema { database, .. } => (*database, Kind::Schema),
-            _ => return None,
-        };
-        Some(Self(Target::Record { database, kind }))
+        None
     }
 }
 
@@ -189,7 +122,7 @@ impl Browser {
         error: &str,
         cx: &mut Context<Self>,
     ) {
-        let (database, kind) = match failure.0 {
+        match failure.0 {
             Target::PayloadSize { volume, entry } => {
                 self.receive_payload_size(
                     volume,
@@ -197,7 +130,6 @@ impl Browser {
                     Err(error.chars().take(256).collect()),
                     cx,
                 );
-                return;
             }
             Target::VolumePermissions { volume } => {
                 if volume == self.volume.id
@@ -208,7 +140,6 @@ impl Browser {
                     self.error = error.into();
                     cx.notify();
                 }
-                return;
             }
             Target::Permissions { volume, entry } => {
                 if volume == self.volume.id
@@ -218,98 +149,38 @@ impl Browser {
                     self.error = error.into();
                     cx.notify();
                 }
-                return;
             }
             Target::Rename { volume, entry, name } => {
                 if volume == self.volume.id {
                     self.failed_rename(entry, &name, error, cx);
                 }
-                return;
             }
-            Target::Create { volume, pending, name, parent, name_collision } => {
+            Target::Create { volume, name, parent, name_collision } => {
                 if volume == self.volume.id
-                    && self.creating_entry.as_ref() == Some(&pending)
                     && self.creating_name.as_ref() == Some(&name)
                     && self.creating_parent == parent
                 {
-                    self.creating_entry = None;
                     self.creating_name = None;
                     if name_collision
                         && let Some(number) = creation::default_name_number(&name)
                         && self.can_create_entry_in(parent)
                     {
-                        self.submit_creation(parent, pending, number + 1, cx);
+                        self.submit_creation(parent, number + 1, cx);
                     } else {
                         self.error = error.into();
                     }
                     cx.notify();
                 }
-                return;
             }
-            Target::Lookup(request) => return self.failed_lookup(request, error, cx),
-            Target::File(file) => return self.failed_file(file, error, cx),
+            Target::Lookup(request) => self.failed_lookup(request, error, cx),
+            Target::File(file) => self.failed_file(file, error, cx),
             Target::History { address, after } => {
-                return self.failed_history(address, after, error, cx);
+                self.failed_history(address, after, error, cx);
             }
-            Target::Record { database, kind } => (database, kind),
-        };
-        let picker = if let Kind::Page(type_id, after) = &kind {
-            self.picker_failed(&Request::Objects {
-                session: None,
-                database,
-                type_id: *type_id,
-                after: *after,
-                limit: 64,
-            })
-        } else {
-            false
-        };
-        if database.volume != self.volume.id || Some(database.entry) != self.selected {
-            if picker {
-                self.error = error.into();
-                cx.notify();
-            }
-            return;
         }
-        match kind {
-            Kind::Create(type_id) if self.records.type_id == Some(type_id) => {
-                self.records.creating = false;
-            }
-            Kind::Edit(object, fields) if self.records.selected == Some(object) => {
-                for field in fields {
-                    if let Some(draft) = self.records.drafts.get_mut(&field) {
-                        draft.submitted = None;
-                    }
-                    if let Some(editor) = &mut self.records.values
-                        && editor.field == field
-                    {
-                        editor.submitted = None;
-                    }
-                }
-            }
-            Kind::Remove(object) if self.records.selected == Some(object) => {}
-            Kind::Read(object) if self.records.selected == Some(object) => {
-                // Every failed content read drops its previous result. Fetch
-                // current metadata before requesting that content again.
-                self.retire_record_selection(cx);
-                self.refresh();
-            }
-            Kind::Page(type_id, after)
-                if self.records.type_id == Some(type_id) && self.records.after == after =>
-            {
-                self.records.page = None;
-            }
-            Kind::Schema => {}
-            _ => return,
-        }
-        if !self.retired_kv_draft_pending() && !self.retired_record_draft_pending() {
-            self.error = error.into();
-        }
-        self.settle_detail_loading();
-        cx.notify();
     }
     fn failed_lookup(&mut self, request: Request, error: &str, cx: &mut Context<Self>) {
-        let mut matched = self.picker_failed(&request);
+        let mut matched = false;
         let refreshing = permission_refresh_required(error);
         let mut read_waiting = false;
         match request {
@@ -330,10 +201,9 @@ impl Browser {
                 if volume == self.volume.id && Some(entry) == self.selected =>
             {
                 self.clear_blob_preview(cx);
-                self.retire_record_selection(cx);
+                self.clear_docdb(cx);
                 self.retire_kv_selection(cx);
                 self.details = None;
-                self.open_target = None;
                 self.permission_refresh.entry = refreshing;
                 read_waiting = refreshing;
                 matched = true;
@@ -341,10 +211,7 @@ impl Browser {
             _ => {}
         }
         if matched {
-            if !read_waiting
-                && !self.retired_kv_draft_pending()
-                && !self.retired_record_draft_pending()
-            {
+            if !read_waiting && !self.retired_kv_draft_pending() {
                 self.error = error.into();
             }
             self.settle_detail_loading();

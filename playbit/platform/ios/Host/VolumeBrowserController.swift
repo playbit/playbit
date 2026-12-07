@@ -5,15 +5,6 @@ protocol DatabaseDraft {
 }
 
 enum DatabaseBrowser {
-    private static let nameLocale = Locale(identifier: "und")
-
-    // Foundation's root-locale ICU collation implements UCA for display names.
-    static func namedSchemaOrder(_ a: (key: String, value: [String: Any]),
-                                 _ b: (key: String, value: [String: Any])) -> Bool {
-        let order = (a.value["name"] as? String ?? a.key).compare(
-            b.value["name"] as? String ?? b.key, locale: nameLocale)
-        return order == .orderedSame ? a.key < b.key : order == .orderedAscending
-    }
 
     static func call(_ value: [String: Any], completion: @escaping (Result<[String: Any], Error>) -> Void) {
         do {
@@ -221,9 +212,7 @@ final class DatabaseController: DatabaseTableController {
     var opened: ((String, String, String, String?) -> Void)?
     private let reference: String
     private var address: [String: String] = [:]
-    private var types: [(String, [String: Any])] = []
     private var keys: [[String: Any]] = []
-    private var isKeyValue = false
     private var writable = false
     private var nextPage: [UInt8]?
     private var after: [UInt8]?
@@ -246,7 +235,7 @@ final class DatabaseController: DatabaseTableController {
                 guard let volume = value["volume"] as? [String: Any], let volumeID = volume["id"] as? String,
                       let details = value["details"] as? [String: Any],
                       let entry = details["entry"] as? [String: Any], let id = entry["id"] as? String,
-                      let info = entry["info"] as? [String: Any], let kind = info["kind"] as? [String: Any] else {
+                      let info = entry["info"] as? [String: Any], let kind = info["kind"] as? [String: Any], kind["type"] as? String == "kv_db" else {
                     self.busy = false
                     self.alert("The database response could not be read.")
                     return
@@ -261,26 +250,19 @@ final class DatabaseController: DatabaseTableController {
                 self.writable = details["writable"] as? Bool ?? false
                 self.navigationItem.prompt = self.writable ? nil : "Read only"
                 if info["protocol"] as? String == "blob_log" {
-                    self.isKeyValue = false; self.keys = []; self.types = []
+                    self.keys = []
+                    self.nextPage = nil
+                    self.after = nil
                     self.message.text = "Append log editing is not available in this browser."
                     self.navigationItem.rightBarButtonItem = nil
                     self.busy = false
                     self.tableView.reloadData()
                     return
                 }
-                self.isKeyValue = kind["type"] as? String == "kv_db"
-                if self.isKeyValue { self.loadKeys() }
-                else {
-                    let schema = kind["schema"] as? [String: Any] ?? [:]
-                    let types = schema["types"] as? [String: [String: Any]] ?? [:]
-                    self.types = types.sorted(by: DatabaseBrowser.namedSchemaOrder)
-                    self.message.text = self.types.isEmpty ? "No record types" : nil
-                    self.busy = false
-                    self.tableView.reloadData()
-                }
-                self.navigationItem.rightBarButtonItem = self.isKeyValue && self.writable
+                self.loadKeys()
+                self.navigationItem.rightBarButtonItem = self.writable
                     ? UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(self.addKey)) : nil
-            case .failure(let error): self.busy = false; self.keys = []; self.types = []; self.show(error)
+            case .failure(let error): self.busy = false; self.keys = []; self.nextPage = nil; self.after = nil; self.show(error)
             }
         }
     }
@@ -304,10 +286,9 @@ final class DatabaseController: DatabaseTableController {
         }
     }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        isKeyValue ? keys.count + (nextPage == nil ? 0 : 1) + (after == nil ? 0 : 1) : types.count
+        keys.count + (nextPage == nil ? 0 : 1) + (after == nil ? 0 : 1)
     }
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
-        if !isKeyValue { return cell(types[path.row].1["name"] as? String ?? types[path.row].0) }
         guard path.row < keys.count else { return cell(path.row == keys.count && nextPage != nil ? "Next page" : "First page", disclosure: false) }
         let key = keys[path.row]["bytes"] as? [UInt8] ?? []
         return cell(String(bytes: key, encoding: .utf8) ?? DatabaseBrowser.hex(key), detail: "\(keys[path.row]["len_bytes"] ?? 0) bytes")
@@ -315,10 +296,7 @@ final class DatabaseController: DatabaseTableController {
     override func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) {
         tableView.deselectRow(at: path, animated: true)
         guard !busy else { return }
-        if !isKeyValue {
-            let type = types[path.row]
-            navigationController?.pushViewController(DatabaseRecordsController(address: address, type: type.0, declaration: type.1, writable: writable), animated: true)
-        } else if path.row >= keys.count {
+        if path.row >= keys.count {
             after = path.row == keys.count && nextPage != nil ? nextPage : nil
             loadKeys()
         } else if let key = keys[path.row]["bytes"] as? [UInt8] {

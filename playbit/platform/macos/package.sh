@@ -156,9 +156,6 @@ install_channel_examples little-list PlaybitLittleListTemplateSHA256 guests/litt
     git --git-dir="$pb_apps_cache" show "$pb_apps_commit:football/icon.png" > "$pb_apps_src/icon.png"
     install_channel_examples football PlaybitFootballTemplateSHA256 "$pb_apps_src/icon.png"
 )
-(cd guests/todo && "$pb_packager" build --release --sdk=system --template)
-mkdir -p "$app/Contents/Resources/examples/todo"
-cp target/release/TODO.pbapp "$app/Contents/Resources/examples/todo/todo.pbapp"
 
 # Guest installation patches the template and re-signs it with its runtime
 # constraint. The distribution template itself needs no guest entitlements.

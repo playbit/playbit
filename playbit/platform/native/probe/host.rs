@@ -340,12 +340,6 @@ fn native_input_to_validated_scene_timing() {
     assert_eq!(probe.destroyed, 1);
 }
 
-mod data_host;
-
 mod environment;
 
 mod files;
-
-mod pending;
-
-mod authenticated;

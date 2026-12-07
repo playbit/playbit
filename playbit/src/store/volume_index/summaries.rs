@@ -66,7 +66,6 @@ impl<S: Storage> IndexSnapshot<'_, S> {
         let kind = match record.kind {
             EntryKind::Directory {} => EntryType::Directory,
             EntryKind::KvDb {} => EntryType::KvDb,
-            EntryKind::ObjectDb { .. } => EntryType::ObjectDb,
             EntryKind::Blob { .. } => EntryType::Blob,
         };
         Ok(EntrySummary {

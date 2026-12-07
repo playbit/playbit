@@ -225,6 +225,30 @@ fn invalid_consent_or_open_store_cannot_delete_data() {
 }
 
 #[test]
+fn first_registration_with_the_local_account_id_fences_trash_before_key_setup() {
+    let directory = tempfile::tempdir().expect("profile");
+    let store = LocalStore::open(directory.path()).expect("store");
+    let volume = store.create_volume("Before enrollment", false).expect("volume");
+    let account = store.account().id;
+    let (config, _, gate) = crate::network::ap::testing::held_registration_server(
+        crate::network::ap::testing::IssuedCredentials {
+            auth_token: account.as_bytes().iter().copied().chain([0; 56]).collect(),
+            instance_id: Id::from_bytes([3; 16]).to_string().into_bytes(),
+            ca_certificate: vec![1],
+            instance_certificate: vec![2],
+        },
+    );
+    gate.open();
+    let completion = crate::engine::completion::Completion::host(|| {});
+    let mut remote = crate::engine::remote::Remote::open(directory.path(), completion.wake.clone())
+        .expect("remote");
+    remote.set_test_transport(config);
+    remote.request_code(&store, "first@example.test").expect("request code");
+    assert_eq!(remote.finish_code(&store, "123456").expect("issued credentials"), account);
+    assert!(store.trash_volume(volume.id).is_err());
+}
+
+#[test]
 fn email_code_authentication_requires_consent_before_local_binding() {
     // A real loopback registration exchange must quarantine B without reading A's vault.
     let directory = tempfile::tempdir().expect("profile");

@@ -6,7 +6,7 @@
 //! replicate; names, candidates and reverse names do not. Repair cannot mutate
 //! the source namespace or confer authority.
 use crate::store::catalog::record::{self, decode, encode};
-use crate::store::object_contract::{Acl, EntryAcl, Permission, Principal, Schema};
+use crate::store::object_contract::{Acl, EntryAcl, Permission, Principal};
 use crate::store::{DataActor, EntryId, Error, Id, Result, Volume};
 use kvdb::sync::{Delta, EntState, Resolution};
 use kvdb::{LocalIndexes, ReadTxn, Resolver, Storage, WriteTxn};
@@ -29,9 +29,9 @@ pub(crate) use projection::NamespaceCache;
 pub(crate) use publication::blob_versions as published_blob_versions;
 #[cfg(feature = "connected-engine")]
 pub(crate) use publication::changes_permissions;
+pub(crate) mod legacy_schema;
 mod reconciliation;
 mod recovery;
-mod schema;
 mod summaries;
 use crate::store::MetadataPolicy;
 pub use headers::{EntryHeader, HeaderPage};
@@ -139,7 +139,6 @@ pub(crate) fn with_sync_delta_bounded<T>(
 pub enum EntryKind {
     Directory {},
     KvDb {},
-    ObjectDb { schema: Schema },
     Blob { len_bytes: u64, digest: [u8; 32], encrypted_key: [u8; 32], published_at_micros: i64 },
 }
 
@@ -265,12 +264,14 @@ pub struct EntryDetails {
     pub created_clock: u64,
     pub default_permissions: Acl,
     pub backing_ready: bool,
-    pub schema_pending: bool,
     pub readable: bool,
     pub retained_readable: bool,
     pub recoverable: bool,
     pub writable: bool,
     pub appendable: bool,
+    /// Historical object backing whose raw KV values may be inspected but not edited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kv_read_only: bool,
     pub manage_permissions: bool,
 }
 
@@ -302,12 +303,22 @@ pub struct EntryRevision {
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(feature = "app-host", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub enum EntryChange {
-    Created { info: Box<EntryInfo> },
-    Name { name: String },
-    Move { parent: Option<EntryId>, name: Option<String> },
+    Created {
+        info: Box<EntryInfo>,
+    },
+    Name {
+        name: String,
+    },
+    Move {
+        parent: Option<EntryId>,
+        name: Option<String>,
+    },
     Delete {},
-    Content { kind: EntryKind },
-    Schema { declaration: Schema },
+    Content {
+        kind: EntryKind,
+    },
+    /// A read-only history marker for a retired object database declaration.
+    LegacySchema {},
 }
 
 /// Cross-volume references carry both identities. Rename never changes either.
@@ -356,12 +367,8 @@ impl EntryInfo {
         }
         match (&self.kind, self.protocol) {
             (EntryKind::KvDb {}, Some(_))
-            | (EntryKind::ObjectDb { .. }, Some(DatabaseProtocol::Kvdb))
             | (EntryKind::Blob { .. } | EntryKind::Directory {}, None) => {}
             _ => return Err(Error::InvalidInput("entry kind and database protocol disagree")),
-        }
-        if let EntryKind::ObjectDb { schema } = &self.kind {
-            schema.validate()?;
         }
         Ok(())
     }
@@ -376,6 +383,17 @@ impl EntryInfo {
     }
 }
 
+pub(crate) const LEGACY_DATABASE_TAG: u16 = 3;
+const BLOB_TAG: u16 = 4;
+
+// Keep the original wire tag for authenticating revisions against their birth.
+fn stored_kind(bytes: &[u8]) -> Result<(u16, record::View<'_>)> {
+    record::View::record(bytes)?
+        .fields(record::Mode::Write, &[1, 2, 3, 4, 5, 6, 7])?
+        .get(6)?
+        .variant()
+}
+
 fn info(bytes: &[u8]) -> Result<EntryInfo> {
     if bytes.len() > MAX_ENTRY_RECORD_BYTES {
         return Err(Error::LimitExceeded);
@@ -385,11 +403,16 @@ fn info(bytes: &[u8]) -> Result<EntryInfo> {
     crate::store::catalog::preflight_index_record(bytes)?;
     let record: EntryInfo = decode(bytes)?;
     record.validate()?;
+    if record.protocol == Some(DatabaseProtocol::BlobLog)
+        && stored_kind(bytes)?.0 == LEGACY_DATABASE_TAG
+    {
+        return Err(Error::InvalidInput("legacy database requires the KV protocol"));
+    }
     Ok(record)
 }
 
 impl EntryRevision {
-    fn canonical(&self) -> Result<Vec<u8>> {
+    fn validate(&self) -> Result<()> {
         namespace::validate_context(&self.observed)?;
         self.origin.validate()?;
         if self.origin_clock == 0 {
@@ -404,16 +427,19 @@ impl EntryRevision {
                     namespace::component(name)?;
                 }
             }
-            EntryChange::Schema { declaration } => declaration.validate()?,
+            EntryChange::LegacySchema {} => {}
             EntryChange::Content { kind: EntryKind::Blob { .. } } => {}
-            EntryChange::Content {
-                kind: EntryKind::KvDb {} | EntryKind::ObjectDb { .. } | EntryKind::Directory {},
-            } => {
+            EntryChange::Content { kind: EntryKind::KvDb {} | EntryKind::Directory {} } => {
                 return Err(Error::InvalidInput(
                     "database content metadata is not a blob register",
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn canonical(&self) -> Result<Vec<u8>> {
+        self.validate()?;
         let bytes = encode(self)?;
         if bytes.len() > MAX_ENTRY_RECORD_BYTES {
             return Err(Error::LimitExceeded);
@@ -428,7 +454,7 @@ fn revision(bytes: &[u8]) -> Result<EntryRevision> {
     }
     crate::store::catalog::preflight_index_record(bytes)?;
     let record: EntryRevision = decode(bytes)?;
-    record.canonical()?;
+    record.validate()?;
     Ok(record)
 }
 
@@ -442,7 +468,7 @@ fn creation_digest(id: EntryId, clock: kvdb::Clock, bytes: &[u8]) -> [u8; 32] {
 }
 
 fn validate_dependency(
-    declared_kind: std::mem::Discriminant<EntryKind>,
+    declared_kind: u16,
     created_revision: EntryId,
     creation: [u8; 32],
     clock: kvdb::Clock,
@@ -454,14 +480,10 @@ fn validate_dependency(
     {
         return Err(Error::AccessDenied("entry update does not follow its creation"));
     }
-    if let EntryChange::Content { kind } = &update.change
-        && std::mem::discriminant(kind) != declared_kind
-    {
+    if matches!(update.change, EntryChange::Content { .. }) && declared_kind != BLOB_TAG {
         return Err(Error::AccessDenied("entry kind and database protocol are immutable"));
     }
-    if matches!(update.change, EntryChange::Schema { .. })
-        && declared_kind
-            != std::mem::discriminant(&EntryKind::ObjectDb { schema: Schema::default() })
+    if matches!(update.change, EntryChange::LegacySchema {}) && declared_kind != LEGACY_DATABASE_TAG
     {
         return Err(Error::AccessDenied("schema history requires an object database"));
     }
@@ -503,7 +525,7 @@ fn assemble(
     if let Some((origin, bytes)) = name {
         let update = revision(bytes)?;
         validate_dependency(
-            std::mem::discriminant(&record.kind),
+            stored_kind(declaration.1)?.0,
             record.created_revision,
             creation,
             clock,
@@ -522,7 +544,7 @@ fn assemble(
     if let Some((origin, bytes)) = content {
         let update = revision(bytes)?;
         validate_dependency(
-            std::mem::discriminant(&record.kind),
+            stored_kind(declaration.1)?.0,
             record.created_revision,
             creation,
             clock,
@@ -684,8 +706,8 @@ fn id_bytes(bytes: &[u8]) -> Result<EntryId> {
 /// Only source keys are accepted from replication. In particular, a peer
 /// cannot install a name mapping even if it can write volume entries.
 pub fn source_entry_id(key: &[u8]) -> Result<EntryId> {
-    if schema::is_key(key) {
-        return schema::key_entry(key);
+    if legacy_schema::is_key(key) {
+        return legacy_schema::key_entry(key);
     }
     if key.len() == 16 && key[0] == ENTRY_ID_BYTE {
         return id_bytes(&key[1..]);
@@ -745,8 +767,8 @@ pub fn validate_source(delta: &Delta<'_>) -> Result<EntryId> {
 // All source-key, immutability and clock checks remain shared with replication.
 fn validate_source_record(delta: &Delta<'_>) -> Result<(EntryId, Option<EntryRevision>)> {
     let id = source_entry_id(delta.key)?;
-    if schema::is_key(delta.key) {
-        schema::validate_delta(delta)?;
+    if legacy_schema::is_key(delta.key) {
+        legacy_schema::validate_delta(delta)?;
         return Ok((id, None));
     }
     let EntState::Present { value, clock } = delta.remote else {
@@ -783,8 +805,8 @@ fn validate_source_record(delta: &Delta<'_>) -> Result<(EntryId, Option<EntryRev
 }
 
 fn validate_value(key: &[u8], value: &[u8]) -> Result<Option<EntryRevision>> {
-    if schema::is_key(key) {
-        return schema::validate_value(key, value).map(|()| None);
+    if legacy_schema::is_key(key) {
+        return legacy_schema::validate_value(key, value).map(|()| None);
     }
     match key[0] {
         ENTRY_ID_BYTE => {
@@ -803,7 +825,7 @@ fn validate_value(key: &[u8], value: &[u8]) -> Result<Option<EntryRevision>> {
                     | EntryChange::Move { .. }
                     | EntryChange::Delete {}
                     | EntryChange::Content { .. }
-                    | EntryChange::Schema { .. },
+                    | EntryChange::LegacySchema {},
                 ) if remote.revision.as_bytes() == &key[17..] => {}
                 _ => return Err(Error::InvalidInput("entry revision purpose disagrees with key")),
             }
@@ -884,7 +906,7 @@ pub struct IndexSnapshot<'db, S: Storage> {
 /// One declaration retained only for the duration of a bounded history page.
 struct RevisionDeclaration {
     initial: Option<EntryRevision>,
-    kind: std::mem::Discriminant<EntryKind>,
+    kind: u16,
     revision: EntryId,
     digest: [u8; 32],
     clock: kvdb::Clock,
@@ -896,7 +918,7 @@ impl RevisionDeclaration {
     fn new(id: EntryId, clock: kvdb::Clock, bytes: &[u8], after: Option<EntryId>) -> Result<Self> {
         let info = info(bytes)?;
         let revision = info.created_revision;
-        let kind = std::mem::discriminant(&info.kind);
+        let kind = stored_kind(bytes)?.0;
         let digest = creation_digest(id, clock, bytes);
         let charge = crate::store::catalog::index_record_charge(bytes)?;
         let initial = if after.is_none_or(|after| revision > after) {
@@ -1091,15 +1113,6 @@ impl<'db, S: Storage> IndexSnapshot<'db, S> {
             .ok_or(Error::NotFound("entry"))
     }
 
-    pub fn schema_pending(&self, id: EntryId) -> Result<bool> {
-        let (clock, bytes) =
-            self.tx.get_with_clock(&entry_key(id))?.ok_or(Error::NotFound("entry"))?;
-        if !matches!(info(&bytes)?.kind, EntryKind::ObjectDb { .. }) {
-            return Ok(false);
-        }
-        Ok(schema::read(&self.tx, id, (clock, &bytes))?.2 != 0)
-    }
-
     pub fn backing_ready(&self, id: EntryId) -> Result<bool> {
         if self.backing_quarantined(id)? {
             return Ok(false);
@@ -1246,7 +1259,7 @@ impl<'db, S: Storage> IndexSnapshot<'db, S> {
         self.authorize_acl(volume, defaults, principal, id, Permission::Write)
     }
 
-    fn authorize_acl(
+    pub(crate) fn authorize_acl(
         &self,
         volume: &Volume,
         defaults: &Acl,
@@ -1393,7 +1406,7 @@ impl<'db, S: Storage> IndexSnapshot<'db, S> {
         {
             let initial = info(&declaration)?;
             validate_dependency(
-                std::mem::discriminant(&initial.kind),
+                stored_kind(&declaration)?.0,
                 initial.created_revision,
                 creation_digest(id, clock, &declaration),
                 clock,
@@ -1532,7 +1545,7 @@ impl<'db, S: Storage> IndexSnapshot<'db, S> {
             ));
         }
         validate_dependency(
-            std::mem::discriminant(&initial.kind),
+            stored_kind(&declaration)?.0,
             initial.created_revision,
             creation,
             clock,
@@ -1618,8 +1631,17 @@ impl<'db, S: Storage> IndexSnapshot<'db, S> {
 /// Caller has already authorized and prepared backing/content. Known local
 /// name collisions fail; remote competition goes through source resolution.
 pub fn create(tx: &mut WriteTxn<'_, impl Storage>, id: EntryId, entry: &EntryInfo) -> Result<()> {
+    create_database_copy(tx, id, entry, None)
+}
+
+pub(crate) fn create_database_copy(
+    tx: &mut WriteTxn<'_, impl Storage>,
+    id: EntryId,
+    entry: &EntryInfo,
+    schema: Option<&legacy_schema::Schema>,
+) -> Result<()> {
     let view = namespace::source::cut::project(tx)?.admission.view;
-    create_in_namespace(tx, id, entry, view)
+    create_in_namespace(tx, id, entry, view, schema)
 }
 
 fn create_in_namespace(
@@ -1627,6 +1649,7 @@ fn create_in_namespace(
     id: EntryId,
     entry: &EntryInfo,
     view: namespace::View,
+    schema: Option<&legacy_schema::Schema>,
 ) -> Result<()> {
     entry.validate()?;
     let parent = projection::canonical_directory(&view, entry.namespace.parent)?;
@@ -1639,7 +1662,7 @@ fn create_in_namespace(
     }
     validate_parent(&view, id, entry)?;
     drop(view);
-    insert_birth(tx, id, entry)
+    insert_birth(tx, id, entry, schema)
 }
 
 /// Ordinary writers opened against absence keep their fresh identities even if
@@ -1655,10 +1678,15 @@ pub(crate) fn create_competing_blob(
     let view = namespace::source::cut::project(tx)?.admission.view;
     validate_parent(&view, id, entry)?;
     drop(view);
-    insert_birth(tx, id, entry)
+    insert_birth(tx, id, entry, None)
 }
 
-fn insert_birth(tx: &mut WriteTxn<'_, impl Storage>, id: EntryId, entry: &EntryInfo) -> Result<()> {
+fn insert_birth(
+    tx: &mut WriteTxn<'_, impl Storage>,
+    id: EntryId,
+    entry: &EntryInfo,
+    schema: Option<&legacy_schema::Schema>,
+) -> Result<()> {
     let mut publication = namespace::observations::Publication::load(&tx.local_indexes())?;
     if let Some(parent) = entry.namespace.parent {
         let witness = {
@@ -1674,7 +1702,10 @@ fn insert_birth(tx: &mut WriteTxn<'_, impl Storage>, id: EntryId, entry: &EntryI
     if entry.namespace.automatic {
         path_creation::set_incarnation(tx, id, &mut entry, &publication)?;
     }
-    let bytes = entry.canonical()?;
+    let bytes = match schema {
+        Some(schema) => legacy_schema::encode_copy(&entry, schema)?,
+        None => entry.canonical()?,
+    };
     let source = namespace::source::Declaration::decode(id, tx.clock(), &bytes)?.witness();
     let event = source.id()?;
     publication.publish(source, &tx.local_indexes())?;
@@ -1706,6 +1737,16 @@ pub fn create_at_path(
     path: &str,
     entry: &EntryInfo,
 ) -> Result<()> {
+    create_copy_at_path(tx, id, path, entry, None)
+}
+
+pub(crate) fn create_copy_at_path(
+    tx: &mut WriteTxn<'_, impl Storage>,
+    id: EntryId,
+    path: &str,
+    entry: &EntryInfo,
+    schema: Option<&legacy_schema::Schema>,
+) -> Result<()> {
     validate_name(path)?;
     entry.validate()?;
     if path.rsplit('/').next() != Some(&entry.name) {
@@ -1719,7 +1760,7 @@ pub fn create_at_path(
         if components.peek().is_none() {
             let mut leaf = entry.clone();
             leaf.namespace.parent = parent;
-            return create_in_namespace(tx, id, &leaf, view);
+            return create_in_namespace(tx, id, &leaf, view, schema);
         }
         let canonical = projection::canonical_directory(&view, parent)?;
         if let Some(existing) = view
@@ -1755,6 +1796,7 @@ pub fn create_at_path(
                 protocol: None,
             },
             view,
+            None,
         )?;
         parent = Some(directory);
     }
@@ -1931,7 +1973,7 @@ fn apply_parent(
     let Some((clock, bytes)) = parent else { return Ok(None) };
     let update = revision(bytes)?;
     validate_dependency(
-        std::mem::discriminant(&entry.kind),
+        stored_kind(birth.1)?.0,
         entry.created_revision,
         creation_digest(id, birth.0, birth.1),
         birth.0,
@@ -2011,33 +2053,30 @@ fn change(
     publication.observe(birth, &tx.local_indexes())?;
     event.observed = publication.context();
     let bytes = event.canonical()?;
-    if !matches!(event.change, EntryChange::Schema { .. }) {
-        publication.publish(
-            namespace::observations::Witness {
-                entry: id,
-                revision: event.revision,
-                source_digest: *blake3::hash(&bytes).as_bytes(),
-                clock: event.origin_clock,
-                birth: false,
-                observed: event.observed.clone().into(),
-            },
-            &tx.local_indexes(),
-        )?;
-    }
+    publication.publish(
+        namespace::observations::Witness {
+            entry: id,
+            revision: event.revision,
+            source_digest: *blake3::hash(&bytes).as_bytes(),
+            clock: event.origin_clock,
+            birth: false,
+            observed: event.observed.clone().into(),
+        },
+        &tx.local_indexes(),
+    )?;
     if let EntryChange::Move { name: Some(_), .. } = &event.change {
         tx.put(&meta_key(NAME, id), &bytes)?;
     }
     let kind = match event.change {
-        EntryChange::Name { .. } => Some(NAME),
-        EntryChange::Move { .. } => Some(PARENT),
-        EntryChange::Delete {} => Some(RETIRED),
-        EntryChange::Content { .. } => Some(CONTENT),
-        EntryChange::Schema { .. } => None,
-        EntryChange::Created { .. } => unreachable!("change accepts only name or content"),
+        EntryChange::Name { .. } => NAME,
+        EntryChange::Move { .. } => PARENT,
+        EntryChange::Delete {} => RETIRED,
+        EntryChange::Content { .. } => CONTENT,
+        EntryChange::LegacySchema {} | EntryChange::Created { .. } => {
+            return Err(Error::InvalidInput("immutable entry history"));
+        }
     };
-    if let Some(kind) = kind {
-        tx.put(&meta_key(kind, id), &bytes)?;
-    }
+    tx.put(&meta_key(kind, id), &bytes)?;
     tx.put(&revision_key(id, revision_id), &bytes)?;
     publication.write(&mut tx.local_indexes())?;
     repair(&mut tx.local_indexes(), &[id])?;
@@ -2121,29 +2160,13 @@ fn change_event(
         change,
     };
     validate_dependency(
-        std::mem::discriminant(&initial.kind),
+        stored_kind(&declaration)?.0,
         initial.created_revision,
         event.creation,
         clock,
         &event,
     )?;
     Ok((event, birth))
-}
-
-/// Schema identity/deprecation facts and their retained operation history.
-/// The caller authorizes against a pinned pre-merge entry policy.
-pub fn establish_schema(
-    tx: &mut WriteTxn<'_, impl Storage>,
-    id: EntryId,
-    declaration: &Schema,
-    revision: EntryId,
-    origin: &namespace::Origin,
-) -> Result<bool> {
-    if !schema::stage(tx, id, declaration)? {
-        return Ok(false);
-    }
-    change(tx, id, revision, EntryChange::Schema { declaration: declaration.clone() }, origin)?;
-    Ok(true)
 }
 
 /// Caller verified durable backing publication while holding the volume gate.
@@ -2307,6 +2330,7 @@ pub fn repair(local: &mut LocalIndexes<'_, '_, impl Storage>, ids: &[EntryId]) -
     if ids.len() > MAX_REPAIR_IDS {
         return Err(Error::LimitExceeded);
     }
+    let legacy_facts = legacy_schema::present(local)?;
     for &id in ids {
         validate_register_history(local, id)?;
         let reverse = meta_key(REVERSE_NAME, id);
@@ -2341,7 +2365,9 @@ pub fn repair(local: &mut LocalIndexes<'_, '_, impl Storage>, ids: &[EntryId]) -
                         content.as_ref().map(|(clock, value)| (*clock, &value[..])),
                         parent.as_ref().map(|(clock, value)| (*clock, &value[..])),
                     )?;
-                    schema::repair(local, id)?;
+                    if legacy_facts {
+                        legacy_schema::validate_bindings(local, id, (clock, &declaration))?;
+                    }
                     if !deleted { Some(record) } else { None }
                 }
                 None => None,

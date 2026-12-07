@@ -4,6 +4,8 @@ use crate::engine::{
     Result,
     installation::{self, Installation, ReleaseIdentity},
     launch_agent::{ServiceAction, control},
+    profile::{REOPEN_DEFAULT_PROFILE, UpdateReopen, configure_update_handoff},
+    testing_profile::CREDENTIALS_ENV,
 };
 use crate::release_channel::ReleaseChannel;
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,9 @@ use std::{
 #[cfg(test)]
 #[path = "install_tests.rs"]
 mod tests;
+
+// Each of the three paths can expand from 4096 bytes to six times that in JSON.
+const MAX_REOPEN: u64 = 80 * 1024;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -93,9 +98,15 @@ pub fn arm(
         .write(installation)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Handoff {
+    Accepted,
+    ReopenReserved,
+}
+
 /// Parent keeps its client lease until this child has acknowledged ownership.
 /// A duplicate child acknowledges the existing waiter and exits.
-pub fn handoff(installation: &Installation, reopen: bool) -> Result<()> {
+pub(super) fn handoff(installation: &Installation, reopen: bool) -> Result<Handoff> {
     let mut command = Command::new(installation.app.join("Contents/MacOS/Playbit"));
     command
         .arg("--apply-update")
@@ -103,7 +114,16 @@ pub fn handoff(installation: &Installation, reopen: bool) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    crate::engine::profile::configure_relaunch(&mut command)?;
+    let credentials = if reopen { std::env::var_os(CREDENTIALS_ENV) } else { None };
+    let selection = configure_update_handoff(&mut command, credentials.as_deref().map(Path::new))?;
+    if reopen {
+        return reserve_reopen(installation, &selection, || start_waiter(command));
+    }
+    start_waiter(command)?;
+    Ok(Handoff::Accepted)
+}
+
+fn start_waiter(mut command: Command) -> Result<()> {
     let mut child = command.spawn()?;
     let mut ready = child.stdout.take().ok_or("Updater readiness pipe is missing")?;
     wait_readable(&ready, Duration::from_secs(5))?;
@@ -112,12 +132,39 @@ pub fn handoff(installation: &Installation, reopen: bool) -> Result<()> {
     if message != *b"READY" {
         return Err("Updater could not accept the installation".into());
     }
-    if reopen {
-        let flag = installation.file("reopen")?;
-        flag.sync_all()?;
-        File::open(&installation.state)?.sync_all()?;
-    }
     Ok(())
+}
+
+fn reserve_reopen(
+    installation: &Installation,
+    selection: &UpdateReopen,
+    start_waiter: impl FnOnce() -> Result<()>,
+) -> Result<Handoff> {
+    let _operation = installation.operation()?;
+    let new_request = match installation::read(&installation.state.join("reopen"), MAX_REOPEN) {
+        Ok(bytes) => {
+            // An older client reserved reopening without recording its selection.
+            if bytes.is_empty() || serde_json::from_slice::<UpdateReopen>(&bytes)? != *selection {
+                return Ok(Handoff::ReopenReserved);
+            }
+            false
+        }
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            true
+        }
+        Err(error) => return Err(error),
+    };
+    // READY precedes the waiter's acquisition of client and operation leases.
+    // A retry also needs a live waiter, even when its reservation already exists.
+    start_waiter()?;
+    if new_request {
+        installation.write("reopen", &serde_json::to_vec(selection)?)?;
+    }
+    Ok(Handoff::Accepted)
 }
 
 pub fn requested() -> bool {
@@ -140,28 +187,43 @@ pub fn run(admitted: &mut bool) -> Result<()> {
         return Ok(());
     }
     *admitted = true;
-    let result = replace(&installation);
-    if let Err(error) = &result {
-        let message = format!("Playbit could not install the update: {error}");
-        let reopen = installation.state.join("reopen");
-        if reopen.exists() {
-            fs::remove_file(reopen)?;
+    finish(&installation)
+}
+
+#[derive(Clone, Copy)]
+enum InstallState {
+    Pending,
+    NoJournal,
+    Installed,
+}
+
+fn finish(installation: &Installation) -> Result<()> {
+    let mut state = InstallState::Pending;
+    let request = cutover(installation, &mut state);
+    let reopening = matches!(request, Ok(Some(_)));
+    let result = request.and_then(|request| {
+        if let Some(bytes) = request {
+            reopen(&installation.app, &bytes)?;
         }
-        installation
-            .write("error.txt", message.chars().take(2048).collect::<String>().as_bytes())?;
-        return result;
-    }
-    let reopen = installation.state.join("reopen");
-    if reopen.exists() {
-        fs::remove_file(&reopen)?;
-        let status = Command::new("/usr/bin/open").arg(&installation.app).status()?;
-        if !status.success() {
-            installation.write(
-                "error.txt",
-                b"The update was installed, but macOS could not reopen Playbit.",
-            )?;
-            return Err("macOS could not reopen Playbit".into());
+        Ok(())
+    });
+    if let Err(error) = result {
+        let message = match state {
+            InstallState::Installed if reopening => {
+                format!("The update was installed, but Playbit could not reopen.\n\n{error}")
+            }
+            InstallState::Installed => format!("The update was installed.\n\n{error}"),
+            InstallState::NoJournal => format!("Playbit could not reopen.\n\n{error}"),
+            InstallState::Pending => format!(
+                "The update couldn't be installed automatically.\n\n{error}\n\nDownload and install the update manually, or try Check for Updates again."
+            ),
+        };
+        if let Err(write) = installation
+            .write("error.txt", message.chars().take(2048).collect::<String>().as_bytes())
+        {
+            return Err(format!("{message}\n\nCould not save the update notice: {write}").into());
         }
+        return Err(message.into());
     }
     Ok(())
 }
@@ -169,6 +231,14 @@ pub fn run(admitted: &mut bool) -> Result<()> {
 /// Recovery always completes a successful exchange; it never launches older
 /// code against data that the new engine might already have opened.
 pub fn recover(installation: &Installation, journal: &mut Journal) -> Result<()> {
+    recover_journal(installation, journal, &mut InstallState::Pending)
+}
+
+fn recover_journal(
+    installation: &Installation,
+    journal: &mut Journal,
+    state: &mut InstallState,
+) -> Result<()> {
     let current = installation.release()?;
     if current == journal.from && journal.phase != Phase::Installed {
         return Ok(());
@@ -198,7 +268,10 @@ pub fn recover(installation: &Installation, journal: &mut Journal) -> Result<()>
         journal.phase = Phase::Installed;
         journal.write(installation)?;
     }
-    if journal.phase == Phase::Installed && journal.adjacent.is_some() {
+    // The destination matched the installed version and the Installed journal
+    // is durable. Staging cleanup and wrapper refresh can still fail.
+    *state = InstallState::Installed;
+    if journal.adjacent.is_some() {
         let temporary = journal.staging_directory(installation)?;
         if temporary.try_exists()? {
             installation::private_directory(&temporary)?;
@@ -266,11 +339,101 @@ fn wait_readable(fd: &impl std::os::fd::AsRawFd, timeout: Duration) -> Result<()
     Ok(())
 }
 
-fn replace(installation: &Installation) -> Result<()> {
+fn cutover(installation: &Installation, state: &mut InstallState) -> Result<Option<Vec<u8>>> {
     let interrupt = installation.interrupt_runs()?;
     let _exclusive = installation.exclusive()?;
     drop(interrupt);
     let _operation = installation.operation()?;
+    let replacement = replace(installation, state);
+    let reopen = installation.state.join("reopen");
+    if !reopen.try_exists()? {
+        return replacement.map(|_| None);
+    }
+    // Consume the request under the same installation leases as the exchange.
+    let request = replacement.and_then(|_| installation::read(&reopen, MAX_REOPEN));
+    fs::remove_file(reopen)?;
+    request.map(Some)
+}
+
+fn reopen(app: &Path, bytes: &[u8]) -> Result<()> {
+    let selection: Option<UpdateReopen> =
+        if bytes.is_empty() { None } else { Some(serde_json::from_slice(bytes)?) };
+    let result = reopen_command(app, selection.as_ref()).and_then(|mut command| {
+        if command.status()?.success() {
+            Ok(())
+        } else {
+            Err("macOS could not open Playbit".into())
+        }
+    });
+    match (result, selection) {
+        (Err(error), Some(selection)) => {
+            Err(format!("Profile: {}\n{error}", selection.path.display()).into())
+        }
+        (result, _) => result,
+    }
+}
+
+fn reopen_command(app: &Path, selection: Option<&UpdateReopen>) -> Result<Command> {
+    let mut command = Command::new("/usr/bin/open");
+    let Some(selection) = selection else {
+        // Released clients used an empty flag and the waiter's launch environment.
+        command.arg(app);
+        return Ok(command);
+    };
+    // Launch Services inherits open's environment. Engine admission will read
+    // the requester's private file and check it against the isolated profile.
+    if let Some(file) = &selection.testing_credentials_file {
+        if selection.channel != ReleaseChannel::Testing
+            || !selection.explicit
+            || !file.is_absolute()
+            || file.as_os_str().len() > 4096
+        {
+            return Err("Invalid Testing credential-file reference for reopening".into());
+        }
+        command.env(CREDENTIALS_ENV, file);
+    } else {
+        command.env_remove(CREDENTIALS_ENV);
+    }
+    if selection.home.as_os_str().len() > 4096
+        || !selection.home.is_dir()
+        || selection.home.canonicalize()? != selection.home
+    {
+        return Err("The selected home directory moved".into());
+    }
+    let mut home = std::ffi::OsString::from("HOME=");
+    home.push(&selection.home);
+    command
+        .args(["-n", "--env"])
+        .arg(home)
+        .arg("--env")
+        .arg(format!("PLAYBIT_CHANNEL={}", selection.channel.name()));
+    if selection.explicit {
+        if !selection.path.is_dir()
+            || crate::engine::profile::canonical_profile(&selection.path)? != selection.path
+            || crate::engine::profile::for_profile(&selection.path)? != selection.channel
+        {
+            return Err("The profile selected for reopening moved or changed channel".into());
+        }
+        let mut variable = std::ffi::OsString::from("PLAYBIT_PROFILE=");
+        variable.push(&selection.path);
+        command.arg("--env").arg(variable).arg(app);
+    } else {
+        crate::engine::profile::validate_default_reopen(
+            &selection.home,
+            &selection.path,
+            selection.channel,
+        )?;
+        command
+            .env_remove("PLAYBIT_PROFILE")
+            .arg(app)
+            .arg("--args")
+            .arg(REOPEN_DEFAULT_PROFILE)
+            .arg(&selection.path);
+    }
+    Ok(command)
+}
+
+fn replace(installation: &Installation, state: &mut InstallState) -> Result<()> {
     for profile in installation.profiles()? {
         let channel = crate::engine::profile::for_profile(&profile)?;
         if crate::engine::profile::is_default_profile(&profile, channel)?
@@ -284,9 +447,10 @@ fn replace(installation: &Installation) -> Result<()> {
     let _engines = installation.drained_engines()?;
     let Some(mut journal) = Journal::read(installation, crate::engine::profile::current().1)?
     else {
+        *state = InstallState::NoJournal;
         return Ok(());
     };
-    recover(installation, &mut journal)?;
+    recover_journal(installation, &mut journal, state)?;
     if journal.phase == Phase::Installed {
         return refresh_guest_apps(installation);
     }
@@ -311,7 +475,7 @@ fn replace(installation: &Installation) -> Result<()> {
     File::open(installation.app.parent().ok_or("Missing installation parent")?)?.sync_all()?;
     File::open(&installation.state)?.sync_all()?;
     File::open(staged.parent().ok_or("Missing update staging parent")?)?.sync_all()?;
-    recover(installation, &mut journal)?;
+    recover_journal(installation, &mut journal, state)?;
     refresh_guest_apps(installation)
 }
 
@@ -359,19 +523,22 @@ fn refresh_guest_apps(installation: &Installation) -> Result<()> {
         if !profile.exists() {
             continue;
         }
-        let status = Command::new(installation.app.join("Contents/MacOS/Playbit"))
+        let failure = match Command::new(installation.app.join("Contents/MacOS/Playbit"))
             .arg("--refresh-guest-apps")
             .arg(&profile)
             .stdin(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(format!(
-                "The update is installed, but its app wrappers could not be re-signed for {}. \
-                 Reopen Playbit to refresh them",
-                profile.display()
-            )
-            .into());
-        }
+            .status()
+        {
+            Ok(status) if status.success() => continue,
+            Ok(status) => status.to_string(),
+            Err(error) => error.to_string(),
+        };
+        return Err(format!(
+            "Playbit could not re-sign app wrappers for {} ({failure}). \
+             Reopen Playbit to refresh them.",
+            profile.display()
+        )
+        .into());
     }
     Ok(())
 }

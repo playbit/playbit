@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Init/build/bundle and execute TODO in its matching GUI owner, then reopen it.
+"""Init/build/bundle and execute Shared Note in its matching GUI owner, then reopen it.
 
 This correctness smoke uses the installed SDK, stable target-profile products
 and real GUI owners with an explicit isolated offline fixture issuer. It does
@@ -39,7 +39,7 @@ if args.native and repo in app.parents:
     app = copied
 init_kit = work / "init-kit/Playbit.app"
 subprocess.run([sys.executable, str(repo / "playbit/platform/macos/developer-resources.py"),
-                "--todo-fixture", str(app), str(init_kit)], check=True)
+                "--note-fixture", str(app), str(init_kit)], check=True)
 bin_dir = app / "Contents/MacOS"
 profile = work / "profile"
 env = dict(os.environ, PLAYBIT_PROFILE=str(profile), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
@@ -48,7 +48,7 @@ policy = ('(version 1) (allow default) (deny network-outbound (remote ip "*:*"))
 sandbox = ["/usr/bin/sandbox-exec", "-p", policy]
 probe = subprocess.run(sandbox + ["/usr/bin/python3", "-c", "import socket; socket.create_connection(('1.1.1.1',443),timeout=2)"], capture_output=True)
 assert probe.returncode != 0 and b"Operation not permitted" in probe.stderr, probe.stderr.decode()
-source = work / "todo"
+source = work / "note"
 source.mkdir()
 env["CARGO_TARGET_DIR"] = str(source / "target")
 engine = None
@@ -117,42 +117,44 @@ def close_mcp():
             call.buffer.clear()
 
 
-def objects():
-    context = call({"op":"tool-context-open", "scope":{"kind":"session", "binding":session_id}})["context"]
-    try:
-        outcome = call({"op":"syscall", "context":context, "operation":1, "mutation":0,
-            "call":{"volume":shared, "operation":{"Query":{"entry_id":database,
-                "type_id":type_id, "after":None, "limit":64,
-                "projection":[title_field, done_field]}}}})
-        assert outcome["context"] == context and outcome["operation"] == 1
-        assert outcome["mutation"] == 0
-        if outcome["status"] == -5:  # ABI Error::Unavailable; a read may be retired by a commit.
-            raise RuntimeError("Tool data operation failed: Unavailable")
-        assert outcome["status"] == 0, outcome
-        assert outcome["revision"] is not None
-        page = outcome["result"]["Page"]
-        assert page["next"] is None
-        return page["records"]
-    finally:
-        call({"op":"tool-context-close", "context":context})
+def note_bytes():
+    exported = work / "observed-note.txt"
+    request("file-read", shared, note_entry, exported, reference)
+    return exported.read_bytes()
 
-def quit_owner():
-    global known_owner, quit_attempted
-    assert known_owner is not None and not quit_attempted
-    # A fresh launch ACK can precede both claim and bootstrap. Read only the
-    # original owner until its actual committed controls are ready for Quit.
+def wait_for_note(expected):
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            if note_bytes() == expected:
+                return
+        except RuntimeError as error:
+            if "Unavailable" not in str(error):
+                raise
+        assert time.monotonic() < deadline, "accepted note edit did not commit"
+        time.sleep(.01)
+
+def wait_for_note_frame(expected=b""):
+    # The launch reply can precede the owner's first frame and its initial read.
     deadline = time.monotonic() + 15
     while True:
         try:
             frame = request("frame", known_owner[0], "--instance", known_owner[1])["Frame"]
-            controls = json.loads(subprocess.check_output([str(oracle)],
-                input=(json.dumps(dict(view=frame["scene"])) + "\n").encode()))
-            if isinstance(controls, list) and len(controls) == 2 and all(not c["disabled"] for c in controls):
-                break
+            scene = bytes(frame["scene"])
+            if (b"bytes \xc2\xb7 Shared file" in scene and expected in scene
+                    and b"Saving note" not in scene and b"Loading note" not in scene):
+                return
         except RuntimeError:
-            if time.monotonic() >= deadline: raise
-        assert time.monotonic() < deadline, "known owner has not finished bootstrap/edit"
+            if time.monotonic() >= deadline:
+                raise
+        assert time.monotonic() < deadline, "known owner did not show the saved note"
         time.sleep(.01)
+
+
+def quit_owner():
+    global known_owner, quit_attempted
+    assert known_owner is not None and not quit_attempted
+    wait_for_note_frame()
     deadline = time.monotonic() + 15
     while True:
         quit_attempted = True
@@ -206,12 +208,6 @@ def stop():
         engine = None
 
 try:
-    # Cleanup needs the decoder even if the first admitted input fails.
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "playbit",
-        "--no-default-features", "--features", "presentation", "--bin", "check-presentation"],
-        cwd=repo, check=True, timeout=180)
-    oracle = work / "check-presentation"
-    shutil.copy2(repo / "target/release/check-presentation", oracle)
     if args.native:
         sdk = request("sdk-path")["path"]
         assert Path(sdk) == bin_dir.parent / "Resources/native-sdk"
@@ -220,7 +216,7 @@ try:
     start()
     world = request("init", "--name", "Offline smoke test")["volume"]
     assert not request("volume", "list"), "source init must leave World data lazy"
-    assert sorted(path.name for path in (source / "src").iterdir()) == ["app.rs"]
+    assert sorted(path.name for path in (source / "src").iterdir()) == ["app.rs", "note.rs"]
     assert not (source / ".playbit/sdk").exists()
     assert not (source / ".playbit/native").exists()
     manifest = tomllib.loads((source / "Cargo.toml").read_text())
@@ -234,12 +230,7 @@ try:
     assert not request("volume", "list"), "source build must not allocate scope data"
     assert not request("session", "list"), "source build must not create a session"
     declaration = json.loads((source / "playbit-volumes.json").read_text())["session"]
-    database_record = next(item for item in declaration["databases"]
-                           if item["name"] == "data" and item["kind"]["type"] == "object_db")
-    database = database_record["id"]
-    type_id, type_record = next(iter(database_record["kind"]["schema"]["types"].items()))
-    title_field = next(key for key, field in type_record["fields"].items() if field["name"] == "title")
-    done_field = next(key for key, field in type_record["fields"].items() if field["name"] == "done")
+    note_entry = next(item["id"] for item in declaration["blobs"] if item["name"] == "note.txt")
     bundle = request("bundle")["bundle"]
     assert built["bundle"] == bundle
     authenticated = call({"op":"authenticate-package", "bundle":bundle})
@@ -262,62 +253,18 @@ try:
     assert opened["session"]["id"] == reference
     assert opened["session"]["resolved_build_id"] == built["build_id"]
 
-    def observed(expected_count):
-        # Read-only durable observation after a known input ACK; no input replay.
-        deadline = time.monotonic() + 15
-        while True:
-            try:
-                records = objects()
-            except RuntimeError as error:
-                # The admitted commit can retire a read before its result arrives.
-                messages = [line.partition("] pb: ")[2] for line in str(error).splitlines()
-                            if "] pb: " in line]
-                if str(error) != "Tool data operation failed: Unavailable" and messages != ["Tool data operation failed: Unavailable"]:
-                    raise
-            else:
-                if len(records) == expected_count:
-                    return records
-            assert time.monotonic() < deadline, "accepted edit did not commit"
-            time.sleep(.01)
-
-    # Wait for actual local startup before one input. Only Frame is repeated.
-    deadline = time.monotonic() + 15
-    while True:
-        frame = subprocess.run(sandbox + [str(bin_dir / "pb"), "frame", reference,
-            "--instance", known_owner[1]], env=env, cwd=source, capture_output=True, timeout=30)
-        if frame.returncode == 0 and b"TODO" in bytes(json.loads(frame.stdout)["Frame"]["scene"]):
-            break
-        assert time.monotonic() < deadline, "known GUI owner did not become ready"
-        time.sleep(.01)
-    assert len(observed(1)) == 1, "first authorized use must seed one TODO in Session scope"
-    request("input", reference, "submit", 1, "Retained offline task", "--instance", known_owner[1])
-    before = observed(2)
-    added = next(obj for obj in before if any(field["field_id"] == title_field and field["values"] == [{"Text": "Retained offline task"}] for field in obj["fields"]))
-    deadline = time.monotonic() + 15
-    while True:
-        frame = request("frame", reference, "--instance", known_owner[1])["Frame"]
-        if b"Retained offline task" in bytes(frame["scene"]): break
-        assert time.monotonic() < deadline
-        time.sleep(.01)
-    controls = json.loads(subprocess.check_output([str(oracle)],
-        input=(json.dumps(dict(view=frame["scene"])) + "\n").encode()))
-    targets = [row["id"] for row in controls if row["label"] == "Retained offline task" and not row["disabled"]]
-    assert len(targets) == 1
-    request("input", reference, "click", targets[0], "--instance", known_owner[1])
-    deadline = time.monotonic() + 15
-    while True:
-        before = observed(2)
-        added = next(obj for obj in before if obj["id"] == added["id"])
-        if any(field["field_id"] == done_field and field["values"] == [{"Boolean": True}] for field in added["fields"]): break
-        assert time.monotonic() < deadline, "accepted toggle did not commit"
-        time.sleep(.01)
+    wait_for_note_frame(b"0 bytes")
+    # Existing file reads observe the ordinary persisted backing.
+    wait_for_note(b"")
+    request("input", reference, "submit", 1, "Retained offline note", "--instance", known_owner[1])
+    wait_for_note(b"Retained offline note")
     assert call({"op":"session-reference", "session":session_id})["reference"] == reference
     invitation = call({"op":"invitation", "session":session_id})["invitation"]
     assert invitation.endswith("/s#" + reference), "Shared invitation must keep the original session capability"
     pending = request("status")["pending"]
     registrations = [op["operation"] for op in pending
                      if op["operation"]["kind"] in ("register_volume", "register_session")]
-    # TODO uses Session data. Opening logical Files roots must leave World and
+    # Shared Note uses Session data. Opening logical Files roots must leave World and
     # the private scopes lazy, without publishing unused backing volumes.
     assert sorted(op["kind"] for op in registrations) == ["register_session", "register_volume"], \
         "Shared and the retained session must each register once"
@@ -340,7 +287,8 @@ try:
     assert reopened["session"]["resolved_build_id"] == built["build_id"]
     assert reopened["instance"] != opened["instance"]
     assert call({"op":"prepare-session", "session":session_id})["session"] == session
-    assert objects() == before
+    wait_for_note(b"Retained offline note")
+    wait_for_note_frame(b"Retained offline note")
     assert call({"op":"session-reference", "session":session_id})["reference"] == reference
     assert call({"op":"invitation", "session":session_id})["invitation"] == invitation
     quit_owner()
@@ -398,7 +346,7 @@ try:
         # A changed role initializer must not package a binary with the old seed.
         root_path = source / "playbit-volumes.json"
         root_bytes = root_path.read_bytes()
-        root_path.write_bytes(root_bytes.replace(b"Try Playbit offline", b"Different seed"))
+        root_path.write_bytes(root_bytes.replace(b"note.txt", b"other.txt"))
         stale_root = subprocess.run(sandbox + [str(bin_dir / "pb"), "bundle", "--native", "--release"],
                                     cwd=source, env=native_env, capture_output=True, timeout=180)
         assert stale_root.returncode != 0 and b"initializer differs from source" in stale_root.stderr
@@ -442,11 +390,11 @@ try:
         assert hashlib.sha256(executable.read_bytes()).hexdigest() == original
         # Source edits invalidate the embedded counterpart, and a failed paired
         # Wasm compile preserves the last executable instead of retaining stale code.
-        app_source = source / "src/app.rs"
+        app_source = source / "src/note.rs"
         app_bytes = app_source.read_bytes()
-        title = b'TextStyle::Title, "TODO"'
+        title = b'TextStyle::Title, "Shared Note"'
         assert app_bytes.count(title) == 1, "expected one visible title to edit"
-        app_source.write_bytes(app_bytes.replace(title, b'TextStyle::Title, "Paired TODO"'))
+        app_source.write_bytes(app_bytes.replace(title, b'TextStyle::Title, "Paired note"'))
         result = native_build()
         assert result.returncode == 0, result.stderr.decode()
         assert Path(json.loads(result.stdout)["bundle"]) == native_app

@@ -297,7 +297,6 @@ fn event_kind(value: u32) -> Result<Option<EventKind>, Error> {
         4 => EventKind::DataChanged,
         5 => EventKind::PresenceChanged,
         6 => EventKind::UpdateAvailable,
-        7 => EventKind::ObjectCreationReady,
         8 => EventKind::FileCopyReady,
         9 => EventKind::FileSelectionReady,
         10 => EventKind::Wake,

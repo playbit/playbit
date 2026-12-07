@@ -17,6 +17,7 @@ mod preview;
 mod queries;
 mod removal;
 mod scrolling;
+pub(in crate::desktop) mod trash;
 mod view;
 pub(super) use view::Section;
 
@@ -35,6 +36,8 @@ struct Application {
 #[derive(Clone)]
 enum Target {
     Volume(Id),
+    Trash,
+    TrashedVolume(Id),
     Application(AppIdentity),
     Session(String),
     Invitation(String),
@@ -110,6 +113,9 @@ pub(super) struct State {
     sessions_scrolling: Option<Entity<crate::ui::desktop::scrollbar::Scrollbars>>,
     instances_scrolling: Option<Entity<crate::ui::desktop::scrollbar::Scrollbars>>,
     inspector_scrolling: Option<Entity<crate::ui::desktop::scrollbar::Scrollbars>>,
+    trash_page: usize,
+    trash_scrolling: Option<Entity<crate::ui::desktop::scrollbar::Scrollbars>>,
+    restore_target: Option<trash::ActionTarget>,
     controls: BTreeSet<String>,
     texts: BTreeMap<String, Entity<()>>,
     rendered_texts: BTreeSet<String>,
@@ -137,6 +143,18 @@ impl State {
 
     pub(super) fn sessions(&self) -> &[Session] {
         &self.catalog
+    }
+
+    pub(super) fn schema_app_for_volume(&self, volume: Id) -> Option<&AppIdentity> {
+        let mut apps = self
+            .catalog
+            .iter()
+            .filter(|session| {
+                session.root_volume == volume || session.shared_volume == Some(volume)
+            })
+            .map(|session| &session.app);
+        let app = apps.next()?;
+        apps.all(|candidate| candidate == app).then_some(app)
     }
 
     pub(super) fn imported_apps(&self) -> &[crate::store::ImportedApp] {
@@ -335,6 +353,12 @@ impl Shell {
         if let Some(browser) = &self.browser {
             browser.update(cx, |browser, cx| {
                 browser.set_session_shared_volumes(self.applications.sessions());
+                if !self.applications.root_open {
+                    browser.set_docdb_app(
+                        self.applications.schema_app_for_volume(browser.volume.id).cloned(),
+                        cx,
+                    );
+                }
                 cx.notify();
             });
         }

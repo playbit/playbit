@@ -48,7 +48,7 @@ process. Inspect state before retrying a mutation whose result is uncertain.
    to keep the app. Keep source outside the app bundle. Run
    `pb init path/to/app --name "App Name"`; it creates missing directories,
    including parents, and requires an empty destination. It supplies a working
-   TODO starter, a matching SDK dependency, and a development root volume.
+   Little List starter with a session-scoped task log and a matching SDK dependency.
 2. Change into the source directory. Immediately run `pb run` in a retained
    terminal/process and let it open the native GUI **before implementing the
    requested changes**. Keep this source
@@ -57,9 +57,9 @@ process. Inspect state before retrying a mutation whose result is uncertain.
    Make small usable changes. Successful builds hot-reload the same session;
    failed builds retain the working app and report errors on stderr. App logs
    also stream there. Do not start another session for each edit.
-4. Keep data in volumes, not just Wasm memory. The root initializer seeds fresh
-   roots only; editing it does not change a live database. Use the volume editor
-   or documented `pb` data operations for live schema changes.
+4. Keep persistent data in volumes. Declare shared documents under `session` in `playbit-volumes.json`.
+   For docdb apps, edit `src/schema.pbdoc-schema` in the Schema Editor or
+   regenerate Rust bindings after a source edit with `pb schema-gen src/schema.pbdoc-schema`.
 5. Exercise the requested behavior in the GUI, including persistence after
    reopening. Inspect the actual window as well as logs/build output. `pb frame`,
    `pb input`, `pb screenshot`, and `pb logs` address the known session instance;

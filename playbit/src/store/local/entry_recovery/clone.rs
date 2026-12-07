@@ -78,7 +78,7 @@ impl LocalStore {
             IndexSnapshot::new(index.begin_read()?).authorize_namespace(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), parent, Permission::Write)?,
                 parent,
                 Permission::Write,
             )?;
@@ -112,15 +112,16 @@ impl LocalStore {
         let snapshot = IndexSnapshot::new(index.begin_read()?);
         self.authorize_retained_read(access, address, &snapshot)?;
         let entry = snapshot.live_entry(address.entry)?;
-        if !matches!(entry.info.kind, EntryKind::KvDb {} | EntryKind::ObjectDb { .. }) {
+        if !matches!(entry.info.kind, EntryKind::KvDb {}) {
             return Err(Error::InvalidInput("copy source is not a database"));
         }
-        if !snapshot.backing_ready(address.entry)? || snapshot.schema_pending(address.entry)? {
+        if !snapshot.backing_ready(address.entry)? {
             return Err(Error::NotFound("database contents are unavailable"));
         }
         let kind = entry.info.kind.clone();
         let permissions = snapshot.permissions(address.entry)?;
-        Ok(Source { entry, permissions, kind, gate, epoch, archive: None })
+        let legacy_schema = copy_legacy_schema(&snapshot, &entry, false)?;
+        Ok(Source { entry, permissions, kind, legacy_schema, gate, epoch, archive: None })
     }
 
     fn cloned_database(
@@ -165,16 +166,6 @@ impl LocalStore {
             Err(error) => return Err(error),
         }
         drop(snapshot);
-        let directory = self.path.join(crate::paths::VOLUMES).join(destination.volume.to_string());
-        let path = directory.join(DatabaseId::Entry(destination.entry).file_name());
-        // An earlier attempt may have linked its backing before dying before
-        // the birth commit. No birth or receipt exists while these locks hold.
-        match fs::remove_file(path) {
-            Ok(()) => initialization::sync_directory(&directory)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io(error)),
-        }
-        prepared.publish(&directory, destination.entry)?;
         let info = EntryInfo {
             namespace: volume_index::namespace::Birth { parent, ..Default::default() },
             origin: volume_index::namespace::Origin {
@@ -189,8 +180,23 @@ impl LocalStore {
         };
         let mut tx = index.begin_write_with_delta(now_unix_secs(), MAX_REPLICA_DELTA_BYTES)?;
         write_receipt(&mut tx.local_indexes(), destination.entry, receipt)?;
-        volume_index::create(&mut tx, destination.entry, &info)?;
+        volume_index::create_database_copy(
+            &mut tx,
+            destination.entry,
+            &info,
+            source.legacy_schema.as_ref(),
+        )?;
         volume_index::mark_backing_ready(&mut tx, destination.entry)?;
+        let directory = self.path.join(crate::paths::VOLUMES).join(destination.volume.to_string());
+        let path = directory.join(DatabaseId::Entry(destination.entry).file_name());
+        // An earlier attempt may have linked its backing before the birth
+        // commit. No committed birth or receipt exists while these locks hold.
+        match fs::remove_file(path) {
+            Ok(()) => initialization::sync_directory(&directory)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
+        }
+        prepared.publish(&directory, destination.entry)?;
         let delta = tx.commit_with_delta()?;
         self.changes.publish(destination.volume, DatabaseId::Index, delta);
         IndexSnapshot::new(index.begin_read()?).live_entry(destination.entry)
@@ -202,6 +208,7 @@ fn check_expected_source(current: &Source, expected: Option<&Source>) -> Result<
         current.entry != expected.entry
             || current.permissions != expected.permissions
             || current.kind != expected.kind
+            || current.legacy_schema != expected.legacy_schema
     }) {
         return Err(Error::LocalContention("entry changed during copy preparation"));
     }

@@ -22,6 +22,7 @@ pub struct EntryHeader {
     pub kind: EntryType,
     pub protocol: Option<DatabaseProtocol>,
     pub deleted: bool,
+    legacy_object: bool,
 }
 
 pub struct HeaderPage {
@@ -30,27 +31,38 @@ pub struct HeaderPage {
 }
 
 impl EntryHeader {
-    fn from_info(id: EntryId, birth: EntryInfo, deleted: bool) -> Self {
+    pub(super) fn from_birth(
+        id: EntryId,
+        birth: EntryInfo,
+        bytes: &[u8],
+        deleted: bool,
+    ) -> Result<Self> {
         let kind = match birth.kind {
             EntryKind::Directory {} => EntryType::Directory,
             EntryKind::KvDb {} => EntryType::KvDb,
-            EntryKind::ObjectDb { .. } => EntryType::ObjectDb,
             EntryKind::Blob { .. } => EntryType::Blob,
         };
-        Self { id, kind, protocol: birth.protocol, deleted }
+        let legacy_object = kind == EntryType::KvDb && stored_kind(bytes)?.0 == LEGACY_DATABASE_TAG;
+        Ok(Self { id, kind, protocol: birth.protocol, deleted, legacy_object })
     }
     pub(super) fn policy(self) -> Result<crate::store::EntryPolicy> {
         if self.deleted {
             return Err(Error::NotFound("retired entry"));
         }
-        Ok(crate::store::EntryPolicy { id: self.id, kind: self.kind, protocol: self.protocol })
+        Ok(crate::store::EntryPolicy {
+            id: self.id,
+            kind: self.kind,
+            protocol: self.protocol,
+            legacy_object: self.legacy_object,
+        })
     }
 }
 
 impl<S: Storage> IndexSnapshot<'_, S> {
     pub fn header(&self, id: EntryId) -> Result<EntryHeader> {
-        let (birth, deleted) = current::identity(&self.tx, id)?;
-        Ok(EntryHeader::from_info(id, birth, deleted))
+        current::Identity::read(&self.tx, id)?
+            .ok_or(Error::NotFound("qualified entry"))?
+            .header(id, 0)
     }
 
     /// Detached admission and rejected-source inspection only. Raw identity
@@ -63,7 +75,7 @@ impl<S: Storage> IndexSnapshot<'_, S> {
 
     fn source_header_from_birth(&self, id: EntryId, bytes: &[u8]) -> Result<EntryHeader> {
         decoder_charge(crate::store::catalog::index_record_charge(bytes)?)?;
-        Ok(EntryHeader::from_info(id, info(bytes)?, self.tx.has(&meta_key(RETIRED, id))?))
+        EntryHeader::from_birth(id, info(bytes)?, bytes, self.tx.has(&meta_key(RETIRED, id))?)
     }
 
     /// Scan at most 64 births and decode at most 1 MiB of identity sources.
@@ -131,8 +143,8 @@ impl<S: Storage> IndexSnapshot<'_, S> {
             if bytes > remaining {
                 return Ok(None);
             }
-            let (birth, deleted) = identity.decode(id, RETAINED_BYTES)?;
-            return Ok(Some((Some(EntryHeader::from_info(id, birth, deleted)), bytes)));
+            let header = identity.header(id, RETAINED_BYTES)?;
+            return Ok(Some((Some(header), bytes)));
         }
         let reader =
             self.tx.value_reader(&entry_key(id))?.ok_or(Error::NotFound("entry source"))?;

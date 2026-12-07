@@ -19,6 +19,10 @@ pub(super) struct Wake {
 }
 
 impl Wake {
+    #[cfg(feature = "desktop")]
+    pub fn watch_owner(&self, owner: &std::os::unix::net::UnixStream) -> io::Result<()> {
+        self.change(event(owner.as_raw_fd() as usize, libc::EVFILT_READ, libc::EV_ADD, 0))
+    }
     pub fn new(interrupt: Option<RunInterrupt>) -> Result<Self> {
         // SAFETY: a successful call returns a new descriptor, owned immediately.
         let raw = unsafe { libc::kqueue() };

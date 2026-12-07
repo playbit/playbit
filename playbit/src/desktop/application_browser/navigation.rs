@@ -32,7 +32,10 @@ impl Shell {
         let row = &self.applications.columns[column][index];
         if key == "right"
             && row.selected
-            && matches!(row.target, Target::Volume(_) | Target::Scope { .. })
+            && matches!(
+                row.target,
+                Target::Volume(_) | Target::TrashedVolume(_) | Target::Scope { .. }
+            )
             && let Some(browser) = &self.browser
         {
             browser.update(cx, |browser, cx| browser.focus_entry_list(window, cx));
@@ -79,7 +82,8 @@ impl Shell {
             return;
         }
         let page = self.visible_volume_page();
-        let app = index >= page.ordinary.len() + page.invited.len();
+        let app =
+            index >= page.ordinary.len() + page.invited.len() + usize::from(self.shows_trash_row());
         let invitation_header = !page.invited.is_empty() && index >= page.ordinary.len();
         let pending_before = self.sidebar_volume_count() < 256
             && self

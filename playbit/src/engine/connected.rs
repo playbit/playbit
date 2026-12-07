@@ -101,6 +101,8 @@ pub struct Connected {
     /// and their own local commits instead of taking that receiver.
     pub services: Services,
     remote: Remote,
+    // Each native window owns its admitted session through its final input drain.
+    active_sessions: Vec<std::sync::Weak<str>>,
     network: NetworkHandles,
     stop: Stop,
     completion: Completion,
@@ -149,6 +151,7 @@ impl Connected {
         Ok(Self {
             services,
             remote,
+            active_sessions: Vec::new(),
             network,
             stop,
             completion,
@@ -436,10 +439,23 @@ impl Connected {
         self.services.store.complete_invitation(&session.id)?;
         Ok(session)
     }
+    #[cfg(all(target_os = "macos", feature = "desktop-ui", feature = "native-runtime"))]
+    pub(crate) fn retain_native_session(&mut self, id: &str) -> Arc<str> {
+        let owner: Arc<str> = Arc::from(id);
+        self.active_sessions.push(Arc::downgrade(&owner));
+        owner
+    }
+    pub(crate) fn active_session_ids(&self) -> Vec<String> {
+        self.active_sessions
+            .iter()
+            .filter_map(|owner| owner.upgrade())
+            .map(|id| id.to_string())
+            .collect()
+    }
     /// Explicit initialization or user-requested recovery, never a freshness poll.
     pub fn synchronize(&mut self) -> Result<()> {
         self.active()?;
-        let result = self.remote.sync(&self.services.store);
+        let result = self.remote.sync_with_active(&self.services.store, &self.active_session_ids());
         self.remote.sample_gauges();
         result
     }
@@ -458,6 +474,11 @@ impl Connected {
     pub fn account_initialized(&self) -> bool {
         self.remote.account_initialized()
     }
+    #[cfg(any(feature = "ios", all(target_os = "ios", feature = "file-provider")))]
+    pub(super) fn start_ios_reclamation(&self) -> super::ios_reclamation::Reclamation {
+        super::ios_reclamation::Reclamation::start(&self.services, &self.network.runtime)
+    }
+
     pub fn blob_transport(&self) -> super::blob::BlobTransport {
         self.network.blobs.clone()
     }
@@ -537,7 +558,7 @@ impl Connected {
         self.services.store.set_work_offline(enabled)?;
         self.remote.set_offline(enabled);
         if !enabled && self.remote.enrolled() {
-            self.remote.sync(&self.services.store)?;
+            self.synchronize()?;
         }
         Ok(())
     }
@@ -574,13 +595,13 @@ impl Connected {
             return Ok(true);
         }
         if self.remote.bootstrap_retry_ready(now) {
-            self.remote.sync(&self.services.store)?;
+            self.synchronize()?;
         } else if self.remote.reconnect_ready(now) {
-            self.remote.reconnect(&self.services.store)?;
+            self.remote.reconnect(&self.services.store, &self.active_session_ids())?;
         } else if self.remote.needs_gap_recovery() {
-            self.remote.recover_gaps(&self.services.store)?;
+            self.remote.recover_gaps(&self.services.store, &self.active_session_ids())?;
         } else if self.remote.needs_initialization() {
-            self.remote.initialize_volumes(&self.services.store)?;
+            self.remote.initialize_volumes(&self.services.store, &self.active_session_ids())?;
         } else {
             return Ok(false);
         }

@@ -9,8 +9,8 @@ use crate::runtime::{
 use std::sync::{Arc, Mutex};
 use wasmtime::{Instance, Store};
 struct Results {
-    starts: [usize; 3],
-    polls: [usize; 3],
+    starts: [usize; 2],
+    polls: [usize; 2],
     ready: bool,
     error: Option<HostError>,
     copy_id: [u8; 15],
@@ -19,8 +19,8 @@ struct Results {
 impl Default for Results {
     fn default() -> Self {
         Self {
-            starts: [0; 3],
-            polls: [0; 3],
+            starts: [0; 2],
+            polls: [0; 2],
             ready: false,
             error: None,
             copy_id: [10; 15],
@@ -55,61 +55,31 @@ impl PendingHost {
 impl Host for PendingHost {
     fn supported_operations(&self) -> &[Opcode] {
         &[
-            Opcode::ObjectCreateBegin,
-            Opcode::ObjectCreatePoll,
             Opcode::FileCopyBegin,
             Opcode::FileCopyPoll,
             Opcode::FileSelectBegin,
             Opcode::FileSelectPoll,
         ]
     }
-    fn begin_data(
-        &mut self,
-        _generation: u64,
-        call: std::sync::Arc<crate::runtime::host::DataCall>,
-    ) -> HostResult<u64> {
-        let crate::runtime::host::DataOperation::Create { type_id, fields, .. } = &call.operation
-        else {
-            return Err(HostError::Unsupported);
-        };
-        let volume = call.volume;
-        let ty = *type_id;
-        let _ = fields;
-
-        assert_eq!((volume, ty), ([6; 16], [8; 16]));
-        self.begin(0)
-    }
-    fn peek_data(
-        &mut self,
-        _: u64,
-    ) -> HostResult<std::sync::Arc<crate::runtime::host::DataResult>> {
-        let result: HostResult<[u8; 16]> = {
-            self.poll(0)?;
-            Ok([9; 16])
-        };
-        result.map(|id| std::sync::Arc::new(crate::runtime::host::DataResult::Created(id)))
-    }
     fn begin_file_copy(&mut self, _: u64, request: FileCopyRequest) -> HostResult<u64> {
         assert_eq!((request.source.entry_id, request.destination.entry_id), ([9; 15], [10; 15]));
-        self.begin(1)
+        self.begin(0)
     }
     fn poll_file_copy(&mut self, _: u64) -> HostResult<[u8; 15]> {
-        self.poll(1)?;
+        self.poll(0)?;
         Ok(self.0.lock().unwrap().copy_id)
     }
     fn begin_file_selection(&mut self, _: u64) -> HostResult<u64> {
-        self.begin(2)
+        self.begin(1)
     }
     fn poll_file_selection(&mut self, _: u64) -> HostResult<Option<FileSelection>> {
-        self.poll(2)?;
+        self.poll(1)?;
         Ok(self.0.lock().unwrap().selection)
     }
 }
 const MODULE: &str = r#"(module
-    (import "playbit" "pb_syscall" (func $dispatch_create (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_copy (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_select (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
-    (import "playbit" "pb_syscall" (func $dispatch_create_poll (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_copy_poll (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_select_poll (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
 
@@ -118,19 +88,12 @@ const MODULE: &str = r#"(module
         (if (result i32) (i64.lt_s (local.get $result) (i64.const 0))
             (then (i32.wrap_i64 (local.get $result)))
             (else (i64.store (local.get $output) (local.get $result)) (i32.const 0))))
-    (func $create (param i32 i32 i32) (result i32)
-        (call $save_handle (i32.wrap_i64 (i64.extend_i32_u (local.get 2))) (call $dispatch_create (i32.const 276)
-            (i64.extend_i32_u (local.get 0)) (i64.extend_i32_u (local.get 1))
-            (i64.const 0) (i64.const 0) (i64.const 40) (i64.const 0))))
     (func $copy (param i32 i32 i32) (result i32)
         (call $save_handle (i32.wrap_i64 (i64.extend_i32_u (local.get 2))) (call $dispatch_copy (i32.const 278)
             (i64.extend_i32_u (local.get 0)) (i64.extend_i32_u (local.get 1)) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
     (func $select (param i32) (result i32)
         (call $save_handle (i32.wrap_i64 (i64.extend_i32_u (local.get 0))) (call $dispatch_select (i32.const 290)
             (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
-    (func $create_poll (param i64 i32 i32) (result i32)
-        (i32.wrap_i64 (call $dispatch_create_poll (i32.const 277)
-            (i64.or (i64.shl (local.get 0) (i64.const 32)) (i64.extend_i32_u (local.get 1))) (i64.extend_i32_u (local.get 2)) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
     (func $copy_poll (param i64 i32 i32) (result i32)
         (i32.wrap_i64 (call $dispatch_copy_poll (i32.const 279)
             (i64.or (i64.shl (local.get 0) (i64.const 32)) (i64.extend_i32_u (local.get 1))) (i64.extend_i32_u (local.get 2)) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
@@ -138,10 +101,8 @@ const MODULE: &str = r#"(module
         (i32.wrap_i64 (call $dispatch_select_poll (i32.const 291)
             (i64.or (i64.shl (local.get 0) (i64.const 32)) (i64.extend_i32_u (local.get 1))) (i64.extend_i32_u (local.get 2)) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
     (memory (export "memory") 1 256)
-    (func (export "create") (param i32 i32 i32) (result i32) local.get 0 local.get 1 local.get 2 call $create)
     (func (export "copy") (param i32 i32 i32) (result i32) local.get 0 local.get 1 local.get 2 call $copy)
     (func (export "select") (param i32) (result i32) local.get 0 call $select)
-    (func (export "create_poll") (param i64 i32 i32) (result i32) local.get 0 local.get 1 local.get 2 call $create_poll)
     (func (export "copy_poll") (param i64 i32 i32) (result i32) local.get 0 local.get 1 local.get 2 call $copy_poll)
     (func (export "select_poll") (param i64 i32 i32) (result i32) local.get 0 local.get 1 local.get 2 call $select_poll))"#;
 fn fixture(
@@ -185,15 +146,8 @@ fn inputs(store: &mut Store<WasmState>, instance: &Instance) {
     data[65528..65532].copy_from_slice(&40_u32.to_le_bytes());
 }
 fn begin(store: &mut Store<WasmState>, instance: &Instance, kind: usize, output: u32) -> i32 {
-    let volume = store.data().app.volume_handle([6; 16]).unwrap();
-    let (_entry, _stale_entry) = super::tests::entry_pointers(&mut *store, instance, volume);
     match kind {
         0 => instance
-            .get_typed_func::<(u32, u32, u32), i32>(&mut *store, "create")
-            .unwrap()
-            .call(store, (_entry, 32, output))
-            .unwrap(),
-        1 => instance
             .get_typed_func::<(u32, u32, u32), i32>(&mut *store, "copy")
             .unwrap()
             .call(store, (128, 176, output))
@@ -221,10 +175,7 @@ fn poll(
     output: u32,
 ) -> i32 {
     instance
-        .get_typed_func::<(u64, u32, u32), i32>(
-            &mut *store,
-            ["create_poll", "copy_poll", "select_poll"][kind],
-        )
+        .get_typed_func::<(u64, u32, u32), i32>(&mut *store, ["copy_poll", "select_poll"][kind])
         .unwrap()
         .call(store, (handle.0, handle.1, output))
         .unwrap()
@@ -232,7 +183,7 @@ fn poll(
 #[test]
 fn pending_take_output_admission_precedes_result_consumption() {
     for &backend in backends() {
-        for kind in 0..3 {
+        for kind in 0..2 {
             let (mut store, instance, host) = fixture(backend, &wat::parse_str(MODULE).unwrap());
             inputs(&mut store, &instance);
             let memory = instance.get_memory(&mut store, "memory").unwrap();
@@ -243,10 +194,10 @@ fn pending_take_output_admission_precedes_result_consumption() {
             for output in [0, 65528] {
                 assert_eq!(poll(&mut store, &instance, kind, h, output), -3);
             }
-            if kind == 2 {
+            if kind == 1 {
                 assert_eq!(poll(&mut store, &instance, kind, h, 513), -3);
             }
-            assert_eq!(host.lock().unwrap().polls, [0; 3]);
+            assert_eq!(host.lock().unwrap().polls, [0; 2]);
             assert_eq!(memory.data(&store), before);
             assert_eq!(poll(&mut store, &instance, kind, h, 512), HostError::WouldBlock as i32);
             assert_eq!(memory.data(&store), before);
@@ -255,7 +206,7 @@ fn pending_take_output_admission_precedes_result_consumption() {
                 1
             );
             assert_eq!(
-                poll(&mut store, &instance, (kind + 1) % 3, h, 512),
+                poll(&mut store, &instance, (kind + 1) % 2, h, 512),
                 HostError::StaleHandle as i32
             );
             assert_eq!(
@@ -264,8 +215,7 @@ fn pending_take_output_admission_precedes_result_consumption() {
             );
             let epoch = u64::from(store.data().app.generation);
             match kind {
-                0 => store.data_mut().app.notify_creation(epoch, 1),
-                1 => store.data_mut().app.notify_file_copy(epoch, 1),
+                0 => store.data_mut().app.notify_file_copy(epoch, 1),
                 _ => store.data_mut().app.notify_file_selection(epoch, 1),
             }
             .unwrap();
@@ -275,9 +225,8 @@ fn pending_take_output_admission_precedes_result_consumption() {
             assert!(store.data().app.capabilities.operations().next().is_none());
             assert_eq!(store.data().app.events.len(), 1);
             let data = memory.data(&store);
-            if kind < 2 {
-                let length = if kind == 0 { 16 } else { 15 };
-                assert_eq!(&data[512..512 + length], &vec![if kind == 0 { 9 } else { 10 }; length]);
+            if kind == 0 {
+                assert_eq!(&data[512..527], &[10; 15]);
             } else {
                 assert_eq!(&data[512..520], &[40, 0, 0, 0, 40, 0, 0, 0]);
                 assert_eq!(&data[520..528], &[1, 0, 0, 0, 0, 0, 0, 0]);
@@ -285,7 +234,7 @@ fn pending_take_output_admission_precedes_result_consumption() {
                 assert_eq!(data[551], 0);
             }
             let mut before = memory.data(&store).to_vec();
-            if kind == 2 {
+            if kind == 1 {
                 before[516..520].fill(0);
             }
             assert_eq!(poll(&mut store, &instance, kind, h, 512), HostError::StaleHandle as i32);
@@ -296,7 +245,7 @@ fn pending_take_output_admission_precedes_result_consumption() {
 #[test]
 fn terminal_errors_and_cancellation_consume_once_without_partial_outputs() {
     for &backend in backends() {
-        for kind in 0..3 {
+        for kind in 0..2 {
             let (mut store, instance, host) = fixture(backend, &wat::parse_str(MODULE).unwrap());
             inputs(&mut store, &instance);
             assert_eq!(begin(&mut store, &instance, kind, 256), 0);
@@ -320,9 +269,9 @@ fn terminal_errors_and_cancellation_consume_once_without_partial_outputs() {
             r.ready = true;
             r.selection = None;
         }
-        assert_eq!(begin(&mut store, &instance, 2, 256), 0);
+        assert_eq!(begin(&mut store, &instance, 1, 256), 0);
         let h = handle(&mut store, &instance);
-        assert_eq!(poll(&mut store, &instance, 2, h, 512), 0);
+        assert_eq!(poll(&mut store, &instance, 1, h, 512), 0);
         let memory = instance.get_memory(&mut store, "memory").unwrap();
         assert_eq!(&memory.data(&store)[512..520], &[40, 0, 0, 0, 40, 0, 0, 0]);
         assert_eq!(&memory.data(&store)[520..552], &[0; 32]);
@@ -334,7 +283,7 @@ fn malformed_or_unmounted_completions_do_not_confer_authority() {
         for variant in 0..4 {
             let (mut store, instance, host) = fixture(backend, &wat::parse_str(MODULE).unwrap());
             inputs(&mut store, &instance);
-            let kind = if variant == 0 { 1 } else { 2 };
+            let kind = if variant == 0 { 0 } else { 1 };
             assert_eq!(begin(&mut store, &instance, kind, 256), 0);
             let h = handle(&mut store, &instance);
             {
@@ -361,10 +310,11 @@ fn malformed_or_unmounted_completions_do_not_confer_authority() {
 }
 #[test]
 fn accepted_mutation_receipts_survive_revocation_after_output_admission() {
-    // Both Wasm backends retain pending accepted create/copy work through grant
+    // Both Wasm backends retain pending accepted file copy work through grant
     // withdrawal, while invalid outputs never inspect or consume the result.
     for &backend in backends() {
-        for kind in 0..2 {
+        {
+            let kind = 0;
             let (mut store, instance, host) = fixture(backend, &wat::parse_str(MODULE).unwrap());
             inputs(&mut store, &instance);
             assert_eq!(begin(&mut store, &instance, kind, 256), 0);
@@ -385,14 +335,8 @@ fn accepted_mutation_receipts_survive_revocation_after_output_admission() {
             );
             host.lock().unwrap().ready = true;
             assert_eq!(poll(&mut store, &instance, kind, h, 512), 0);
-            let length = if kind == 0 { 16 } else { 15 };
-            assert_eq!(
-                &memory.data(&store)[512..512 + length],
-                &vec![if kind == 0 { 9 } else { 10 }; length]
-            );
-            if kind == 1 {
-                assert_eq!(memory.data(&store)[527], before[527]);
-            }
+            assert_eq!(&memory.data(&store)[512..527], &[10; 15]);
+            assert_eq!(memory.data(&store)[527], before[527]);
             assert_eq!(host.lock().unwrap().polls[kind], 2);
             assert!(store.data().app.capabilities.operations().next().is_none());
             assert_eq!(begin(&mut store, &instance, kind, 256), -2);
@@ -406,7 +350,7 @@ fn pending_limit_is_shared_and_reused_slots_reject_old_handles() {
         inputs(&mut store, &instance);
         let mut first = (0, 0);
         for index in 0..64 {
-            assert_eq!(begin(&mut store, &instance, index % 3, 256), 0);
+            assert_eq!(begin(&mut store, &instance, index % 2, 256), 0);
             if index == 0 {
                 first = handle(&mut store, &instance);
             }
@@ -423,41 +367,6 @@ fn pending_limit_is_shared_and_reused_slots_reject_old_handles() {
         assert_eq!(h.1, first.1);
         assert_ne!(h.0, first.0);
         assert_eq!(poll(&mut store, &instance, 0, first, 512), HostError::StaleHandle as i32);
-    }
-}
-#[test]
-#[ignore = "requires independently compiled C and Rust wasm32 consumers"]
-fn compiler_pending_records_reach_named_imports() {
-    for language in ["c", "rust"] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../target/wasm-lowering/pending-{language}.wasm"));
-        compiled_pending_guest(language, &std::fs::read(path).unwrap());
-    }
-}
-
-#[test]
-fn frozen_v1_rc2_pending_guest_runs_on_current_runtime() {
-    // Execute retained compiler output against today's runtime, without rebuilding it.
-    for (language, bytes) in super::frozen_guest_tests::PENDING {
-        compiled_pending_guest(language, bytes);
-    }
-}
-
-fn compiled_pending_guest(language: &str, bytes: &[u8]) {
-    for &backend in backends() {
-        let (mut store, instance, host) = fixture(backend, bytes);
-        host.lock().unwrap().ready = true;
-        let volume = store.data().app.volume_handle([6; 16]).unwrap();
-        let (_entry, _stale_entry) = super::tests::entry_pointers(&mut store, &instance, volume);
-        let call = instance.get_typed_func::<(u64, u32), u32>(&mut store, "probe_pending").unwrap();
-        assert_eq!(
-            call.call(&mut store, (u64::from(volume.generation), volume.slot)).unwrap(),
-            0,
-            "{backend:?} {language}"
-        );
-        assert_eq!(host.lock().unwrap().starts, [1; 3]);
-        assert_eq!(host.lock().unwrap().polls, [1; 3]);
-        assert!(store.data().app.capabilities.operations().next().is_none());
     }
 }
 
@@ -477,24 +386,24 @@ fn invalid_file_references_and_halted_instances_cannot_start_or_consume_work() {
                 }
                 let before = memory.data(&store).to_vec();
                 assert_eq!(
-                    begin(&mut store, &instance, 1, 256),
+                    begin(&mut store, &instance, 0, 256),
                     if offset == 8 { HostError::StaleHandle as i32 } else { -3 }
                 );
                 assert_eq!(memory.data(&store), before);
             }
         }
-        assert_eq!(host.lock().unwrap().starts, [0; 3]);
+        assert_eq!(host.lock().unwrap().starts, [0; 2]);
         inputs(&mut store, &instance);
         assert_eq!(begin(&mut store, &instance, 0, 256), 0);
         let h = handle(&mut store, &instance);
         store.data_mut().app.halt();
         let before = memory.data(&store).to_vec();
-        for kind in 0..3 {
+        for kind in 0..2 {
             assert_eq!(begin(&mut store, &instance, kind, 256), HostError::StaleHandle as i32);
             assert_eq!(poll(&mut store, &instance, kind, h, 512), HostError::StaleHandle as i32);
         }
         assert_eq!(memory.data(&store), before);
-        assert_eq!(host.lock().unwrap().starts, [1, 0, 0]);
-        assert_eq!(host.lock().unwrap().polls, [0; 3]);
+        assert_eq!(host.lock().unwrap().starts, [1, 0]);
+        assert_eq!(host.lock().unwrap().polls, [0; 2]);
     }
 }

@@ -177,6 +177,13 @@ async fn private_uploads_retain_each_version_and_only_retire_the_acknowledged_re
         let shared =
             store.blob_version(&access, EntryAddress { volume: hosted, entry }, None).unwrap();
         store.acknowledge_blob_version(&access, &shared).unwrap();
+        // Collecting another volume's unacknowledged copy must also preserve
+        // private receipts, including on the owner that only hydrated the bytes.
+        let trash = store.create_volume("Temporary", false).unwrap().id;
+        store.create_blob(&access, trash, "match", b"second").unwrap();
+        store.delete_volume(trash).unwrap();
+        assert!(!store.reclaim_volume_backings(trash).unwrap());
+        assert!(store.reclaim_volume_backings(trash).unwrap());
         store.evict_blobs(0).unwrap();
         assert_eq!(store.read_blob_version(&access, &first).unwrap(), b"first");
         assert_eq!(

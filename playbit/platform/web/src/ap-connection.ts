@@ -1,4 +1,5 @@
 import { decodeId, encodeId, validId } from './identifier.ts';
+import { maxBloblogUploads } from './bloblog.ts';
 import { openMetadata, watchMetadata, requireStorageFormat } from './storage-format.ts';
 import { configuration } from './release-channel.ts';
 import type { Deployment } from './release-channel.ts';
@@ -47,6 +48,7 @@ export interface ApChannel { writer: WritableStreamDefaultWriter<Uint8Array>; re
 // `begin`; every later step runs on a stream that has them.
 interface StreamState {
     operation: ApOperation; busy: boolean; closed: boolean; finished: boolean; handle: number;
+    appendReplica?: string;
     writer?: WritableStreamDefaultWriter<Uint8Array>; reader?: FrameReader;
     timer?: ReturnType<typeof setTimeout>; replica?: boolean; channel?: Uint8Array; controlWriting?: boolean; advisory?: AdvisoryOperation;
     upload?: ReadableStreamDefaultReader<Uint8Array> | null;
@@ -90,6 +92,7 @@ export class ApConnection {
     private readonly channelDeliveries = new Map<number, {session:string;bytes:number}>();
     onboardingTask: Promise<void> | null = null;
     onboardingDirty = false;
+    private readonly durableCredentials: boolean;
     credentialStore: ApCredentialStore;
     transportFactory: ApTransportFactory;
     streams: Map<number, StreamState>;
@@ -100,6 +103,7 @@ export class ApConnection {
     ready: Promise<void> | null;
     identity: ApRegisteredIdentity | null;
     active: number;
+    private appendStreams = 0;
     replicaStreams: number;
     connectionCount: number;
     channels: Map<string, Promise<ApChannel>>;
@@ -108,9 +112,18 @@ export class ApConnection {
     // Set by the first `connect`; the constructor creates no such property.
     declare connecting: Promise<ApStatus> | null | undefined;
 
-    constructor(selected: Deployment, { credentialStore = credentials, transportFactory = () => new WebApTransport(`https://${configuration(selected).ap_hostname}/`) }: { credentialStore?: ApCredentialStore; transportFactory?: ApTransportFactory } = {}) {
+    constructor(selected: Deployment, { credentialStore = credentials, transportFactory = () => new WebApTransport(`https://${configuration(selected).ap_hostname}/`) }: { credentialStore?: ApCredentialStore | "memory"; transportFactory?: ApTransportFactory } = {}) {
         configuration(selected);
-        this.credentialStore = credentialStore;
+        this.durableCredentials = credentialStore !== "memory";
+        if (credentialStore === "memory") {
+            const identities = new Map<string, ApIdentity>();
+            this.credentialStore = async (name, value) => {
+                if (value !== undefined) identities.set(name, value);
+                return identities.get(name);
+            };
+        } else {
+            this.credentialStore = credentialStore;
+        }
         this.transportFactory = transportFactory;
         this.streams = new Map();
         this.nextStream = 1;
@@ -181,6 +194,7 @@ export class ApConnection {
         if (!Number.isInteger(stage) || stage < 4 || stage > 7) throw Error("Invalid onboarding milestone");
         const identity = this.identity;
         if (!identity || !this.ready) throw Error("Onboarding requires authentication");
+        if (stage === 4 && !this.durableCredentials) return;
         identity.onboardingSeen = (identity.onboardingSeen ?? 0) | (1 << (stage - 4));
         await this.credentialStore("active", identity);
         this.onboardingDirty = true;
@@ -579,13 +593,16 @@ export class ApConnection {
         if (body.length > MAX_SERVICE_REQUEST) throw new Error("AP request exceeds limit");
         const advisory = advisoryOperation('begin', operation);
         if (advisory && this.advisory.has(advisory)) throw failure('ap-capacity', 'An advisory AP operation is already active');
-        if (!advisory && this.active - this.advisory.size >= 16) throw new Error("AP has too many concurrent operations");
+        const append = operation.op === 'publish_bloblog';
+        if (append ? this.appendStreams >= maxBloblogUploads : !advisory && this.active - this.advisory.size - this.appendStreams >= 16)
+            throw failure('ap-capacity', 'AP has too many concurrent operations');
         if (!validId(operation.operation_id, 16)) throw new Error("Invalid AP operation identity");
         const handle = this.nextStream++;
         const state: StreamState = { operation, busy: false, closed: false, finished: false, handle, advisory };
         if (advisory) this.advisory.add(advisory);
         this.streams.set(handle, state);
         this.active++;
+        if (append) this.appendStreams++;
         try {
             await this.streamStep(handle, async () => {
                 const stream = await transport.createBidirectionalStream().catch(error => { throw generation === undefined ? transportFailure(error) : failure("bloblog-offline", "AP stream was not opened"); });
@@ -613,6 +630,7 @@ export class ApConnection {
         clearTimeout(state.timer);
         state.closed = true;
         if (state.advisory) this.advisory.delete(state.advisory);
+        if (state.operation.op === 'publish_bloblog') this.appendStreams--;
         if (state.replica) this.replicaStreams--;
         else if (!state.channel) this.active--;
         this.abandonStream(state);
@@ -657,7 +675,7 @@ export class ApConnection {
             } else if (isWorldRequest(state.operation, 'publish') && response.denial == null && response.code === 'operation_failed'
                 && response.error === 'unauthorized replica entry') {
                 code = 'world-entry-rejected';
-            } else if ((state.operation.op === 'publish_bloblog' || state.operation.op === 'world_replica') && response.denial) {
+            } else if ((state.operation.op === 'publish_bloblog' || state.operation.op === 'world_replica' || state.appendReplica !== undefined) && response.denial) {
                 const denied = response.denial;
                 if (response.code !== 'operation_failed' || denied.cause !== 'participant_revoked'
                     || Object.keys(denied).sort().join() !== 'account_id,build_id,cause,session_id,volume_id'
@@ -669,7 +687,14 @@ export class ApConnection {
                     && denied.session_id === state.operation.session_id && denied.build_id === state.operation.build_id
                     && this.account !== null && denied.account_id === this.account) {
                     code = 'world-participant-revoked';
-                } else if (state.operation.op === 'publish_bloblog') code = 'bloblog-denied';
+                } else if ((state.operation.op === 'publish_bloblog' || state.appendReplica !== undefined) && response.ok === false && denied.account_id === this.account
+                    && (denied.volume_id === state.operation.volume_id || denied.volume_id === state.appendReplica)
+                    && denied.session_id === (state.operation.session_id ?? null) && denied.build_id === (state.operation.build_id ?? null)) {
+                    code = 'bloblog-denied';
+                }
+            } else if (state.operation.op === 'publish_bloblog' && response.ok === false && response.denial == null
+                && ['operation_conflict', 'append_access_denied', 'invalid_request', 'unsupported_feature', 'unsupported_operation'].includes(response.code)) {
+                code = 'bloblog-refused';
             }
             throw Object.assign(failure(code, response.error ?? "AP operation failed"), { serviceCode: response.code });
         }
@@ -734,7 +759,7 @@ export class ApConnection {
     }
 
     async publishReplica(operation: ApOperation, bytes: Uint8Array, generation?: number): Promise<ApPublicationAck> {
-        if ((!["publish_replica", "publish_account", "publish_bloblog"].includes(operation.op) && !isWorldRequest(operation, "publish"))
+        if ((!["publish_replica", "publish_account"].includes(operation.op) && !isWorldRequest(operation, "publish"))
             || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 65536) throw new Error("Invalid replica publication");
         const expires = Date.now() + this.operationTimeout;
         const handle = await this.begin(operation, generation);
@@ -742,19 +767,37 @@ export class ApConnection {
             return await deadline((async () => {
                 await this.streamWrite(handle, bytes);
                 await this.streamFinish(handle);
-                return await this.streamStep(handle, async state => {
-                    // Service JSON: view it as a candidate record for the checks below.
-                    const ack = this.responseBody(state, await this.serviceFrame(state, 4096), replicaInteger).data as Partial<ApPublicationAck> | null | undefined;
-                    if (!ack || Object.keys(ack).sort().join() !== "database_clock,policy_revision"
-                        || typeof ack.database_clock !== "bigint" || ack.database_clock <= 0n
-                        || typeof ack.policy_revision !== "bigint" || ack.policy_revision <= 0n) throw new Error("Invalid durable publication acknowledgment");
-                    return ack as ApPublicationAck;
-                });
+                return await this.publicationAck(handle);
             })(), Math.max(1, expires - Date.now()), () => this.streamClose(handle));
         } finally { this.streamClose(handle); }
     }
 
+    private publicationAck(handle: number): Promise<ApPublicationAck> {
+        return this.streamStep(handle, async state => {
+            // Service JSON: view it as a candidate record for the checks below.
+            const ack = this.responseBody(state, await this.serviceFrame(state, 4096), replicaInteger).data as Partial<ApPublicationAck> | null | undefined;
+            if (!ack || Object.keys(ack).sort().join() !== "database_clock,policy_revision"
+                || typeof ack.database_clock !== "bigint" || ack.database_clock <= 0n
+                || typeof ack.policy_revision !== "bigint" || ack.policy_revision <= 0n) throw new Error("Invalid durable publication acknowledgment");
+            return ack as ApPublicationAck;
+        });
+    }
 
+    async publishBloblog(operation: ApOperation, bytes: Uint8Array, generation: number, beforeCommit: () => Promise<void>, replica?: string): Promise<ApPublicationAck> {
+        if (operation.op !== 'publish_bloblog' || !validId(operation.volume_id, 16) || !validId(operation.log_id, 15)
+            || !validId(operation.append_id, 16) || !bytes.length || bytes.length > 65536) throw Error('Invalid append');
+        const handle = await this.begin(operation, generation);
+        this.streams.get(handle)!.appendReplica = replica;
+        try {
+            const frame = encodeFrame({ type: AP.DIRECT, destination: utf8.encode("service"), body: bytes });
+            // AP cannot commit until the complete frame arrives.
+            await this.streamStep(handle, state => admittedWrite(state.writer!, frame.subarray(0, -1)));
+            await beforeCommit();
+            await this.streamStep(handle, state => admittedWrite(state.writer!, frame.subarray(-1)));
+            await this.streamFinish(handle);
+            return await this.publicationAck(handle);
+        } finally { this.streamClose(handle); }
+    }
 
     async watchInvitation(operation: ApOperation): Promise<number> {
         if (operation.op !== "watch_invitation") throw new Error("Invalid invitation subscription");
@@ -821,9 +864,10 @@ export class ApConnection {
         });
     }
 
-    async request(operation: ApOperation, upload?: ReadableStream<Uint8Array>, generation?: number): Promise<ApResponse> {
+    async request(operation: ApOperation, upload?: ReadableStream<Uint8Array>, generation?: number, appendReplica?: string): Promise<ApResponse> {
         const expires = Date.now() + this.operationTimeout;
         const handle = await this.begin(operation, generation);
+        this.streams.get(handle)!.appendReplica = appendReplica;
         try {
             return await deadline((async () => {
                 if (upload) {

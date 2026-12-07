@@ -21,6 +21,7 @@ mod identity;
 #[cfg(feature = "ap-identity")]
 pub use {authentication::RegistrationChallenge, error::ClientError, identity::ClientIdentity};
 pub mod channel;
+pub mod garden_credential;
 pub mod hello;
 pub mod key_auth;
 pub mod operation;

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, reason = "Recovery fixtures assert admitted durable operations.")]
 use super::*;
-use crate::store::object_contract::{Grant, Subject, Value};
+use crate::store::object_contract::{Grant, Subject};
 
 fn fixture(service: bool) -> (tempfile::TempDir, Arc<LocalStore>, Volume, Access) {
     let directory = tempfile::tempdir().unwrap();
@@ -154,104 +154,6 @@ fn missing_or_corrupt_retained_blob_cannot_publish_recovery() {
 }
 
 #[test]
-fn recovered_object_database_has_its_schema_ids_fields_and_new_backing_identity() {
-    let (directory, store, volume, access) = fixture(false);
-    let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-        "../../../../../guests/todo/playbit-volumes.json"
-    ))
-    .unwrap()
-    .for_role(crate::package::AutomaticVolumeRole::Session);
-    let crate::store::initialization::InitialDatabaseKind::ObjectDb { mut schema, .. } =
-        declaration.databases[0].kind.clone()
-    else {
-        unreachable!()
-    };
-    use crate::store::object_contract::{FieldDeclaration, ValueType};
-    let fields = &mut schema.types.get_mut(&Id::from_bytes([1; 16])).unwrap().fields;
-    fields.insert(
-        Id::from_bytes([4; 16]),
-        FieldDeclaration {
-            name: "file".into(),
-            value_type: ValueType::File,
-            repeated: false,
-            deprecated: false,
-        },
-    );
-    fields.insert(
-        Id::from_bytes([5; 16]),
-        FieldDeclaration {
-            name: "reference".into(),
-            value_type: ValueType::Reference(Id::from_bytes([1; 16])),
-            repeated: false,
-            deprecated: false,
-        },
-    );
-    let blob = store.create_blob(&access, volume.id, "file", b"independent").unwrap();
-    let entry = store
-        .create_database(
-            &access,
-            volume.id,
-            "objects",
-            EntryKind::ObjectDb { schema: schema.clone() },
-        )
-        .unwrap();
-    let target = address(&volume, &entry);
-    let record = store
-        .create_object_with_fields(
-            &access,
-            target,
-            Id::from_bytes([1; 16]),
-            &BTreeMap::from([
-                (Id::from_bytes([2; 16]), Some(vec![Value::Text("retained".into())])),
-                (
-                    Id::from_bytes([4; 16]),
-                    Some(vec![Value::File { volume_id: volume.id, entry_id: blob.id }]),
-                ),
-                (
-                    Id::from_bytes([5; 16]),
-                    Some(vec![Value::Reference {
-                        volume_id: volume.id,
-                        database_id: entry.id,
-                        object_id: Id::from_bytes([9; 16]),
-                    }]),
-                ),
-            ]),
-        )
-        .unwrap();
-    store.remove_entry(&access, volume.id, entry.id).unwrap();
-    let recovered = store.recover_entry(&access, target, "recovered", None).unwrap();
-    let next = address(&volume, &recovered);
-    assert_eq!(store.schema(&access, next).unwrap(), schema);
-    assert_eq!(store.read_object(&access, next, record.object_id).unwrap(), record);
-    assert!(store.read_object(&access, target, record.object_id).is_err());
-    assert_eq!(store.read_blob_entry(&access, volume.id, blob.id).unwrap(), b"independent");
-    store.remove_entry(&access, volume.id, blob.id).unwrap();
-    assert_eq!(
-        store.read_object(&access, next, record.object_id).unwrap(),
-        record,
-        "dangling file and object references stay unchanged, never retargeted to recovery"
-    );
-    store
-        .with_replica(volume.id, DatabaseId::Entry(next.entry), |db| {
-            assert_eq!(
-                db.meta().hash_key,
-                DatabaseId::Entry(next.entry)
-                    .hash_key(&store.credentials(volume.id)?.database_key, volume.id)
-            );
-            Ok(())
-        })
-        .unwrap();
-    drop(store);
-    assert_eq!(
-        LocalStore::open(directory.path())
-            .unwrap()
-            .read_object(&access, next, record.object_id)
-            .unwrap(),
-        record
-    );
-}
-
-#[test]
 fn recovered_append_log_changes_identity_domain_and_retains_unconfirmed_payloads() {
     let (_directory, store, volume, access) = fixture(true);
     let entry = store.create_bloblog(&access, volume.id, "log").unwrap();
@@ -387,6 +289,96 @@ fn backing_published_without_index_birth_remains_an_unusable_retained_orphan_aft
 }
 
 #[test]
+fn former_object_database_copies_keep_the_effective_schema_and_backing() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let fixture_bytes: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../tests/fixtures/retired-object-entry.json"
+    ))
+    .unwrap();
+    let bytes = |field: &str| STANDARD.decode(fixture_bytes[field].as_str().unwrap()).unwrap();
+    let clock = |field: &str| kvdb::Clock::from_u64(fixture_bytes[field].as_u64().unwrap());
+    let (directory, store, volume, access) = fixture(false);
+    let entry = EntryId::parse(fixture_bytes["entry"].as_str().unwrap()).unwrap();
+    let source = EntryAddress { volume: volume.id, entry };
+    let birth = bytes("birth");
+    let birth_clock = clock("birth_clock");
+    let key = bytes("key");
+    let value = bytes("value");
+    let value_clock = clock("value_clock");
+    let added_type = Id::from_bytes([0x84; 16]);
+    {
+        let backing = store.entry_backing(volume.id, entry, true).unwrap();
+        let mut tx = backing.begin_write(now_unix_secs()).unwrap();
+        tx.put_with_clock(&key, &value, value_clock).unwrap();
+        tx.commit().unwrap();
+
+        let index = store.db(volume.id, DatabaseId::Index).unwrap();
+        let mut tx = index.begin_write(now_unix_secs()).unwrap();
+        let mut type_fact = vec![3, 9];
+        type_fact.extend_from_slice(entry.as_bytes());
+        type_fact.extend_from_slice(added_type.as_bytes());
+        tx.put_with_clock(&volume_index::entry_key(entry), &birth, birth_clock).unwrap();
+        tx.put_with_clock(
+            &type_fact,
+            &bytes("type_fact"),
+            kvdb::Clock::from_u64(birth_clock.as_u64() + 1),
+        )
+        .unwrap();
+        volume_index::repair(&mut tx.local_indexes(), &[entry]).unwrap();
+        volume_index::namespace::source::cut::retain_accepted(&mut tx.local_indexes()).unwrap();
+        volume_index::mark_backing_ready(&mut tx, entry).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let acl = own_override(access.account);
+    store.set_entry_permissions(&access, volume.id, entry, acl.clone()).unwrap();
+    let volume_copy = store.duplicate_volume(volume.id).unwrap().id;
+    assert_ne!(volume_copy, volume.id);
+    let copied = store.duplicate_entry(&access, source).unwrap().id;
+    store.remove_entry(&access, volume.id, entry).unwrap();
+    let recovered = store.recover_entry(&access, source, "Recovered/settings", None).unwrap().id;
+    assert_ne!(copied, entry);
+    assert_ne!(recovered, entry);
+    assert_ne!(copied, recovered);
+    drop(store);
+
+    let store = LocalStore::open(directory.path()).unwrap();
+    let index = store.db(volume.id, DatabaseId::Index).unwrap();
+    let data = index.begin_read().unwrap();
+    let (saved_clock, saved_birth) =
+        data.get_with_clock(&volume_index::entry_key(entry)).unwrap().unwrap();
+    assert_eq!(saved_clock, birth_clock);
+    assert_eq!(saved_birth.as_ref(), birth);
+    drop(saved_birth);
+    let snapshot = IndexSnapshot::new(data);
+    let schema = snapshot.legacy_object_schema(entry).unwrap().unwrap();
+    assert_eq!(schema.types.get(&added_type).unwrap().name, "Archive");
+    assert_eq!(store.resolve_entry(&access, volume_copy, "settings").unwrap().id, entry);
+    for (volume, id, permissions) in [
+        (volume.id, copied, EntryAcl::Inherit),
+        (volume.id, recovered, acl),
+        (volume_copy, entry, EntryAcl::Inherit),
+    ] {
+        let index = store.db(volume, DatabaseId::Index).unwrap();
+        let snapshot = IndexSnapshot::new(index.begin_read().unwrap());
+        assert_eq!(snapshot.legacy_object_schema(id).unwrap().as_ref(), Some(&schema));
+        let details = store.entry_details(&access, volume, id).unwrap();
+        assert!(details.kv_read_only && details.readable);
+        assert_eq!(details.permissions, permissions);
+        let backing = store.entry_backing(volume, id, false).unwrap();
+        let read = backing.begin_read().unwrap();
+        let (saved_clock, saved_value) = read.get_with_clock(&key).unwrap().unwrap();
+        assert_eq!(saved_clock, value_clock);
+        assert_eq!(saved_value.as_ref(), value);
+        assert!(matches!(
+            store.kv_put(&access, EntryAddress { volume, entry: id }, b"new", b"value"),
+            Err(Error::Unsupported("former object databases are read-only"))
+        ));
+    }
+}
+
+#[test]
 fn recovered_kv_database_streams_ten_thousand_records_and_largest_legal_value() {
     use kvdb::ValueRead;
     let (directory, store, volume, access) = fixture(false);
@@ -511,89 +503,6 @@ fn recovery_availability_tracks_retained_database_backing() {
     tx.commit().unwrap();
     assert!(store.entry_details(&access, volume.id, entry.id).unwrap().recoverable);
     store.recover_entry(&access, address(&volume, &entry), "data2", None).unwrap();
-}
-
-#[test]
-fn recovery_availability_waits_for_schema_dependencies() {
-    let (directory, store, volume, access) = fixture(false);
-    let entry = store
-        .create_database(
-            &access,
-            volume.id,
-            "data2",
-            EntryKind::ObjectDb { schema: Schema::default() },
-        )
-        .unwrap();
-    let index = store.db(volume.id, DatabaseId::Index).unwrap();
-    let source = create_db(
-        &directory.path().join("schema-source.kvdb"),
-        Some(index.meta().hash_key),
-        512 * 1024,
-    )
-    .unwrap();
-    merge_index_replica(directory.path(), &index, &source, kvdb::Lww, |_| Ok(())).unwrap();
-    let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-        "../../../../../guests/todo/playbit-volumes.json"
-    ))
-    .unwrap()
-    .for_role(crate::package::AutomaticVolumeRole::Session);
-    let crate::store::InitialDatabaseKind::ObjectDb { schema, .. } =
-        declaration.databases[0].kind.clone()
-    else {
-        panic!("object database fixture")
-    };
-    let mut tx = source.begin_write(now_unix_secs()).unwrap();
-    volume_index::establish_schema(
-        &mut tx,
-        entry.id,
-        &schema,
-        EntryId::generate().unwrap(),
-        &entry.info.origin,
-    )
-    .unwrap();
-    tx.commit().unwrap();
-    let snapshot = source.begin_read().unwrap();
-    // Deliver fields before their type, as an out-of-order replica may do.
-    // Field facts use [META_BYTE, 10, entry ID, type ID, field ID] source keys.
-    let mut prefix = vec![volume_index::META_BYTE, 10];
-    prefix.extend_from_slice(entry.id.as_bytes());
-    let expected_fields = schema.types.values().map(|item| item.fields.len()).sum::<usize>();
-    assert!(expected_fields > 0, "schema fixture must contain field dependencies");
-    let mut delivered_fields = 0;
-    for item in snapshot.iter() {
-        let (key, _) = item.unwrap();
-        if !key.starts_with(&prefix) {
-            continue;
-        }
-        assert_eq!(key.len(), 49, "field fact source key width");
-        let kvdb::CommittedDelta::Bytes(delta) =
-            snapshot.delta_for_key(&key, 64 * 1024).unwrap().unwrap()
-        else {
-            panic!("bounded schema fixture")
-        };
-        let mut receiver =
-            kvdb::DeltaReceiver::new(&index, kvdb::Lww, now_unix_secs(), 64 * 1024).unwrap();
-        receiver.process(&delta).unwrap();
-        receiver.finish().unwrap();
-        delivered_fields += 1;
-    }
-    assert_eq!(delivered_fields, expected_fields, "all field dependencies arrive before types");
-    store.remove_entry(&access, volume.id, entry.id).unwrap();
-    let details = store.entry_details(&access, volume.id, entry.id).unwrap();
-    assert!(details.backing_ready);
-    assert!(details.schema_pending);
-    assert!(!details.recoverable, "incomplete retained schema cannot be recovered");
-    assert!(matches!(
-        store.recover_entry(&access, address(&volume, &entry), "data2", None),
-        Err(Error::NotFound("retained entry backing is unavailable"))
-    ));
-    drop(snapshot);
-    merge_index_replica(directory.path(), &source, &index, kvdb::Lww, |_| Ok(())).unwrap();
-    let details = store.entry_details(&access, volume.id, entry.id).unwrap();
-    assert!(!details.schema_pending);
-    assert!(details.recoverable);
-    let recovered = store.recover_entry(&access, address(&volume, &entry), "data2", None).unwrap();
-    assert_eq!(store.schema(&access, address(&volume, &recovered)).unwrap(), schema);
 }
 
 #[test]

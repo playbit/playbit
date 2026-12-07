@@ -17,7 +17,7 @@ fn revision(index: usize) -> EntryRevision {
             label: None,
         },
         observed: vec![],
-        change: EntryChange::Schema { declaration: Schema::default() },
+        change: EntryChange::Name { name: format!("Revision {index}") },
     }
 }
 

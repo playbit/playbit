@@ -1,6 +1,6 @@
 //! One current blob raster and one background read/decode, even across browser replacement.
 //! Existing tool contexts retain file authority and exact request/reply correlation.
-use super::*;
+use super::{read::Cancellation, *};
 use crate::{
     desktop::worker_queue::Gate,
     engine::tool_client::DataContext,
@@ -9,16 +9,7 @@ use crate::{
 };
 use gpui::{AnyWindowHandle, EntityId, Global, RenderImage, WeakEntity};
 use image::ImageDecoder;
-use std::{
-    io::Cursor,
-    net::Shutdown,
-    os::unix::net::UnixStream,
-    path::Path,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{io::Cursor, path::Path};
 
 const INPUT_BYTES_MAX: u64 = 8 * 1024 * 1024;
 const SOURCE_DIMENSION_MAX: u32 = 8192;
@@ -95,62 +86,6 @@ struct Coordinator {
     displayed: Option<WeakEntity<Browser>>,
 }
 impl Global for Coordinator {}
-
-#[derive(Default)]
-struct Cancellation {
-    stopped: AtomicBool,
-    socket: Mutex<Option<UnixStream>>,
-}
-
-impl Cancellation {
-    fn cancel(&self) {
-        self.stopped.store(true, Ordering::Release);
-        if let Some(socket) =
-            self.socket.lock().expect("preview socket mutex is not poisoned").take()
-        {
-            let _ = socket.shutdown(Shutdown::Both);
-        }
-    }
-
-    fn check(&self, gate: &Gate, epoch: u64) -> crate::engine::Result<()> {
-        if self.stopped.load(Ordering::Acquire) || !gate.accepts(epoch) {
-            return Err("Blob preview was retired".into());
-        }
-        Ok(())
-    }
-
-    fn exchange(
-        &self,
-        profile: &Path,
-        request: Request,
-        gate: &Gate,
-        epoch: u64,
-    ) -> crate::engine::Result<Reply> {
-        let lifecycle =
-            matches!(request, Request::ToolContextOpen { .. } | Request::ToolContextClose { .. });
-        if !matches!(request, Request::ToolContextClose { .. }) {
-            self.check(gate, epoch)?;
-        }
-        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-        socket.set_nonblocking(true)?;
-        socket.connect(&socket2::SockAddr::unix(profile.join(crate::paths::ENGINE_SOCKET))?)?;
-        let mut socket: UnixStream = socket.into();
-        socket.set_nonblocking(false)?;
-        if !lifecycle {
-            let mut active = self.socket.lock().expect("preview socket mutex is not poisoned");
-            self.check(gate, epoch)?;
-            *active = Some(socket.try_clone()?);
-        }
-        let response = ipc::call_stream_archive(&mut socket, &request);
-        if !lifecycle {
-            self.socket.lock().expect("preview socket mutex is not poisoned").take();
-            self.check(gate, epoch)?;
-        }
-        // Keep lifecycle exchanges owned through their reply: cancellation must
-        // not lose an admitted context's handle before its matching close.
-        response?.into_owned()
-    }
-}
 
 impl Browser {
     fn blob_preview_target(&self) -> Option<Target> {
@@ -736,25 +671,6 @@ mod tests {
         assert!(read_bytes(target, &mut no_work, || Err("retired".into())).is_err());
     }
 
-    #[test]
-    fn retirement_closes_only_its_owned_socket_and_keeps_epoch_fences() {
-        // Closing the registered duplicate interrupts an in-flight read without joining a worker.
-        use std::io::Read;
-        let (socket, mut peer) = UnixStream::pair().unwrap();
-        let cancellation = Cancellation::default();
-        *cancellation.socket.lock().unwrap() = Some(socket);
-        let gate = Gate::default();
-        assert!(cancellation.check(&gate, 0).is_ok());
-        cancellation.cancel();
-        assert!(cancellation.check(&gate, 0).is_err());
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        let cancellation = Cancellation::default();
-        gate.pause();
-        gate.resume();
-        assert!(cancellation.check(&gate, 0).is_err());
-        assert!(cancellation.check(&gate, gate.epoch()).is_ok());
-    }
-
     fn select_blob(browser: &mut Browser, byte: u8) {
         let mut details = super::super::tests::details(byte, EntryAcl::Inherit);
         details.entry.info.kind = EntryKind::Blob {
@@ -800,7 +716,7 @@ mod tests {
         cx.update(|cx| {
             let coordinator = cx.global::<Coordinator>();
             assert!(Arc::ptr_eq(&coordinator.active.as_ref().unwrap().cancellation, &cancellation));
-            assert!(cancellation.stopped.load(Ordering::Acquire));
+            assert!(cancellation.check(&Gate::default(), 0).is_err());
             let latest = coordinator.latest.as_ref().unwrap();
             assert_eq!(latest.owner.entity_id(), replacement.entity_id());
             assert_eq!(latest.target.address.entry, EntryId::from_bytes([5; 15]).unwrap());

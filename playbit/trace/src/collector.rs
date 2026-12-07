@@ -143,7 +143,19 @@ impl Recorder {
         }
     }
     pub fn start(profile: &Path, directory: &Path, small: bool) -> io::Result<Self> {
-        let (mut recorder, ready) = Self::spawn(profile, directory, small, true)?;
+        Self::start_ready(profile, directory, small, true)
+    }
+    /// The guest owns its private recorder and joins it before retiring the run.
+    pub fn private(profile: &Path, directory: &Path) -> io::Result<Self> {
+        Self::start_ready(profile, directory, false, false)
+    }
+    fn start_ready(
+        profile: &Path,
+        directory: &Path,
+        small: bool,
+        recording: bool,
+    ) -> io::Result<Self> {
+        let (mut recorder, ready) = Self::spawn(profile, directory, small, recording)?;
         ready
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(io::Error::other)?
@@ -226,7 +238,7 @@ fn bind_registration(profile: &Path) -> io::Result<Option<UnixListener>> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let listener = UnixListener::bind(&endpoint)?;
+        let listener = descriptors::bind(&endpoint)?;
         fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         Ok(Some(listener))

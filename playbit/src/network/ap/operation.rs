@@ -127,20 +127,46 @@ pub fn display_name_version(
     clock: &str,
     ciphertext: &str,
 ) -> Result<(u64, Vec<u8>), &'static str> {
+    crate::store::account::validate_display_name(name).map_err(|_| "invalid display name")?;
+    account_record_version(clock, ciphertext)
+}
+
+pub fn account_record_version(
+    clock: &str,
+    ciphertext: &str,
+) -> Result<(u64, Vec<u8>), &'static str> {
     use crate::store::account;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    account::validate_display_name(name).map_err(|_| "invalid display name")?;
     if clock.len() > 20 || !clock.as_bytes().first().is_some_and(|b| matches!(b, b'1'..=b'9')) {
-        return Err("invalid display name clock");
+        return Err("invalid account record clock");
     }
-    let clock: u64 = clock.parse().map_err(|_| "invalid display name clock")?;
+    let clock: u64 = clock.parse().map_err(|_| "invalid account record clock")?;
     if ciphertext.len() > account::MAX_ENVELOPE_BYTES.div_ceil(3) * 4 {
-        return Err("display name envelope too large");
+        return Err("account record envelope too large");
     }
-    let bytes = URL_SAFE_NO_PAD.decode(ciphertext).map_err(|_| "invalid display name envelope")?;
+    let bytes =
+        URL_SAFE_NO_PAD.decode(ciphertext).map_err(|_| "invalid account record envelope")?;
     account::validate_envelope_value(kvdb::Clock::from_u64(clock), &bytes)
-        .map_err(|_| "invalid display name version")?;
+        .map_err(|_| "invalid account record version")?;
     Ok((clock, bytes))
+}
+
+/// Identifies the exact encrypted value observed by a conditional account writer.
+pub fn account_record_digest(clock: u64, ciphertext: &[u8]) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&clock.to_le_bytes());
+    hash.update(ciphertext);
+    crate::identifier::encode(hash.finalize().as_bytes())
+}
+
+/// The winner observed under the same AP writer as the attempted transition.
+/// A receiving client authenticates Current under the selected key before adoption.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AccountRecordComparison {
+    Applied,
+    Missing,
+    Current { deleted: bool, clock: String, ciphertext: String },
 }
 
 /// Advisory package metadata. Never use this projection to admit executable
@@ -228,6 +254,12 @@ pub fn app_history_channel(app: &crate::package::AppIdentity) -> Result<[u8; 32]
 pub enum ServiceRequest {
     Describe {
         operation_id: String,
+    },
+    /// Owner-targeted offer and the accepting account's signature over it.
+    AcceptGardenFilesystemInvitation {
+        operation_id: String,
+        offer: String,
+        acceptance: String,
     },
     /// Account-bound signer proof; the authenticated account is the publisher.
     IssuePublisherCertificate {
@@ -431,6 +463,18 @@ pub enum ServiceRequest {
         expected_revision: u64,
         ciphertext: String,
     },
+    GetGardenCredential {
+        operation_id: String,
+    },
+    PutGardenCredential {
+        operation_id: String,
+        expected_revision: u64,
+        previous_key: String,
+        previous_signature: String,
+        public_key: String,
+        signature: String,
+        recovery: String,
+    },
     /// Opaque encrypted account records. The account always comes from the
     /// authenticated AP principal, never from a supplied volume or account ID.
     SyncAccount {
@@ -444,6 +488,17 @@ pub enum ServiceRequest {
     /// unreadable to the AP. This is not a volume database credential grant.
     PublishAccount {
         operation_id: String,
+    },
+    /// Conditional volume lifecycle publication. Both keys belong to the
+    /// authenticated account tree. Only clients can authenticate their meanings.
+    CompareAccountRecord {
+        operation_id: String,
+        lifecycle_key: String,
+        deletion_key: String,
+        expected: Option<String>,
+        collect: bool,
+        clock: String,
+        ciphertext: String,
     },
     /// The authenticated account supplies the readable name and its opaque source key.
     /// AP verifies the version at that key and orders concurrent updates to the same entry.
@@ -578,6 +633,7 @@ impl ServiceRequest {
     pub fn operation_id(&self) -> &str {
         match self {
             Self::Describe { operation_id }
+            | Self::AcceptGardenFilesystemInvitation { operation_id, .. }
             | Self::IssuePublisherCertificate { operation_id, .. }
             | Self::GetPublisherKeyStatus { operation_id, .. }
             | Self::RevokePublisherKey { operation_id, .. }
@@ -611,11 +667,14 @@ impl ServiceRequest {
             | Self::ResolveSession { operation_id, .. }
             | Self::ReadInvitation { operation_id, .. }
             | Self::AdvanceSession { operation_id, .. }
+            | Self::GetGardenCredential { operation_id }
+            | Self::PutGardenCredential { operation_id, .. }
             | Self::GetCredentialVault { operation_id }
             | Self::PutCredentialVault { operation_id, .. }
             | Self::SyncAccount { operation_id, .. }
             | Self::SubscribeAccount { operation_id }
             | Self::PublishAccount { operation_id }
+            | Self::CompareAccountRecord { operation_id, .. }
             | Self::PutAccountDisplayName { operation_id, .. }
             | Self::GetAccountDisplayNames { operation_id, .. }
             | Self::SyncDatabase { operation_id, .. }
@@ -638,23 +697,26 @@ impl ServiceRequest {
     pub fn validate(&self) -> Result<(), &'static str> {
         self.validate_identity()?;
         self.validate_running_scope()?;
+        self.validate_fields()
+    }
+
+    // fuzz: ap_codec
+    fn validate_fields(&self) -> Result<(), &'static str> {
         match self {
-            Self::RegisterVolumeInvitationKey { .. }
+            Self::AcceptGardenFilesystemInvitation { .. }
+            | Self::RegisterVolumeInvitationKey { .. }
             | Self::PutVolumeInvitation { .. }
-            | Self::PutVolumeInvitationPolicy { .. } => self.validate_volume_invitation(),
+            | Self::PutVolumeInvitationPolicy { .. } => self.validate_invitation(),
             Self::GetVolumeInvitationKey { .. }
             | Self::ListVolumeInvitationRecipients { .. }
             | Self::WatchVolumeInvitations { .. }
             | Self::VolumePeerListen { .. }
             | Self::VolumePeerSubscribe { .. }
             | Self::VolumePeerRequest { .. } => Ok(()),
-            Self::GetAccountDisplayNames { account_ids, .. } => {
-                validate_display_name_ids(account_ids)
+            Self::GetAccountDisplayNames { .. } | Self::PutAccountDisplayName { .. } => {
+                self.validate_display_name()
             }
-            Self::PutAccountDisplayName { name, record_key, clock, ciphertext, .. } => {
-                validate_id32(record_key, "invalid display name record key")?;
-                display_name_version(name, clock, ciphertext).map(|_| ())
-            }
+            Self::CompareAccountRecord { .. } => self.validate_account_comparison(),
             Self::IssuePublisherCertificate { .. }
             | Self::GetPublisherKeyStatus { .. }
             | Self::RevokePublisherKey { .. } => self.validate_publisher(),
@@ -676,11 +738,13 @@ impl ServiceRequest {
             }
             Self::AdvanceSession { .. } => self.validate_advance_session(),
             Self::Describe { .. }
+            | Self::GetGardenCredential { .. }
             | Self::GetCredentialVault { .. }
             | Self::SyncAccount { .. }
             | Self::SubscribeAccount { .. }
             | Self::PublishAccount { .. } => Ok(()),
             Self::PutCredentialVault { .. } => self.validate_put_credential_vault(),
+            Self::PutGardenCredential { .. } => self.validate_garden_update(),
             Self::ResolveVolumeGrantee { .. } => self.validate_resolve_volume_grantee(),
             Self::RegisterVolume { .. } => self.validate_register_volume(),
             Self::RegisterSession { .. } => self.validate_register_session(),
@@ -706,8 +770,83 @@ impl ServiceRequest {
     }
 
     // fuzz: ap_codec
-    fn validate_volume_invitation(&self) -> Result<(), &'static str> {
+    fn validate_display_name(&self) -> Result<(), &'static str> {
         match self {
+            Self::GetAccountDisplayNames { account_ids, .. } => {
+                validate_display_name_ids(account_ids)
+            }
+            Self::PutAccountDisplayName { name, record_key, clock, ciphertext, .. } => {
+                validate_id32(record_key, "invalid display name record key")?;
+                display_name_version(name, clock, ciphertext).map(|_| ())
+            }
+            _ => unreachable!("display name validation has a display name operation"),
+        }
+    }
+
+    // fuzz: ap_codec
+    fn validate_garden_update(&self) -> Result<(), &'static str> {
+        use super::garden_credential as garden;
+        let Self::PutGardenCredential {
+            expected_revision,
+            previous_key,
+            previous_signature,
+            public_key,
+            signature,
+            recovery,
+            ..
+        } = self
+        else {
+            unreachable!("Garden update validation has an update operation")
+        };
+        let previous_valid = if *expected_revision == 0 {
+            is_hex(previous_key, 64) && is_hex(previous_signature, 128)
+        } else {
+            garden::valid_verifier(previous_key) && garden::valid_signature(previous_signature)
+        };
+        if *expected_revision == u64::MAX
+            || !previous_valid
+            || !garden::valid_verifier(public_key)
+            || !garden::valid_signature(signature)
+            || !garden::valid_recovery(recovery)
+        {
+            return Err("invalid Garden credential update");
+        }
+        Ok(())
+    }
+
+    // fuzz: ap_codec
+    fn validate_account_comparison(&self) -> Result<(), &'static str> {
+        let Self::CompareAccountRecord {
+            lifecycle_key,
+            deletion_key,
+            expected,
+            collect,
+            clock,
+            ciphertext,
+            ..
+        } = self
+        else {
+            unreachable!("account comparison validation has a comparison operation")
+        };
+        validate_id32(lifecycle_key, "invalid lifecycle record key")?;
+        validate_id32(deletion_key, "invalid deletion record key")?;
+        if lifecycle_key == deletion_key || (*collect && expected.is_none()) {
+            return Err("invalid account record condition");
+        }
+        if let Some(digest) = expected {
+            validate_id32(digest, "invalid account record digest")?;
+        }
+        account_record_version(clock, ciphertext).map(|_| ())
+    }
+
+    // fuzz: ap_codec
+    fn validate_invitation(&self) -> Result<(), &'static str> {
+        match self {
+            Self::AcceptGardenFilesystemInvitation { offer, acceptance, .. } => {
+                (is_hex(offer, 336) && is_hex(acceptance, 128))
+                    .then_some(())
+                    .ok_or("invalid Garden invitation or acceptance")
+            }
             Self::RegisterVolumeInvitationKey { public_key, signature, .. } => {
                 (*public_key != [0; 32] && signature.len() == 64)
                     .then_some(())
@@ -734,7 +873,7 @@ impl ServiceRequest {
                 }
                 Ok(())
             }
-            _ => unreachable!("volume invitation validation has a volume invitation operation"),
+            _ => unreachable!("invitation validation has an invitation operation"),
         }
     }
 
@@ -1329,7 +1468,7 @@ mod tests {
         // Exercise every wire operation with valid fields, then corrupt each identity.
         let fixtures: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("../../../tests/fixtures/ap-requests.json")).unwrap();
-        assert_eq!(fixtures.len(), 54);
+        assert_eq!(fixtures.len(), 58);
         for fixture in fixtures {
             let request: ServiceRequest = serde_json::from_value(fixture.clone()).unwrap();
             assert_eq!(request.validate(), Ok(()), "{}", fixture["op"]);

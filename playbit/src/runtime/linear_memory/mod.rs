@@ -3,8 +3,7 @@
 use super::host::HostResult;
 use playbit_api::abi::syscall::Error as HostError;
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "wasm-runtime", feature = "native-runtime")))]
-pub(crate) mod authenticated;
+#[cfg(any(target_arch = "wasm32", feature = "wasm-runtime", feature = "native-runtime"))]
 pub(crate) mod input;
 pub(crate) mod layout;
 #[cfg(all(
@@ -13,7 +12,6 @@ pub(crate) mod layout;
 ))]
 pub(crate) mod output;
 pub(crate) mod record;
-pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
 

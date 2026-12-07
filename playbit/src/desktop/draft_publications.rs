@@ -1,7 +1,6 @@
 //! Canonical write receipts belong to their draft, even after its view is gone.
 use super::*;
 use crate::store::browser_drafts::{BrowserDraft, BrowserDraftBody};
-use crate::store::object_contract::Value;
 
 #[derive(Default)]
 struct Publications {
@@ -13,12 +12,10 @@ struct Publication {
     account: crate::store::Id,
     draft: Arc<BrowserDraft>,
     effect: Effect,
-    conflicted: bool,
 }
 enum Effect {
     Permissions,
     Kv { key: Vec<u8>, value: Vec<u8> },
-    Record { fields: BTreeMap<crate::store::Id, Option<Vec<Value>>> },
 }
 fn install(cx: &mut App) {
     if !cx.has_global::<Publications>() {
@@ -37,23 +34,7 @@ pub(super) fn track_permissions(admission: u64, draft: Arc<BrowserDraft>, cx: &m
     let publication = Publication {
         account: drafts::account(cx).expect("editor write owns an account"),
         draft,
-        conflicted: false,
         effect: Effect::Permissions,
-    };
-    cx.global_mut::<Publications>().requests.insert(admission, publication);
-}
-pub(super) fn track_record(
-    admission: u64,
-    draft: Arc<BrowserDraft>,
-    fields: BTreeMap<crate::store::Id, Option<Vec<Value>>>,
-    cx: &mut App,
-) {
-    install(cx);
-    let publication = Publication {
-        account: drafts::account(cx).expect("editor write owns an account"),
-        draft,
-        conflicted: false,
-        effect: Effect::Record { fields },
     };
     cx.global_mut::<Publications>().requests.insert(admission, publication);
 }
@@ -69,7 +50,6 @@ pub(super) fn track_kv(
     let publication = Publication {
         account: drafts::account(cx).expect("editor write owns an account"),
         draft,
-        conflicted: false,
         effect: Effect::Kv { key, value },
     };
     cx.global_mut::<Publications>().values.insert((owner, sequence), publication);
@@ -108,7 +88,7 @@ pub(super) fn receive(response: &WorkerResponse, cx: &mut App) {
     let Some(admission) = response.credit.as_ref().map(|credit| credit.admission()) else {
         return;
     };
-    let Some(mut publication) = cx.global_mut::<Publications>().requests.remove(&admission) else {
+    let Some(publication) = cx.global_mut::<Publications>().requests.remove(&admission) else {
         return;
     };
     let acknowledged = response.result.is_ok()
@@ -119,24 +99,9 @@ pub(super) fn receive(response: &WorkerResponse, cx: &mut App) {
             (Effect::Permissions, Some(Reply::Permissions { permissions_updated: true })) => {
                 publication.draft.entry.is_none()
             }
-            (Effect::Record { .. }, Some(Reply::Object(result))) => {
-                publication.draft.entry == Some(result.database.entry)
-                    && publication.draft.volume == result.database.volume
-                    && matches!(&publication.draft.body, BrowserDraftBody::Record(draft) if draft.object == result.object.object_id)
-            }
             _ => false,
         };
     if acknowledged {
-        if let (Effect::Record { fields }, Some(Reply::Object(result))) =
-            (&mut publication.effect, &response.browser_reply)
-        {
-            let count = fields.len();
-            fields.retain(|field, values| {
-                result.object.fields.get(field).and_then(|cell| cell.values.as_ref())
-                    == values.as_ref()
-            });
-            publication.conflicted = fields.len() != count;
-        }
         saved(publication, cx);
     }
 }
@@ -209,7 +174,6 @@ fn saved(publication: Publication, cx: &mut App) {
     let applied_whole_draft = match &publication.draft.body {
         BrowserDraftBody::Permissions(state) => !state.adding_grant,
         BrowserDraftBody::Kv(_) => true,
-        BrowserDraftBody::Record(_) => false,
     };
     if applied_whole_draft && drafts::remove_if(id, &publication.draft, cx) {
         return;
@@ -244,17 +208,6 @@ fn saved(publication: Publication, cx: &mut App) {
                 base.offset = 0;
                 base.total_bytes = value.len() as u64;
                 base.bytes.clone_from(value);
-            }
-        }
-        (
-            BrowserDraftBody::Record(current_record),
-            Effect::Record { fields },
-            BrowserDraftBody::Record(submitted),
-        ) => {
-            current_record.changed_during_edit |= publication.conflicted;
-            if browser::settle_record_publication(current_record, submitted, fields) {
-                drafts::remove(id, cx);
-                return;
             }
         }
         _ => return,

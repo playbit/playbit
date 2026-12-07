@@ -101,7 +101,7 @@ pub(super) fn init(
     project.finish()?;
     playbit::diagnostic!("Created src, playbit.toml, the app icon and README.md");
     playbit::diagnostic!(
-        "Run the app with `pb run` and use `pb schema-gen src/schema.json` if you change the schema"
+        "Run the app with `pb run` and use `pb schema-gen src/schema.pbdoc-schema` if you change the schema"
     );
     Ok(
         json!({"source":directory,"volume":root,"timing_us":{"total":started.elapsed().as_micros()}}),
@@ -233,6 +233,7 @@ struct Options {
     template: bool,
     verbose: bool,
     trace: bool,
+    incognito: bool,
     gas_limit: Option<NonZeroU64>,
     sdk: crate::sdk::Policy,
     root: Option<Id>,
@@ -294,7 +295,13 @@ impl Options {
             }
             if matches!(
                 flag,
-                "--release" | "--native" | "--template" | "--verbose" | "--trace" | "--dev"
+                "--release"
+                    | "--native"
+                    | "--template"
+                    | "--verbose"
+                    | "--trace"
+                    | "--dev"
+                    | "--incognito"
             ) {
                 if inline.is_some() {
                     return Err(usage_error(format!("{flag} does not take a value")));
@@ -305,6 +312,7 @@ impl Options {
                     "--template" => value.template = true,
                     "--verbose" => value.verbose = true,
                     "--trace" => value.trace = true,
+                    "--incognito" => value.incognito = true,
                     "--dev" => value.namespace = Some("dev".into()),
                     _ => unreachable!(),
                 }
@@ -550,6 +558,7 @@ fn bundle(
     manifest: &Manifest,
     release: bool,
     template: bool,
+    profile: Option<&Path>,
     call: &impl Fn(Request) -> Result<Reply>,
 ) -> Result<(PathBuf, String)> {
     playbit::diagnostic!("Running `pb bundle`");
@@ -582,8 +591,7 @@ fn bundle(
     fs::create_dir_all(products)?;
     let temporary = products.join(format!(".staging-{}.pbapp", Id::generate()?));
     let mut file = fs::File::create_new(&temporary)?;
-    let mut id = String::new();
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<String> {
         manifest.write_bundle(directory, wasm, &mut file)?;
         file.sync_all()?;
         drop(file);
@@ -597,25 +605,42 @@ fn bundle(
             };
             Some(build_id)
         };
-        id = playbit::package::Package::open(&temporary)?.id()?;
+        let package = playbit::package::Package::open(&temporary)?;
+        let id = package.id()?;
         if expected.is_some_and(|expected| id != expected) {
             return Err("signed package identity differs from its receipt".into());
         }
         fs::rename(&temporary, &output)?;
         fs::File::open(products)?.sync_all()?;
-        Ok(())
+        if let Some(profile) = profile.filter(|_| !template) {
+            remember_bundle_source(profile, directory, &package);
+        }
+        Ok(id)
     })();
     if temporary.exists() {
         fs::remove_file(&temporary)?;
     }
-    result?;
+    let id = result?;
     playbit::diagnostic!("Creating {}:{id}", if template { "template" } else { "build" });
     Ok((output, id))
+}
+
+fn remember_bundle_source(profile: &Path, directory: &Path, package: &playbit::package::Package) {
+    // The signing reply binds the verified publisher to these exact bundle bytes.
+    let Some(certificate) = package.publisher_certificate() else { return };
+    let app = playbit::package::AppIdentity {
+        publisher: certificate.claims.publisher,
+        app_id: package.app_id().into(),
+    };
+    if let Err(error) = playbit::paths::app_source::remember(profile, &app, directory) {
+        playbit::diagnostic!("Could not remember the source folder: {error}");
+    }
 }
 
 pub(super) fn bundle_command(
     args: &[String],
     directory: &Path,
+    profile: Option<&Path>,
     call: &impl Fn(Request) -> Result<Reply>,
 ) -> Result<Value> {
     let options = Options::parse(
@@ -623,12 +648,13 @@ pub(super) fn bundle_command(
         &["--release", "--native", "--template", "--namespace", "--dev"],
         false,
     )?;
-    package_build(directory, &options.manifest(directory)?, &options, call)
+    package_build(directory, &options.manifest(directory)?, &options, profile, call)
 }
 
 pub(super) fn build_command(
     args: &[String],
     directory: &Path,
+    profile: Option<&Path>,
     call: &impl Fn(Request) -> Result<Reply>,
 ) -> Result<Value> {
     let options = Options::parse(
@@ -658,20 +684,22 @@ pub(super) fn build_command(
             },
         )?;
     }
-    package_build(directory, &manifest, &options, call)
+    package_build(directory, &manifest, &options, profile, call)
 }
 
 fn package_build(
     directory: &Path,
     manifest: &Manifest,
     options: &Options,
+    profile: Option<&Path>,
     call: &impl Fn(Request) -> Result<Reply>,
 ) -> Result<Value> {
     if options.native {
         let path = crate::native::bundle::bundle(directory, manifest, options.release, call)?;
         Ok(json!({"bundle":path}))
     } else {
-        let (path, id) = bundle(directory, manifest, options.release, options.template, call)?;
+        let (path, id) =
+            bundle(directory, manifest, options.release, options.template, profile, call)?;
         if options.template {
             Ok(json!({"bundle":path,"template":true}))
         } else {
@@ -731,7 +759,7 @@ pub(super) fn run(
     }
     let watch_setup_us = started.elapsed().as_micros();
     let (request, compiler_us) = if source_run {
-        let (request, compiler_us) = build_run_request(directory, &options, call)?;
+        let (request, compiler_us) = build_run_request(directory, profile, &options, call)?;
         #[cfg(target_os = "macos")]
         if let Some(watcher) = &mut watcher {
             watcher.record_artifact()?;
@@ -740,6 +768,20 @@ pub(super) fn run(
     } else {
         (run_selection_request(directory, &options)?, 0)
     };
+    if options.incognito {
+        #[cfg(all(target_os = "macos", feature = "desktop"))]
+        return incognito::run(
+            profile,
+            directory,
+            &options,
+            request.ok_or("Missing incognito app selection")?,
+            watcher,
+            (started, compiler_us, watch_setup_us),
+            call,
+        );
+        #[cfg(not(all(target_os = "macos", feature = "desktop")))]
+        return Err("Incognito app launch requires the macOS desktop composition".into());
+    }
     let (id, updated) = select_session(request, options.session.as_deref(), call)?;
     playbit::diagnostic!("{} session", if updated { "Updating" } else { "Opening" });
     let (prepared, instance) = open_selected_run(profile, &id, mounts, &options, call)?;
@@ -793,6 +835,7 @@ fn run_options(
             "--trace",
             "--gas-limit",
             "--native",
+            "--incognito",
         ],
         true,
     )?;
@@ -838,6 +881,12 @@ fn open_selected_run(
 }
 
 fn validate_run(options: &Options) -> Result<()> {
+    if options.incognito && options.session.is_some() {
+        return Err("--incognito starts a new run and cannot be used with --session".into());
+    }
+    if options.incognito && !options.fs.is_empty() {
+        return Err("--fs exposes a live host directory and cannot be used with --incognito".into());
+    }
     if options.gas_limit.is_some()
         && options.name.as_ref().is_some_and(|name| name.ends_with(".app"))
     {
@@ -907,6 +956,7 @@ fn run_selection_request(directory: &Path, options: &Options) -> Result<Option<R
 
 fn build_run_request(
     directory: &Path,
+    profile: &Path,
     options: &Options,
     call: &impl Fn(Request) -> Result<Reply>,
 ) -> Result<(Request, u128)> {
@@ -919,7 +969,14 @@ fn build_run_request(
             manifest.build_command(options.build_mode())?
         },
     )?;
-    let (bundle, _) = bundle(directory, &manifest, options.release, false, call)?;
+    let (bundle, _) = bundle(
+        directory,
+        &manifest,
+        options.release,
+        false,
+        (!options.incognito).then_some(profile),
+        call,
+    )?;
     let request = match &options.session {
         Some(session) => Request::UpdateSession { session: session.clone(), bundle },
         None => Request::CreateSession { bundle, root: options.root, user: options.user },
@@ -986,39 +1043,72 @@ fn watch_source(
     let (instance, build) = launched;
     let owner = crate::control::wait_owner(id, instance, call)?;
     let _logs = crate::logs::Follow::start(profile, &owner)?;
-    let mut packaged = (build, true);
     playbit::diagnostic!(
         "Watching source and build artifact. Ctrl-C ends watching; the session is retained."
     );
+    watch_updates(directory, options, UpdateTarget::Session(id), build, &mut watcher, call, || {
+        Ok(false)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn watch_updates(
+    directory: &Path,
+    options: &Options,
+    target: UpdateTarget<'_>,
+    build: String,
+    watcher: &mut crate::watch::SourceWatch,
+    call: &impl Fn(Request) -> Result<Reply>,
+    mut owner_event: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    use crate::watch::Change;
+
+    let mut packaged = (build, true);
     loop {
-        let change = watcher.next()?;
-        match update_source(
-            directory,
-            options,
-            id,
-            change.source,
-            &mut packaged,
-            &mut watcher,
-            call,
-        ) {
+        let (source, scheduling_us) = match watcher.next()? {
+            Change::Files { source, scheduling_us } => (source, scheduling_us),
+            Change::OwnerReady if owner_event()? => continue,
+            Change::OwnerReady => return Ok(()),
+            Change::SourceFailed(reason) => match target {
+                UpdateTarget::Session(_) => {
+                    return Err(format!("Source watching stopped: {reason}. The running app is retained. Run pb run again to resume watching.").into());
+                }
+                #[cfg(feature = "desktop")]
+                UpdateTarget::Incognito(_) => {
+                    playbit::diagnostic!(
+                        "Source watching stopped: {reason}. The incognito app is still running. Ctrl-C stops it and discards its changes."
+                    );
+                    continue;
+                }
+            },
+        };
+        match update_source(directory, options, target, source, &mut packaged, watcher, call) {
             Ok(Some(mut value)) => {
-                value["timing_us"]["notification_to_schedule"] = json!(change.scheduling_us);
+                value["timing_us"]["notification_to_schedule"] = json!(scheduling_us);
                 println!("{value}");
                 std::io::stdout().flush()?;
             }
             Ok(None) => {}
             Err(error) => playbit::diagnostic!(
-                "Development update failed: {error}. The last working app is retained; watching continues."
+                "Development update failed: {error}. The last working build is still running. Watching continues."
             ),
         }
     }
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum UpdateTarget<'a> {
+    Session(&'a str),
+    #[cfg(feature = "desktop")]
+    Incognito(Id),
+}
+
+#[cfg(target_os = "macos")]
 fn update_source(
     directory: &Path,
     options: &Options,
-    session: &str,
+    target: UpdateTarget<'_>,
     rebuild: bool,
     packaged: &mut (String, bool),
     watcher: &mut crate::watch::SourceWatch,
@@ -1043,7 +1133,7 @@ fn update_source(
         watcher.record_artifact()?;
     }
     let prepare = Instant::now();
-    let (bundle, build_id) = bundle(directory, &manifest, release, false, call)?;
+    let (bundle, build_id) = bundle(directory, &manifest, release, false, None, call)?;
     let bundle_us = prepare.elapsed().as_micros();
     // Our compiler's artifact notification may arrive after its source event.
     // Content identity suppresses that duplicate without a delay or timestamp guess.
@@ -1052,7 +1142,13 @@ fn update_source(
     }
     *packaged = (build_id, false);
     let service = Instant::now();
-    let result = call(Request::UpdateSession { session: session.into(), bundle })?;
+    let result = call(match target {
+        UpdateTarget::Session(session) => {
+            Request::UpdateSession { session: session.into(), bundle }
+        }
+        #[cfg(feature = "desktop")]
+        UpdateTarget::Incognito(instance) => Request::UpdateIncognito { instance, bundle },
+    })?;
     packaged.1 = true;
     let service_us = service.elapsed().as_micros();
     let Reply::Developer(DeveloperReply::Updated { update, resolved_build_id, .. }) = &result
@@ -1064,15 +1160,26 @@ fn update_source(
     } else {
         playbit::diagnostic!("Development update is blocked: {}", serde_json::to_string(update)?);
     }
-    let channel = playbit::engine::profile::resolve_environment()?.1;
-    let reference = playbit::engine::session_presentation::reference_from_reply(
-        call(Request::SessionReference { session: session.into() })?,
-        channel,
-    )?;
-    let result = crate::human_reply(&result, channel, call)?;
-    Ok(Some(json!({"event":"development_update","session":reference.code(),"result":result,
-        "timing_us":{"compiler":compiler_us,"bundle":bundle_us,"service_request":service_us,
-            "total":started.elapsed().as_micros()}})))
+    let timing = json!({"compiler":compiler_us,"bundle":bundle_us,"service_request":service_us,
+        "total":started.elapsed().as_micros()});
+    let event = match target {
+        UpdateTarget::Session(session) => {
+            let channel = playbit::engine::profile::resolve_environment()?.1;
+            let reference = playbit::engine::session_presentation::reference_from_reply(
+                call(Request::SessionReference { session: session.into() })?,
+                channel,
+            )?;
+            let result = crate::human_reply(&result, channel, call)?;
+            json!({"event":"development_update","session":reference.code(),"result":result,
+                "timing_us":timing})
+        }
+        #[cfg(feature = "desktop")]
+        UpdateTarget::Incognito(instance) => json!({
+            "event":"development_update","instance":instance,"build_id":resolved_build_id,
+            "update":update,"timing_us":timing,
+        }),
+    };
+    Ok(Some(event))
 }
 
 /// Preparation admits account/cache work only, never an engine-owned VM.
@@ -1157,6 +1264,7 @@ fn launch_with_grants(
 pub(super) fn publish(
     args: &[String],
     directory: &Path,
+    profile: &Path,
     call: &impl Fn(Request) -> Result<Reply>,
 ) -> Result<Reply> {
     let mut options =
@@ -1180,7 +1288,7 @@ pub(super) fn publish(
                 manifest.build_command(options.build_mode())?
             },
         )?;
-        bundle(directory, &manifest, true, false, call)?.0
+        bundle(directory, &manifest, true, false, Some(profile), call)?.0
     };
     call(Request::PublishApp { bundle, notes: options.notes.unwrap_or_default() })
 }
@@ -1251,3 +1359,6 @@ pub(super) fn set_app_notes(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+mod incognito;

@@ -1,4 +1,5 @@
 //! Sidebar menus bind actions to stable identities, even when rows reorder.
+use super::application_browser::trash::ActionTarget;
 use super::*;
 use crate::runtime::MenuEntry;
 use crate::ui::desktop::popup;
@@ -130,13 +131,15 @@ impl Shell {
                 }
                 let host = host.clone();
                 let owner = window.window_handle();
+                let Some(current) = host.upgrade() else { return };
+                let trash_target = ActionTarget::new(current.read(cx), volume);
                 let activate = Rc::new(move |action, cx: &mut App| {
                     let Some(host) = host.upgrade() else { return };
                     if !host.read(cx).volumes.iter().any(|row| row.id == volume) {
                         return;
                     }
                     if action == 1 {
-                        Self::confirm_delete_volume(&host, volume, owner, cx);
+                        Self::confirm_trash_volume(&host, trash_target.clone(), owner, cx);
                     } else if action == 3 {
                         host.update(cx, |host, cx| host.rename_volume(volume, cx));
                     } else if action == 2 {
@@ -156,7 +159,7 @@ impl Shell {
                     event.position,
                     [
                         (3, "Rename", "menu-rename", false),
-                        (1, "Delete…", "menu-delete", true),
+                        (1, "Move to Trash…", "volume-trash", true),
                         (2, "Duplicate", "menu-duplicate", false),
                         (4, "Reveal in Finder", "menu-finder", false),
                     ]
@@ -178,46 +181,42 @@ impl Shell {
             }))
         });
     }
-    fn confirm_delete_volume(
+    fn confirm_trash_volume(
         host: &Entity<Self>,
-        volume: crate::store::Id,
+        target: ActionTarget,
         owner: gpui::AnyWindowHandle,
         cx: &mut App,
     ) {
-        if host.read(cx).delete_volume_prompt {
+        let volume = target.volume;
+        if host.read(cx).trash_volume_prompt || !target.current(host.read(cx)) {
             return;
         }
         let Some(row) = host.read(cx).volumes.iter().find(|row| row.id == volume) else { return };
-        let title = format!("Delete “{}”?", row.name);
+        let title = format!("Move “{}” to Trash?", row.name);
+        let detail = "Apps using this volume keep access until collection. After at least \
+             30 days in Trash, the engine can permanently remove it from your account. \
+             Until then, you can restore it from Trash.";
         let response = owner.update(cx, |_, window, cx| {
             window.prompt(
                 gpui::PromptLevel::Warning,
                 &title,
-                Some(
-                    "This deletes the volume from your account on all your devices. \
-                     Apps using it will lose access. This can’t be undone.",
-                ),
+                Some(detail),
                 &[
                     gpui::PromptButton::Cancel("Cancel".into()),
-                    gpui::PromptButton::Ok("Delete".into()),
+                    gpui::PromptButton::Ok("Move to Trash".into()),
                 ],
                 cx,
             )
         });
         let Ok(response) = response else { return };
-        host.update(cx, |host, _| host.delete_volume_prompt = true);
+        host.update(cx, |host, _| host.trash_volume_prompt = true);
         let host = host.downgrade();
         cx.spawn(async move |cx| {
             let confirmed = response.await == Ok(1);
             let _ = host.update(cx, |host, cx| {
-                host.delete_volume_prompt = false;
+                host.trash_volume_prompt = false;
                 if confirmed && host.volumes.iter().any(|row| row.id == volume) {
-                    host.error = host
-                        .send
-                        .send(Request::DeleteVolume { volume })
-                        .err()
-                        .unwrap_or_default()
-                        .into();
+                    target.send(host, Request::TrashVolume { volume });
                 }
                 cx.notify();
             });
@@ -268,7 +267,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn delete_confirmation_cancels_and_targets_the_original_volume(cx: &mut gpui::TestAppContext) {
+    fn trash_confirmation_cancels_and_targets_the_original_volume(cx: &mut gpui::TestAppContext) {
         let (send, requests, errors) = worker_queue::channel();
         let (_responses, receive) = async_channel::bounded(1);
         let volume = crate::store::Volume {
@@ -303,20 +302,38 @@ mod tests {
         cx.run_until_parked();
         while requests.try_recv().is_ok() {}
         let owner = host.read_with(cx, |host, _| host.sessions_window.unwrap().into());
+        let prompt = |cx: &mut App| {
+            let target = ActionTarget::new(host.read(cx), volume.id);
+            Shell::confirm_trash_volume(&host, target, owner, cx);
+        };
         cx.update(|cx| {
-            Shell::confirm_delete_volume(&host, volume.id, owner, cx);
-            Shell::confirm_delete_volume(&host, volume.id, owner, cx);
+            prompt(cx);
+            prompt(cx);
         });
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
         assert!(requests.try_recv().is_err());
-        cx.update(|cx| Shell::confirm_delete_volume(&host, volume.id, owner, cx));
-        cx.simulate_prompt_answer("Delete");
+        cx.update(prompt);
+        host.update(cx, |host, _| host.account.id = crate::store::Id::generate().unwrap());
+        cx.simulate_prompt_answer("Move to Trash");
+        cx.run_until_parked();
+        assert!(requests.try_recv().is_err(), "both accounts can list the same shared volume");
+        cx.update(prompt);
+        host.update(cx, |host, _| {
+            let gate = host.send.gate();
+            gate.pause();
+            gate.resume();
+        });
+        cx.simulate_prompt_answer("Move to Trash");
+        cx.run_until_parked();
+        assert!(requests.try_recv().is_err(), "a replacement connection requires a fresh decision");
+        cx.update(prompt);
+        cx.simulate_prompt_answer("Move to Trash");
         cx.run_until_parked();
         assert!(
-            matches!(requests.try_recv().unwrap(), worker_queue::Message::Request(worker_queue::QueuedRequest { request: Request::DeleteVolume { volume: id }, .. }) if id == volume.id)
+            matches!(requests.try_recv().unwrap(), worker_queue::Message::Request(worker_queue::QueuedRequest { request: Request::TrashVolume { volume: id }, .. }) if id == volume.id)
         );
         assert!(requests.try_recv().is_err());
     }

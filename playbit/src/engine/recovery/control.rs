@@ -42,7 +42,7 @@ impl Control {
     pub(crate) fn execute(
         self,
         remote: &mut Remote,
-        store: &LocalStore,
+        store: &std::sync::Arc<LocalStore>,
         canceled: &crate::engine::cancellation::Canceled,
     ) -> Result<Outcome> {
         if !remote.enrolled() {

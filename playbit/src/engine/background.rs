@@ -17,6 +17,7 @@ use std::{
 };
 
 use super::cancellation::Canceled;
+use super::updates::SessionUpdate;
 
 struct NotifyCompletion(Arc<Wake>, Arc<AtomicBool>);
 impl Drop for NotifyCompletion {
@@ -48,7 +49,7 @@ impl Drop for NetworkTicket {
 
 type TransferResult = (
     remote::Remote,
-    std::result::Result<NetworkResult, String>,
+    Result<NetworkResult>,
     BTreeMap<String, std::result::Result<updates::PreparedUpdate, String>>,
 );
 
@@ -150,7 +151,13 @@ impl NetworkTask {
                 | NetworkWork::Synchronize
                 | NetworkWork::ContinueSynchronization(_)
         );
-        let recovers_gaps = matches!(work, NetworkWork::RecoverGaps);
+        let recovers_subscriptions = matches!(
+            work,
+            NetworkWork::RecoverGaps
+                | NetworkWork::Reconnect
+                | NetworkWork::Synchronize
+                | NetworkWork::ContinueSynchronization(_)
+        );
         let apps = self.path.join(crate::paths::BUILDS);
         let result = match work {
             NetworkWork::SynchronizeSelections(_) => Ok(NetworkResult::Synchronized),
@@ -174,22 +181,25 @@ impl NetworkTask {
             NetworkWork::Control(control) => control
                 .execute(&mut self.remote, &self.store, &self.canceled)
                 .map(NetworkResult::Control),
-            NetworkWork::Reconnect => {
-                self.remote.reconnect(&self.store).map(|()| NetworkResult::Synchronized)
-            }
-            NetworkWork::InitializeVolumes => {
-                self.remote.initialize_volumes(&self.store).map(|()| NetworkResult::Synchronized)
-            }
-            NetworkWork::RecoverGaps => {
-                self.remote.recover_gaps(&self.store).map(|()| NetworkResult::Synchronized)
-            }
+            NetworkWork::Reconnect => self
+                .remote
+                .reconnect(&self.store, &self.active)
+                .map(|()| NetworkResult::Synchronized),
+            NetworkWork::InitializeVolumes => self
+                .remote
+                .initialize_volumes(&self.store, &self.active)
+                .map(|()| NetworkResult::Synchronized),
+            NetworkWork::RecoverGaps => self
+                .remote
+                .recover_gaps(&self.store, &self.active)
+                .map(|()| NetworkResult::Synchronized),
             NetworkWork::Synchronize | NetworkWork::ContinueSynchronization(_) => {
                 let continuation = if let NetworkWork::ContinueSynchronization(state) = work {
                     Some(state)
                 } else {
                     None
                 };
-                self.remote.synchronize_next(&self.store, continuation).map(|next| {
+                self.remote.synchronize_next(&self.store, continuation, &self.active).map(|next| {
                     next.map_or(NetworkResult::Synchronized, NetworkResult::SynchronizationPending)
                 })
             }
@@ -202,12 +212,19 @@ impl NetworkTask {
         };
         let result = match result {
             Err(error)
-                if (initializes_sources && self.remote.initialization_retrying(error.as_ref()))
-                    || (recovers_gaps && self.remote.gap_readiness_retrying(error.as_ref())) =>
+                if ((initializes_sources || recovers_subscriptions)
+                    && self.remote.initialization_retrying(error.as_ref()))
+                    || (recovers_subscriptions
+                        && self.remote.recovery_retrying(error.as_ref())) =>
             {
                 Ok(NetworkResult::InitializationPending(error.to_string()))
             }
-            result => result.map_err(|error| super::failure::message(&self.path, error.as_ref())),
+            // A full-sync catalog denial carries its session through completion.
+            // Prepare other diagnostics here before returning the network lane.
+            Err(error) if remote::denied_catalog_sessions(error.as_ref()).is_empty() => {
+                Err(super::failure::message(&self.path, error.as_ref()).into())
+            }
+            result => result,
         };
         for id in self.sessions {
             if matches!(result, Ok(NetworkResult::SynchronizationPending(_))) {
@@ -395,12 +412,14 @@ impl Engine {
             NetworkWork::Synchronize
         };
         self.begin_network_work(work)?;
-        if self.background.as_ref().is_some_and(|transfer| {
-            !transfer.diagnostic
-                && !transfer.diagnostic_read
-                && transfer.recovery_control != Some(recovery::control::Kind::Status)
-        }) {
-            self.joined_for_open = None;
+        if self.opening_result.as_ref().is_some_and(|result| result.kind == TransferKind::Complete)
+            && self.background.as_ref().is_some_and(|transfer| {
+                !transfer.diagnostic
+                    && !transfer.diagnostic_read
+                    && transfer.recovery_control != Some(recovery::control::Kind::Status)
+            })
+        {
+            self.opening_result = None;
         }
         Ok(self.network_request_ticket(control))
     }
@@ -498,9 +517,25 @@ impl Engine {
         Ok(())
     }
     pub(super) fn prepare_session(&mut self, id: &str) -> Result<Reply> {
-        self.finish_join_open(id);
         self.services.store.retain_session(id)?;
-        self.prepare_existing_session(self.services.store.session(id)?, false)
+        let reply = self.prepare_existing_session(self.services.store.session(id)?, false)?;
+        // A rejected retry leaves the previous opener's terminal result intact.
+        let prior = self.opening_result.take_if(|result| result.session.as_deref() == Some(id));
+        if prior.is_some() {
+            self.state_changed();
+        }
+        if matches!(reply, Reply::SessionPrepared(_))
+            && prior.is_some_and(|open| {
+                open.kind == TransferKind::Failed && open == self.transfer_result
+            })
+        {
+            self.transfer_result = TransferStatus {
+                kind: TransferKind::Complete,
+                session: Some(id.to_owned()),
+                ..Default::default()
+            };
+        }
+        Ok(reply)
     }
 
     // A surviving process on another device keeps its session authority after
@@ -550,10 +585,15 @@ impl Engine {
         if !recovering_owner {
             self.services.store.record_session_use(id)?;
         }
+        let invitation = self.services.store.session_reference(id)?.link(self.channel());
+        // The cache and data can become ready without another join worker.
+        if matches!(self.updates.get(id), Some(SessionUpdate::Opening(_))) {
+            self.updates.remove(id);
+        }
         Ok(Reply::SessionPrepared(super::reply::PreparedSession {
-            invitation: self.services.store.session_reference(id)?.link(self.channel()),
+            invitation,
             availability: self.availability_cache.clone(),
-            update: self.updates.get(id).cloned(),
+            update: self.updates.get(id).map(|update| update.status().clone()),
             session,
         }))
     }
@@ -606,7 +646,7 @@ impl Engine {
                         .into(),
                 );
             }
-            self.joined_for_open = None;
+            self.opening_result = None;
             self.pending_join = session;
             self.transfer_result = TransferStatus {
                 kind: TransferKind::Running,
@@ -619,7 +659,7 @@ impl Engine {
         }
         let reply =
             self.begin_network_work(session.map_or(NetworkWork::Synchronize, NetworkWork::Join))?;
-        self.joined_for_open = None;
+        self.opening_result = None;
         Ok(reply)
     }
     pub(super) fn start_update_check(&mut self, session: String) -> Result<Reply> {
@@ -635,7 +675,7 @@ impl Engine {
         // The same one-session continuation used by a multi-session transfer:
         // resolve/prepare this selection and report completion, without sync.
         let reply = self.begin_network_work(NetworkWork::CheckUpdate(session))?;
-        self.joined_for_open = None;
+        self.opening_result = None;
         Ok(reply)
     }
     fn begin_network_work(&mut self, work: NetworkWork) -> Result<Reply> {
@@ -875,7 +915,7 @@ impl Engine {
         Ok(())
     }
     pub(super) fn disconnect_network(&mut self) -> Result<()> {
-        self.joined_for_open = None;
+        self.opening_result = None;
         if let Some(session) = self.pending_join.take() {
             self.services.store.pause_invitation(&session, true)?;
         }
@@ -1035,21 +1075,38 @@ impl Engine {
     // Keep that handoff available while World initialization reports its own
     // progress and failures through the account status and explicit Sync ticket.
     pub(super) fn opening_transfer_status(&self) -> TransferStatus {
-        if let Some(session) = &self.joined_for_open {
-            return TransferStatus {
-                kind: TransferKind::Complete,
-                session: Some(session.clone()),
-                ..Default::default()
-            };
-        }
-        self.transfer_status()
+        self.opening_result.clone().unwrap_or_else(|| self.transfer_status())
     }
 
     fn finish_join_open(&mut self, session: &str) {
-        if self.joined_for_open.as_deref() == Some(session) {
-            self.joined_for_open = None;
+        if self.opening_result.as_ref().is_some_and(|result| {
+            result.kind == TransferKind::Complete && result.session.as_deref() == Some(session)
+        }) {
+            self.opening_result = None;
             self.state_changed();
         }
+    }
+
+    pub(super) fn retire_failed_open(&mut self, id: &str) {
+        let Some(open) = self.opening_result.as_ref().filter(|result| {
+            result.kind == TransferKind::Failed && result.session.as_deref() == Some(id)
+        }) else {
+            return;
+        };
+        // Independently collected sync and update results can replace either
+        // account field while the opener still owns its original terminal reply.
+        if &self.transfer_result == open {
+            self.transfer_result = TransferStatus {
+                kind: TransferKind::Paused,
+                session: Some(id.into()),
+                ..Default::default()
+            };
+        }
+        if matches!(self.updates.get(id), Some(SessionUpdate::Opening(update)) if Some(update) == open.update.as_ref())
+        {
+            self.updates.remove(id);
+        }
+        self.state_changed();
     }
 
     pub(super) fn transfer_status(&self) -> TransferStatus {
@@ -1079,7 +1136,7 @@ impl Engine {
         transfer
     }
     pub(super) fn cancel_transfer(&mut self) -> Result<()> {
-        self.joined_for_open = None;
+        self.opening_result = None;
         if let Some(session) = self.pending_join.clone() {
             return self.cancel_invitation_transfer(&session);
         }
@@ -1337,13 +1394,13 @@ impl Engine {
                     if canceled {
                         self.updates.insert(
                             id,
-                            UpdateStatus {
+                            SessionUpdate::Build(UpdateStatus {
                                 kind: UpdateKind::Paused,
                                 build_id: None,
                                 message:
                                     "Local update canceled; publication may already have completed"
                                         .into(),
-                            },
+                            }),
                         );
                     } else {
                         self.finish_update(&id, prepared);
@@ -1354,7 +1411,7 @@ impl Engine {
                 } = &mut outcome.value
                 {
                     // Publication and local adoption have distinct outcomes.
-                    *update = self.updates.get(session).cloned();
+                    *update = self.updates.get(session).map(|update| update.status().clone());
                     *resolved_build_id = Some(
                         self.services
                             .store
@@ -1458,7 +1515,7 @@ impl Engine {
     fn complete_synchronization(
         &mut self,
         transfer: Transfer,
-        result: std::result::Result<NetworkResult, String>,
+        result: Result<NetworkResult>,
         updates: BTreeMap<String, std::result::Result<updates::PreparedUpdate, String>>,
         incoming_result: Result<()>,
     ) -> Result<()> {
@@ -1473,6 +1530,11 @@ impl Engine {
         if let Ok(NetworkResult::SynchronizationPending(continuation)) = result {
             self.synchronization = Some(continuation);
             return incoming_result;
+        }
+        if let Some(session) = &transfer.session {
+            // Each join prepares its own candidate. Only this attempt's update
+            // may supply its failure detail, including any rejected build ID.
+            self.updates.remove(session);
         }
         self.finish_synchronization_updates(&transfer, &result, updates);
         if let Ok(NetworkResult::InitializationPending(message)) = result {
@@ -1496,22 +1558,32 @@ impl Engine {
                 return incoming_result;
             }
         }
-        let result = result
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
-            .and_then(|result| {
-                self.finish_synchronized_session(
-                    &transfer.session,
-                    !matches!(result, NetworkResult::OwnerSessionPrepared),
-                )
-            });
+        let result = result.and_then(|result| {
+            self.finish_synchronized_session(
+                &transfer.session,
+                !matches!(result, NetworkResult::OwnerSessionPrepared),
+            )
+        });
+        self.catalog_denials = result
+            .as_ref()
+            .err()
+            .map(|error| remote::denied_catalog_sessions(error.as_ref()).to_vec())
+            .unwrap_or_default();
         self.transfer_result = self.synchronization_status(result, &transfer.session)?;
+        if self.transfer_result.kind == TransferKind::Failed {
+            if let Some((session, _)) = self.catalog_denials.first() {
+                self.transfer_result.session = Some(session.clone());
+            } else if transfer.session.is_some() && self.pending_join.is_none() {
+                self.opening_result = Some(self.transfer_result.clone());
+            }
+        }
         incoming_result
     }
 
     fn finish_synchronization_updates(
         &mut self,
         transfer: &Transfer,
-        result: &std::result::Result<NetworkResult, String>,
+        result: &Result<NetworkResult>,
         updates: BTreeMap<String, std::result::Result<updates::PreparedUpdate, String>>,
     ) {
         let _timing = crate::trace::Span::new("engine.background_updates");
@@ -1535,7 +1607,7 @@ impl Engine {
         let _timing = crate::trace::Span::new("engine.background_refresh");
         if let Some(session) = session {
             if let Some(update) = self.updates.get(session) {
-                return Err(update.message.clone().into());
+                return Err(update.status().message.clone().into());
             }
             let retained = self.services.store.session(session)?;
             self.services.store.admit_binding(
@@ -1550,7 +1622,11 @@ impl Engine {
                 self.services.store.complete_invitation(session)?;
                 self.stop_invitation_watch(session);
                 if self.pending_join.is_none() {
-                    self.joined_for_open = Some(session.clone());
+                    self.opening_result = Some(TransferStatus {
+                        kind: TransferKind::Complete,
+                        session: Some(session.clone()),
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -1590,10 +1666,12 @@ impl Engine {
                     // Unrelated synchronization may replace the global transfer
                     // result. Retain this session's failure until a retry adopts
                     // a ready candidate, just like consent/validation failures.
-                    self.updates.entry(id.clone()).or_insert_with(|| UpdateStatus {
-                        kind: UpdateKind::Failed,
-                        build_id: None,
-                        message: error.to_string(),
+                    self.updates.entry(id.clone()).or_insert_with(|| {
+                        SessionUpdate::Opening(UpdateStatus {
+                            kind: UpdateKind::Failed,
+                            build_id: None,
+                            message: error.to_string(),
+                        })
                     });
                 }
                 TransferStatus {
@@ -1601,7 +1679,10 @@ impl Engine {
                     progress: None,
                     session: session.clone(),
                     message: Some(super::failure::message(&self.services.path, error.as_ref())),
-                    update: session.as_ref().and_then(|id| self.updates.get(id)).cloned(),
+                    update: session
+                        .as_ref()
+                        .and_then(|id| self.updates.get(id))
+                        .map(|update| update.status().clone()),
                 }
             }
         })
@@ -1610,7 +1691,7 @@ impl Engine {
     fn complete_network_result(
         &mut self,
         remote: remote::Remote,
-        result: std::result::Result<NetworkResult, String>,
+        result: Result<NetworkResult>,
         updates: BTreeMap<String, std::result::Result<updates::PreparedUpdate, String>>,
         canceled: bool,
         incoming_result: Result<()>,
@@ -1641,8 +1722,13 @@ impl Engine {
         let paused_intent = transfer.disconnected.then_some(self.bootstrap_pending);
         self.remote = Some(remote);
         self.sample_gauges();
+        let caller_error = |error: Box<dyn std::error::Error + Send + Sync>| error.to_string();
         if transfer.enrollment {
-            self.complete_enrollment(result, canceled, transfer.disconnected)?;
+            self.complete_enrollment(
+                result.map_err(caller_error),
+                canceled,
+                transfer.disconnected,
+            )?;
             return incoming_result;
         }
         // The completion was observed while Remote still belonged to the
@@ -1655,7 +1741,7 @@ impl Engine {
         }
         // Every returned connection must resume an invitation observer which
         // was opened while the worker owned Remote, including data operations.
-        self.resume_invitation_watch()?;
+        let incoming_result = incoming_result.and(self.resume_invitation_watch());
         if matches!(&result, Ok(NetworkResult::SelectionUpdates)) {
             if transfer.canceled.raised() {
                 return incoming_result;
@@ -1669,7 +1755,7 @@ impl Engine {
         }
         if transfer.developer {
             self.complete_developer(
-                result,
+                result.map_err(caller_error),
                 updates,
                 canceled,
                 transfer.diagnostic_read,
@@ -1678,11 +1764,11 @@ impl Engine {
             return incoming_result;
         }
         if transfer.diagnostic {
-            self.complete_diagnostic(result, paused_intent)?;
+            self.complete_diagnostic(result.map_err(caller_error), paused_intent)?;
             return incoming_result;
         }
         if let Some(kind) = transfer.recovery_control {
-            self.complete_recovery_control(result, paused_intent, kind)?;
+            self.complete_recovery_control(result.map_err(caller_error), paused_intent, kind)?;
             return incoming_result;
         }
         self.complete_synchronization(transfer, result, updates, incoming_result)
@@ -1793,20 +1879,9 @@ pub(crate) mod tests {
         poller.delete(&socket).unwrap();
     }
 
-    #[allow(
-        clippy::type_complexity,
-        reason = "The fixture exposes the actual transfer completion payload."
-    )]
     pub(crate) fn transfer(
         engine: &mut Engine,
-    ) -> (
-        mpsc::SyncSender<(
-            remote::Remote,
-            std::result::Result<NetworkResult, String>,
-            BTreeMap<String, std::result::Result<updates::PreparedUpdate, String>>,
-        )>,
-        remote::Remote,
-    ) {
+    ) -> (mpsc::SyncSender<TransferResult>, remote::Remote) {
         let remote = engine.remote.take().unwrap();
         let (sender, receiver) = mpsc::sync_channel(1);
         engine.background = Some(Transfer {
@@ -1885,6 +1960,145 @@ pub(crate) mod tests {
                 [&session.id]["message"],
             "build content unavailable"
         );
+    }
+
+    #[test]
+    fn cache_ready_prepare_retires_only_the_opening_failure() {
+        for independent_update in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut engine = Engine::open(directory.path()).unwrap();
+            let root = engine.services.store.create_volume("World", true).unwrap();
+            let session =
+                engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
+            let cached =
+                directory.path().join(crate::paths::BUILDS).join(&session.resolved_build_id);
+            let downloaded = directory.path().join("downloaded-build");
+            std::fs::rename(&cached, &downloaded).unwrap();
+            let (sender, remote) = transfer(&mut engine);
+            engine.background.as_mut().unwrap().session = Some(session.id.clone());
+            let error = "build download interrupted";
+            sender.send((remote, Err(error.into()), BTreeMap::new())).unwrap();
+            notify(&engine);
+            engine.complete_background().unwrap();
+            assert_eq!(engine.status_snapshot().unwrap().updates[&session.id].message, error);
+
+            // A separate candidate check can report exactly the same error.
+            if independent_update {
+                engine.finish_update(&session.id, Err(error.into()));
+            }
+            std::fs::rename(downloaded, cached).unwrap();
+            if independent_update {
+                let store = engine.services.store.clone();
+                let link = store.invitation(&session.id, engine.channel()).unwrap();
+                store.remove_app(&session.app, true, false).unwrap();
+                let failed = engine.opening_transfer_status();
+                let rejected = engine.prepare_session(&session.id).unwrap_err();
+                assert!(matches!(
+                    rejected.downcast_ref(),
+                    Some(crate::store::Error::AccessDenied(_))
+                ));
+                assert_eq!(engine.opening_transfer_status(), failed);
+                assert_eq!(engine.status_snapshot().unwrap().transfer.kind, TransferKind::Idle);
+                store.preview_invitation(&link, engine.channel()).unwrap();
+            }
+            let Reply::SessionPrepared(prepared) = engine
+                .dispatch_reply(Request::PrepareSession { session: session.id.clone() })
+                .unwrap()
+            else {
+                panic!("the cached build should open locally");
+            };
+            assert_eq!(prepared.update.is_some(), independent_update);
+            let status = engine.status_snapshot().unwrap();
+            assert_eq!(status.updates.get(&session.id), prepared.update.as_ref());
+            assert_eq!(status.transfer.kind, TransferKind::Complete);
+        }
+    }
+
+    #[test]
+    fn removed_app_retires_a_failed_open_but_its_caller_can_collect_the_error() {
+        // Account removal can reach the catalog before or after a worker fails.
+        // Both interleavings must end the account warning, and a fresh invitation
+        // for the same hidden app must still report its own result.
+        for remove_first in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut engine = Engine::open(directory.path()).unwrap();
+            let store = engine.services.store.clone();
+            let root = store.create_volume("World", true).unwrap();
+            let session =
+                engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
+            let link = store.invitation(&session.id, engine.channel()).unwrap();
+            let (sender, remote) = transfer(&mut engine);
+            engine.background.as_mut().unwrap().session = Some(session.id.clone());
+            if remove_first {
+                store.remove_app(&session.app, true, false).unwrap();
+                assert_eq!(engine.status_snapshot().unwrap().transfer.kind, TransferKind::Running);
+            }
+            sender.send((remote, Err("volume permission".into()), BTreeMap::new())).unwrap();
+            notify(&engine);
+            engine.complete_background().unwrap();
+            let failed = engine.opening_transfer_status();
+            assert_eq!(failed.kind, TransferKind::Failed);
+            if !remove_first {
+                assert_eq!(engine.status_snapshot().unwrap().transfer, failed);
+                store.remove_app(&session.app, true, false).unwrap();
+            }
+            let status = engine.status_snapshot().unwrap();
+            assert_eq!(status.transfer.kind, TransferKind::Idle);
+            assert!(!status.updates.contains_key(&session.id));
+            assert_eq!(engine.opening_transfer_status(), failed);
+
+            let (sender, remote) = transfer(&mut engine);
+            sender.send((remote, Ok(NetworkResult::Synchronized), BTreeMap::new())).unwrap();
+            notify(&engine);
+            engine.complete_background().unwrap();
+            let status = engine.status_snapshot().unwrap();
+            assert_eq!(status.transfer.kind, TransferKind::Complete);
+            assert!(!status.updates.contains_key(&session.id));
+
+            // A new join can fail before it has restored the sidebar entry.
+            store.preview_invitation(&link, engine.channel()).unwrap();
+            let (sender, remote) = transfer(&mut engine);
+            engine.background.as_mut().unwrap().session = Some(session.id.clone());
+            sender.send((remote, Err("cannot download build".into()), BTreeMap::new())).unwrap();
+            notify(&engine);
+            engine.complete_background().unwrap();
+            let status = engine.status_snapshot().unwrap();
+            assert_eq!(status.transfer.kind, TransferKind::Failed);
+            assert_eq!(status.transfer.message.as_deref(), Some("cannot download build"));
+            assert_eq!(status.updates[&session.id].message, "cannot download build");
+            assert_eq!(status.transfer.update.as_ref(), status.updates.get(&session.id));
+            engine
+                .dispatch_reply(Request::PauseInvitation { session: session.id.clone() })
+                .unwrap();
+            assert_eq!(engine.status_snapshot().unwrap().transfer.kind, TransferKind::Paused);
+        }
+    }
+
+    #[test]
+    fn forgetting_after_worker_failure_preserves_the_openers_terminal_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(directory.path()).unwrap();
+        let root = engine.services.store.create_volume("World", true).unwrap();
+        let session =
+            engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
+        let (sender, remote) = transfer(&mut engine);
+        engine.background.as_mut().unwrap().session = Some(session.id.clone());
+        sender.send((remote, Err("world index denied".into()), BTreeMap::new())).unwrap();
+        notify(&engine);
+        engine.complete_background().unwrap();
+
+        engine.dispatch_reply(Request::ForgetSession { session: session.id.clone() }).unwrap();
+        let status = engine.status_snapshot().unwrap();
+        assert_eq!(status.transfer.kind, TransferKind::Paused);
+        assert!(!status.updates.contains_key(&session.id));
+        let Reply::Transfer { transfer } = engine.dispatch_reply(Request::TransferStatus).unwrap()
+        else {
+            panic!("expected terminal transfer reply");
+        };
+        assert_eq!(transfer.kind, TransferKind::Failed);
+        assert_eq!(transfer.session, Some(session.id));
+        assert_eq!(transfer.message.as_deref(), Some("world index denied"));
+        assert_eq!(transfer.update.unwrap().message, "world index denied");
     }
 
     #[test]
@@ -2479,11 +2693,12 @@ pub(crate) mod tests {
         assert!(!engine.network_request_complete(&ticket));
         assert!(engine.background_pending());
         let (send, remote) = transfer(&mut engine);
-        engine.background.as_mut().unwrap().session = Some(session.id);
+        engine.background.as_mut().unwrap().session = Some(session.id.clone());
         send.send((remote, Err("foreground open failed".into()), BTreeMap::new())).unwrap();
         notify(&engine);
         engine.complete_background().unwrap();
         assert!(!engine.network_request_complete(&ticket));
+        engine.dispatch_reply(Request::ForgetSession { session: session.id.clone() }).unwrap();
         assert!(engine.synchronization.take().is_some());
         let (send, remote) = transfer(&mut engine);
         send.send((remote, Err("original sync failed".into()), BTreeMap::new())).unwrap();
@@ -2495,6 +2710,12 @@ pub(crate) mod tests {
             "original sync failed"
         );
         assert!(engine.network_request_waiter.is_none());
+        let Reply::Transfer { transfer } = engine.dispatch_reply(Request::TransferStatus).unwrap()
+        else {
+            panic!("expected the opener's terminal result");
+        };
+        assert_eq!(transfer.session, Some(session.id));
+        assert_eq!(transfer.message.as_deref(), Some("foreground open failed"));
     }
 
     #[test]

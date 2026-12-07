@@ -86,7 +86,7 @@ impl Shell {
         }
         if let Some(browser) = &self.browser {
             browser.update(cx, |browser, cx| {
-                self.set_browser_volumes(browser);
+                self.set_browser_invitation(browser);
                 cx.notify();
             });
         }

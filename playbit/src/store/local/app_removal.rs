@@ -384,6 +384,8 @@ impl LocalStore {
             // until cleanup completes. Removing credentials denies fresh opens.
             tx.del(format!("volume/{id}").as_bytes())?;
             tx.del(format!("credentials/{id}").as_bytes())?;
+            // Reinstall can initialize fresh data at this same Local volume ID.
+            tx.del(format!("trash-volume/{id}").as_bytes())?;
         }
         Ok(())
     }
@@ -498,7 +500,7 @@ impl LocalStore {
         drop(profile);
         // This volume gate and the committed marker reserve the target.
         // Other apps can mutate their catalogs while its files are erased.
-        self.retire_app_volume_backings(id)?;
+        self.retire_app_volume_backings(id, &[])?;
         self.remove_local_blob_pins(id)?;
         self.remove_local_volume_metadata(id)?;
         let parent = self.path.join(crate::paths::VOLUMES);
@@ -550,7 +552,11 @@ impl LocalStore {
         Ok(())
     }
 
-    fn retire_app_volume_backings(&self, volume: Id) -> Result<()> {
+    pub(super) fn retire_app_volume_backings(
+        &self,
+        volume: Id,
+        reserved: &[crate::store::DatabaseId],
+    ) -> Result<Vec<DatabaseTransition<'_>>> {
         let mut cache = self
             .open
             .lock()
@@ -565,8 +571,14 @@ impl LocalStore {
             return Err(Error::LocalContention("local app data is still in use"));
         }
         let retired: Vec<_> = cache.by_id.extract_if(|key, _| target(key)).collect();
+        let mut guards = Vec::with_capacity(reserved.len());
+        for database in reserved {
+            let id = DatabaseKey::Volume(volume, *database);
+            assert!(cache.transitioning.insert(id), "unique retired backing reservation");
+            guards.push(DatabaseTransition { store: self, id });
+        }
         drop(cache);
         drop(retired);
-        Ok(())
+        Ok(guards)
     }
 }

@@ -3,12 +3,9 @@
 use super::{Failure, GuestHost, HostError, HostResult, LaneWork, Ready, Shared};
 use crate::{
     engine::{file_service, ipc, reply::Reply, session_instance::Context},
-    runtime::{
-        host::files::{
-            Action, Call, Output,
-            capacity::{MAX_FILES, Retention},
-        },
-        syscall::EventKind,
+    runtime::host::files::{
+        Action, Call, Output,
+        capacity::{MAX_FILES, Retention},
     },
 };
 use std::{
@@ -98,7 +95,7 @@ pub(super) fn ready(state: &mut super::State, output: &mut Vec<Ready>) {
     for token in tokens {
         let entry = state.file_entry_mut(token).expect("selected retained completion");
         entry.notified = true;
-        output.push(Ready { generation: entry.generation, token, kind: EventKind::DataReady });
+        output.push(Ready { generation: entry.generation, token });
     }
 }
 pub(super) fn defer(state: &mut super::State, ready: Ready) {

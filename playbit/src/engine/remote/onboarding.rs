@@ -116,6 +116,7 @@ impl Remote {
             return Err("AP account differs from local account".into());
         }
         let transport = self.authenticated_transport().ok_or("AP disconnected")?;
+        self.connection_status.set_agreement_failed(false);
         let confirmed = match self.exchange_agreement(store, &transport, store.agreement_pending()?)
         {
             // Let the connection owner retain its recovery scopes and retry budget.
@@ -134,6 +135,7 @@ impl Remote {
             *self.sync_connection.lock().expect("connection lock is not poisoned") =
                 Some(transport);
             self.blob_transfers.channel_connection.notify_waiters();
+            self.connection_status.set_agreement_failed(false);
             return Ok(());
         }
         // A restored AP may have lost the receipt. Retire any data workers still
@@ -141,6 +143,7 @@ impl Remote {
         if self.connection.is_some() {
             self.disconnect();
         }
+        self.connection_status.set_agreement_failed(true);
         confirmed.map_err(|source| AgreementCheckFailed {
             key_status: if store
                 .recovery_state()

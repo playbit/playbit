@@ -1,32 +1,30 @@
 # Data and images
 
-Start from the generated TODO's data operations and event loop. Read the
+Start from Little List’s data operations and event loop. Read the
 installed SDK source for signatures instead of guessing from other Rust UI
 libraries. `playbit-api` is the guest API; engine/store implementation crates
 are not app dependencies.
 
 ## Durable records
 
-Volumes contain named entries. A database entry has a schema with stable type
-and field IDs. Preserve existing IDs when extending it. The generated TODO
-demonstrates resolving entries, reading/establishing schemas, querying objects,
-creating records, editing fields, and reacting to `DataChanged`.
+Volumes contain named entries. Little List keeps its tasks in a docdb document
+backed by a bloblog declared under `session` in `playbit-volumes.json`.
+Use `SharedDoc::session` to share a document with participants in that session. Its `src/schema.pbdoc-schema` defines the types used
+by its Rust bindings. Use `pb schema-gen` after editing that file. For a
+key-value store, resolve the entry and use the SDK's KV calls to read and
+write binary keys and values.
 
-The initializer JSON describes a fresh root, not the live database. To change
-both the running app and future copies, update the live schema through supported
-operations and update the initializer accordingly. Inspect existing schemas
-before changing them; retain fields and records the task does not replace.
-
-Context handles belong to an instance/generation. Persist volume, entry, and
-object IDs when needed, then resolve current handles after launch/reload. Never
+The volume initializer declares entries to create on first use. To update an
+existing entry, write to it through its data API. Persist volume and entry IDs
+as needed and resolve current handles after launch or reload. Never
 save an `OperationHandle` or `VolumeHandle` as durable state.
 
 ## Attach and display an image
 
-Use a file entry in a volume and a typed file value on the TODO object. Keep the
+Use a file entry in a volume and keep its volume and entry IDs with the item. Keep the
 image bytes out of text fields and source code. `pb file-write VOLUME ENTRY PATH`
 imports bytes into an existing file entry; it does not create that entry. A
-fresh-volume initializer can declare file entries in `blobs` (15-byte hex `id`,
+fresh-volume initializer can declare file entries in `blobs` (base58 `id` encoding 15 bytes,
 `name`, `bytes`, and optional `mtime`). To prepare a separate image volume, use
 the bundled `playbit-mcp` tool's `initialize-root` operation with a fresh volume
 ID and a declaration, then explicitly mount that volume. Inspect its `tools/list`
@@ -38,8 +36,7 @@ The SDK declares `begin_file_selection`, but the current native app host returns
 increment, import a test image through the trusted tool workflow, and let the
 app select an already mounted volume and resolve a known file name with
 `begin_resolve_entry` / `take_resolve_entry`. Label that flow clearly; it is not
-a Mac file chooser. Cancel should leave the TODO unchanged. Store the selected
-file's durable volume/entry identity using the schema's file field.
+a Mac file chooser. Commit the selected file’s volume and entry IDs when the user confirms.
 
 `ViewEncoder::file_image` is explicitly documented as not rendered by shipping
 hosts. For this increment, support bounded JPEG attachments: read the volume
@@ -63,6 +60,6 @@ query pages. `WouldBlock` means wait for readiness, not retry on a timer.
 Keep rendering/input responsive during import or image loading and expose
 failure without reporting missing data as an empty successful result.
 
-For a TODO with images, demonstrate add/toggle, attach/display, picker cancel,
-and reopening with both the TODO and attachment retained. Check an existing row
+For a list with images, demonstrate add/toggle, attach/display, picker cancel,
+and reopening with both the list item and attachment retained. Check an existing row
 after hot reload. A successful build alone does not establish those behaviors.

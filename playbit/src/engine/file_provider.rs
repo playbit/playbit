@@ -55,40 +55,178 @@ pub fn require_system_profile(profile: &Path) -> Result<crate::release_channel::
 mod tests;
 
 #[cfg(all(target_os = "macos", feature = "process"))]
-pub(crate) struct Coordinator(Option<std::process::Child>);
+pub(crate) struct Coordinator {
+    child: std::process::Child,
+    watch: DriveWatch,
+    stream: UnixStream,
+}
+
+#[cfg(all(target_os = "macos", feature = "process"))]
+struct DriveWatch {
+    workers: std::sync::Weak<mpsc::SyncSender<Work>>,
+    snapshot: Arc<parking_lot::Mutex<Option<Snapshot>>>,
+    dirty: bool,
+    reader_waiting: bool,
+}
+
+#[cfg(all(target_os = "macos", feature = "process"))]
+struct Snapshot {
+    output: UnixStream,
+    revision: Value,
+}
+
 #[cfg(all(target_os = "macos", feature = "process"))]
 impl Coordinator {
-    pub(crate) fn start(profile: &Path) -> Result<Self> {
+    pub(crate) fn start(profile: &Path, provider: &Server) -> Result<Option<Self>> {
         let executable = std::env::current_exe()?;
         let Some(app) = executable
             .ancestors()
             .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
             .last()
         else {
-            return Ok(Self(None));
+            return Ok(None);
         };
         if let Err(error) = require_system_profile(profile) {
             crate::diagnostic!("File Provider is unavailable for this profile: {error}");
-            return Ok(Self(None));
+            return Ok(None);
         }
-        let helper = app.join("Contents/MacOS/Playbit");
-        let child = std::process::Command::new(helper)
+        let (output, input) = UnixStream::pair()?;
+        output.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let stream = output.try_clone()?;
+        let child = std::process::Command::new(app.join("Contents/MacOS/Playbit"))
             .arg("--file-provider-drives")
-            .stdin(std::process::Stdio::null())
+            .stdin(std::os::fd::OwnedFd::from(input))
             .stdout(std::process::Stdio::null())
             .env("PLAYBIT_PROFILE", profile)
             .spawn()?;
-        Ok(Self(Some(child)))
+        let watch = DriveWatch::new(output, provider);
+        Ok(Some(Self { child, watch, stream }))
+    }
+
+    pub(crate) fn stream(&self) -> &UnixStream {
+        &self.stream
+    }
+
+    /// Read only on kernel readiness. A stopped reader never occupies a worker
+    /// between frames. EOF disarms the watch; engine teardown reaps the child.
+    pub(crate) fn reader_ready(&mut self) -> bool {
+        use rustix::net::{RecvFlags, recv};
+        let mut byte = [0; 1];
+        match recv(&self.stream, &mut byte[..], RecvFlags::DONTWAIT) {
+            Ok((_, 1)) if byte == [SNAPSHOT_REQUEST] && !self.watch.reader_waiting => {
+                self.watch.reader_waiting = true;
+                self.watch.submit();
+                true
+            }
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => true,
+            _ => {
+                self.watch.reader_waiting = false;
+                false
+            }
+        }
+    }
+
+    pub(crate) fn changed(&mut self) {
+        self.watch.dirty = true;
+        self.watch.submit();
+    }
+
+    pub(crate) fn retry(&mut self) {
+        self.watch.submit();
     }
 }
+
+#[cfg(all(target_os = "macos", feature = "process"))]
+impl DriveWatch {
+    fn new(output: UnixStream, provider: &Server) -> Self {
+        Self {
+            workers: provider.workers.clone(),
+            snapshot: Arc::new(parking_lot::Mutex::new(Some(Snapshot {
+                output,
+                revision: Value::Null,
+            }))),
+            dirty: true,
+            reader_waiting: false,
+        }
+    }
+
+    fn submit(&mut self) {
+        // The queue/worker holds the only other reference until its write is
+        // complete. A full queue or an in-flight snapshot leaves one dirty bit;
+        // every worker completion wakes the engine to retry.
+        if self.dirty
+            && self.reader_waiting
+            && let Some(snapshot) = Arc::get_mut(&mut self.snapshot)
+            && snapshot.get_mut().is_some()
+            && let Some(workers) = self.workers.upgrade()
+            && workers.try_send(Work::Snapshot(self.snapshot.clone())).is_ok()
+        {
+            self.dirty = false;
+            self.reader_waiting = false;
+        }
+    }
+}
+
 #[cfg(all(target_os = "macos", feature = "process"))]
 impl Drop for Coordinator {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "process"))]
+impl Snapshot {
+    fn refresh(
+        &mut self,
+        profile: &Path,
+        store: &RwLock<std::sync::Weak<LocalStore>>,
+        blobs: &BlobTransport,
+    ) -> Result<()> {
+        let request = serde_json::to_vec(&json!({"op": "volumes", "after": self.revision}))?;
+        let response = {
+            let lease = store.read();
+            let store = lease.upgrade().ok_or("File Provider store is closed")?;
+            execute_system_request(profile, &store, blobs, &request)?
+        };
+        let value = response.finish(blobs)?;
+        self.revision = value["revision"].clone();
+        write_reply(&mut self.output, &value)
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "process"))]
+const SNAPSHOT_REQUEST: u8 = b'?';
+
+/// Request one frame after the previous update has been forwarded to Finder.
+#[cfg(all(target_os = "macos", feature = "process"))]
+pub fn next_snapshot(stream: &mut std::io::BufReader<UnixStream>) -> Result<Option<Vec<u8>>> {
+    use std::io::BufRead;
+    stream.get_mut().write_all(&[SNAPSHOT_REQUEST])?;
+    if stream.fill_buf()?.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(read_reply(stream)?))
+}
+
+/// Only the engine in this installation can supply Finder domain state.
+#[cfg(all(target_os = "macos", feature = "process"))]
+pub fn watch_input() -> Result<UnixStream> {
+    use std::os::fd::AsFd;
+    let input = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let expected = super::launch::executable_for(&std::env::current_exe()?)?.canonicalize()?;
+    verify_watch_input(&input, &expected)?;
+    Ok(input)
+}
+
+#[cfg(all(target_os = "macos", feature = "process"))]
+fn verify_watch_input(input: &UnixStream, expected: &Path) -> Result<()> {
+    if !input.peer_addr()?.is_unnamed() {
+        return Err("Finder watch requires an inherited engine socket pair".into());
+    }
+    super::process_identity::Peer::capture_at(input, Some(expected))?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -420,7 +558,7 @@ fn execute_request(
             let mut destination =
                 fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
             let result = (|| -> Result<()> {
-                if matches!(metadata.kind, EntryType::KvDb | EntryType::ObjectDb) {
+                if matches!(metadata.kind, EntryType::KvDb) {
                     destination
                         .write_all(DatabaseReference { volume, entry }.to_string().as_bytes())?;
                 } else if metadata.kind == EntryType::Blob {
@@ -526,7 +664,7 @@ fn execute_request(
         Request::Modify { volume, entry, parent, name, version, metadata, path } => {
             check_version(store, volume, entry, &version)?;
             let current = store.provider_item(volume, entry)?;
-            let database = matches!(current.kind, EntryType::KvDb | EntryType::ObjectDb);
+            let database = matches!(current.kind, EntryType::KvDb);
             let name = if name == current.filename {
                 store.entry(&access, volume, entry)?.info.name
             } else {
@@ -611,6 +749,13 @@ pub fn call(profile: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(&(bytes.len() as u32).to_le_bytes())?;
     stream.write_all(bytes)?;
+    read_reply(&mut stream)
+}
+
+/// Bounded frame shared by on-demand File Provider replies and the private
+/// snapshot stream inherited by the Finder watcher.
+#[cfg(all(target_os = "macos", feature = "process"))]
+fn read_reply(stream: &mut impl Read) -> Result<Vec<u8>> {
     let mut size = [0; 4];
     stream.read_exact(&mut size)?;
     let size = u32::from_le_bytes(size) as usize;
@@ -623,7 +768,14 @@ pub fn call(profile: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(all(target_os = "macos", feature = "process"))]
+enum Work {
+    Client(UnixStream),
+    Snapshot(Arc<parking_lot::Mutex<Option<Snapshot>>>),
+}
+
+#[cfg(all(target_os = "macos", feature = "process"))]
 pub struct Server {
+    workers: std::sync::Weak<mpsc::SyncSender<Work>>,
     cancel: UnixStream,
     identity: (u64, u64),
     active: Arc<AtomicUsize>,
@@ -650,11 +802,12 @@ impl Server {
         let (cancel, cancelled) = UnixStream::pair()?;
         let active = Arc::new(AtomicUsize::new(0));
         let changed = Arc::new(changed);
-        let (send, receive) = mpsc::sync_channel::<UnixStream>(WORKERS);
+        let (send, receive) = mpsc::sync_channel::<Work>(WORKERS);
+        let send = Arc::new(send);
+        let workers_sender = Arc::downgrade(&send);
         let receive = Arc::new(std::sync::Mutex::new(receive));
         let mut workers = Vec::with_capacity(WORKERS);
-        let store = services.provider_store.clone();
-        *store.write() = Arc::downgrade(&services.store);
+        let store = services.store_lease();
         for index in 0..WORKERS {
             let cancelled = cancelled.try_clone()?;
             let receive = receive.clone();
@@ -666,13 +819,26 @@ impl Server {
             workers.push(
                 std::thread::Builder::new().name(format!("file-provider-{index}")).spawn(
                     move || loop {
-                        let Ok(mut stream) =
-                            receive.lock().expect("provider queue poisoned").recv()
+                        let Ok(work) = receive.lock().expect("provider queue poisoned").recv()
                         else {
                             break;
                         };
-                        let _ = serve(&mut stream, &cancelled, &store, &blobs, &profile);
-                        active.fetch_sub(1, Ordering::AcqRel);
+                        match work {
+                            Work::Client(mut stream) => {
+                                let _ = serve(&mut stream, &cancelled, &store, &blobs, &profile);
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            Work::Snapshot(slot) => {
+                                let mut state = slot.lock();
+                                let snapshot =
+                                    state.as_mut().expect("one admitted Finder snapshot");
+                                if let Err(error) = snapshot.refresh(&profile, &store, &blobs) {
+                                    let _ = snapshot.output.shutdown(std::net::Shutdown::Write);
+                                    *state = None;
+                                    crate::diagnostic!("Finder volume watch ended: {error}");
+                                }
+                            }
+                        }
                         changed();
                     },
                 )?,
@@ -684,7 +850,7 @@ impl Server {
                 match accept_provider(&listener, &cancelled) {
                     Ok(Some(stream)) => {
                         admitted.fetch_add(1, Ordering::AcqRel);
-                        if send.try_send(stream).is_err() {
+                        if send.try_send(Work::Client(stream)).is_err() {
                             admitted.fetch_sub(1, Ordering::AcqRel);
                         }
                         changed();
@@ -701,7 +867,7 @@ impl Server {
                 let _ = worker.join();
             }
         })?;
-        Ok(Self { cancel, identity, active, path, thread: Some(thread) })
+        Ok(Self { workers: workers_sender, cancel, identity, active, path, thread: Some(thread) })
     }
     pub(crate) fn busy(&self) -> bool {
         self.active.load(Ordering::Acquire) != 0
@@ -793,7 +959,12 @@ fn serve(
         Ok(value) => value,
         Err(error) => error_response(error.as_ref()),
     };
-    let bytes = serde_json::to_vec(&reply)?;
+    write_reply(stream, &reply)
+}
+
+#[cfg(all(target_os = "macos", feature = "process"))]
+fn write_reply(stream: &mut UnixStream, reply: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec(reply)?;
     if bytes.len() > REPLY_BYTES {
         return Err("provider response exceeds limit".into());
     }

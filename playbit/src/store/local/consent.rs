@@ -411,7 +411,7 @@ mod tests {
                 &owner,
                 personal.id,
                 "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: Schema::default() },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
         let address =
@@ -430,7 +430,7 @@ mod tests {
             )
             .unwrap();
         let access = Access::session_version(store.account.id, &session.id, &v1);
-        assert!(store.schema(&access, address).is_err());
+        assert!(store.kv_keys(&access, address, None, None, 1).is_err());
         assert!(store.volume_details(&access, personal.id).is_err());
         assert!(
             store
@@ -450,9 +450,9 @@ mod tests {
             )
             .unwrap();
         let selection = store.personal_volume_selections(&session.id).unwrap().unwrap();
-        assert!(store.schema(&access, address).is_ok());
+        assert!(store.kv_keys(&access, address, None, None, 1).is_ok());
         assert!(store.volume_details(&access, personal.id).is_ok());
-        assert!(store.establish_schema(&access, address, &Schema::default()).is_err());
+        assert!(store.kv_put(&access, address, b"key", b"value").is_err());
         assert!(store.create_bloblog_in(&access, personal.id, folder.id, "Read-only").is_err());
         let later = store.create_volume("Later", true).unwrap();
         let later_entry = store
@@ -460,12 +460,12 @@ mod tests {
                 &owner,
                 later.id,
                 "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: Schema::default() },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
         let later_address =
             crate::store::volume_index::EntryAddress { volume: later.id, entry: later_entry.id };
-        assert!(store.schema(&access, later_address).is_err());
+        assert!(store.kv_keys(&access, later_address, None, None, 1).is_err());
         let other = store
             .create_session(
                 &crate::package::AppIdentity {
@@ -477,16 +477,20 @@ mod tests {
                 root.id,
             )
             .unwrap();
-        assert!(store.schema(&Access::session(store.account.id, &other.id), address).is_err());
+        assert!(
+            store
+                .kv_keys(&Access::session(store.account.id, &other.id), address, None, None, 1)
+                .is_err()
+        );
         let mut updated = session.clone();
         updated.selector = BuildSelector::Exact { build_id: v2.clone() };
         updated.resolved_build_id = v2.clone();
         store.adopt_session(&session, &updated).unwrap();
         let access = Access::session_version(store.account.id, &session.id, &v2);
-        assert!(store.schema(&access, address).is_ok());
+        assert!(store.kv_keys(&access, address, None, None, 1).is_ok());
         drop(store);
         let store = LocalStore::open(dir.path()).unwrap();
-        assert!(store.schema(&access, address).is_ok());
+        assert!(store.kv_keys(&access, address, None, None, 1).is_ok());
         assert_eq!(store.personal_volume_selections(&session.id).unwrap().unwrap(), selection);
         store
             .select_personal_volumes(
@@ -494,7 +498,7 @@ mod tests {
                 vec![PersonalVolumeGrant { volume: personal.id, write: true }],
             )
             .unwrap();
-        assert!(store.establish_schema(&access, address, &Schema::default()).is_ok());
+        assert!(store.kv_put(&access, address, b"key", b"value").is_ok());
         assert!(
             store
                 .create_database_in(
@@ -520,7 +524,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            store.schema(&access, address).is_err(),
+            store.kv_keys(&access, address, None, None, 1).is_err(),
             "revocation applies to existing host handles"
         );
         assert!(

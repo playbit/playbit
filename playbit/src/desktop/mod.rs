@@ -31,7 +31,7 @@ mod menus;
 mod new_session;
 mod personal;
 pub mod process_log;
-mod release_channel;
+mod schema_editor;
 mod session;
 mod session_dialog;
 mod session_icons;

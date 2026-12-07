@@ -1,6 +1,7 @@
 //! One transport pins an owned backing; no catalog or database is leaked.
 use super::*;
 use databases::Address;
+use key_value::KvAccess;
 
 pub(super) const BLIND_WORLD_PUSH: u32 = 2;
 
@@ -42,7 +43,8 @@ impl Sync {
                 let DatabaseId::Entry(entry) = address.database else {
                     return Err(Error::AccessDenied);
                 };
-                let current = host.kv_backing(&volume, entry, Permission::Write)?;
+                let current =
+                    host.kv_backing(&volume, entry, KvAccess::Replicate(Permission::Write))?;
                 if !Rc::ptr_eq(&self.database, &current) {
                     return Err(Error::Conflict);
                 }

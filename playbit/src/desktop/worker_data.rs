@@ -41,7 +41,7 @@ pub fn retained_bytes(call: &DataCall) -> Option<usize> {
     ) {
         return None;
     }
-    call.operation.validate(Default::default()).ok()?;
+    call.operation.validate().ok()?;
     // The queued source, context correlation and wire request can coexist.
     call.retained_bytes()?
         .checked_mul(3)?

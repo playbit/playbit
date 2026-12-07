@@ -86,7 +86,6 @@ impl Browser {
                 (self.shared_session().is_none() || account_owner)
                     && details.is_none_or(|details| {
                         details.readable
-                            && !details.schema_pending
                             && (details.backing_ready
                                 || matches!(details.entry.info.kind, EntryKind::Directory {}))
                     })

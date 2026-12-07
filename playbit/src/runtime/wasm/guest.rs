@@ -239,10 +239,6 @@ impl GuestInstance {
         self.update_state(|state| state.notify_data(generation, token))
     }
 
-    pub fn notify_creation(&mut self, generation: u64, token: u64) -> HostResult<()> {
-        self.update_state(|state| state.notify_creation(generation, token))
-    }
-
     pub fn notify_file_copy(&mut self, generation: u64, token: u64) -> HostResult<()> {
         self.update_state(|state| state.notify_file_copy(generation, token))
     }

@@ -14,6 +14,7 @@ use std::{
 };
 
 mod endpoint;
+mod volume_sweep;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 /// A private duplicate of the Engine's owner-wake descriptor. It is never
@@ -118,10 +119,15 @@ pub fn serve_with_ready(
             move || wake.notify(),
         )?
     };
-    crate::trace::mark("engine.ready");
-    ready()?;
     #[cfg(target_os = "macos")]
-    let _drives = super::file_provider::Coordinator::start(profile)?;
+    {
+        engine.finder_drives = super::file_provider::Coordinator::start(profile, &provider)?;
+        if let Some(drives) = &engine.finder_drives {
+            requests.watch_finder_reader(drives.stream())?;
+        }
+    }
+    ready()?;
+    crate::trace::mark("engine.ready");
     if let Err(error) = std::io::stdout()
         .write_all(crate::engine::ipc::ENGINE_READY)
         .and_then(|_| std::io::stdout().flush())
@@ -132,7 +138,12 @@ pub fn serve_with_ready(
     let start = Instant::now();
     let mut idle = super::idle::Idle::default();
     let mut outgoing = super::idle::Outgoing::default();
+    let mut sweep = volume_sweep::Schedule::new(start);
     while !STOP.load(Ordering::Acquire) {
+        #[cfg(target_os = "macos")]
+        if let Some(drives) = &mut engine.finder_drives {
+            drives.retry();
+        }
         if requests.endpoint_changed() {
             match endpoint.lost() {
                 Ok(false) => {}
@@ -176,7 +187,9 @@ pub fn serve_with_ready(
         let wait_deadline = deadline.filter(|at| {
             start.elapsed() < *at || !(engine.service_executor.pending() || engine.file_pending())
         });
-        requests.run_until(&mut engine, wait_deadline.map(|at| start + at))?;
+        let next_sweep = sweep.observe(Instant::now(), &engine);
+        let deadline = wait_deadline.map_or(next_sweep, |at| (start + at).min(next_sweep));
+        requests.run_until(&mut engine, Some(deadline))?;
         let (connected, generation) = requests.connections();
         let provider_busy = {
             #[cfg(target_os = "macos")]
@@ -207,6 +220,9 @@ pub fn serve_with_ready(
     // No further admission: the listener closes here, so a launcher's probe
     // fails at once instead of queuing behind an engine that is leaving.
     drop(requests);
+    drop(sweep);
+    #[cfg(target_os = "macos")]
+    drop(engine.finder_drives.take());
     #[cfg(target_os = "macos")]
     drop(provider);
     // The replacing instance allows three seconds. This leaves room for

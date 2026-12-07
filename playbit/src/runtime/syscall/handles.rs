@@ -1,7 +1,7 @@
 //! Scoped volume and pending-operation admission and retirement.
 use super::{
-    EntryAddress, EntryHandle, HostError, HostResult, Id, Opcode, OperationHandle,
-    PendingOperation, State, VolumeHandle, VolumeRights, abi,
+    EntryAddress, EntryHandle, HostError, HostResult, Id, OperationHandle, PendingOperation, State,
+    VolumeHandle, VolumeRights, abi,
 };
 
 pub(in crate::runtime) fn entry_address(
@@ -126,19 +126,4 @@ pub(in crate::runtime) fn consume_operation(
         }
         !consumed
     });
-}
-
-/// The adapter admits fixed output before taking a retained creation receipt.
-pub(in crate::runtime) fn poll_operation(
-    state: &mut State,
-    handle: OperationHandle,
-    opcode: Opcode,
-) -> HostResult<Id> {
-    if opcode != Opcode::ObjectCreatePoll {
-        return Err(HostError::Unsupported);
-    }
-    super::pending_data::take(state, handle, opcode, |_, result| match result {
-        crate::runtime::host::DataResult::Created(id) => Ok(*id),
-        _ => Err(HostError::Internal),
-    })
 }

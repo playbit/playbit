@@ -36,6 +36,18 @@ export async function webStorageFormatCases() {
     const handles = [];
     let database, store;
     try {
+        const apName = `playbit-format-ap-${crypto.randomUUID()}`; names.push(apName);
+        const legacy = await idb(apName, 1, db => {
+            db.createObjectStore('credentials').put('retained credential', 'active');
+            // The upgrade must open the descriptor written by v0.1.6.
+            db.createObjectStore('format').put({ format: 'playbit.web.ap-credentials', revision: 1,
+                required_read_features: [], required_write_features: [] }, 'current');
+        });
+        legacy.close();
+        const upgraded = await openMetadata(apName, 'credentials', 'playbit.web.ap-credentials');
+        check(upgraded.version === 2 && upgraded.objectStoreNames.contains('appends'), 'AP upgrade omitted durable appends');
+        check(await transaction(upgraded, 'credentials', 'readonly', store => store.get('active')) === 'retained credential', 'AP upgrade lost credentials');
+        upgraded.close(); await rejected(() => idb(apName, 1));
         const oldName = `playbit-format-old-${crypto.randomUUID()}`; names.push(oldName);
         const old = await idb(oldName, 1, db => db.createObjectStore('data').put('retained', 'identity')); old.close();
         await rejected(() => openMetadata(oldName, 'data', 'fixture.old'));

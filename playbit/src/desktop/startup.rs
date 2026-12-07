@@ -3,15 +3,15 @@ use super::*;
 use crate::engine::launch;
 
 pub(super) fn main_with_focus(focus_window: bool) {
-    match guest_app::main(focus_window) {
-        Ok(true) => return,
-        Ok(false) => (),
+    let args = match guest_app::main(focus_window) {
+        Ok(None) => return,
+        Ok(Some(args)) => args,
         Err(error) => {
             super::update::launch_error(&format!("Cannot open this app.\n\n{error}"));
             return;
         }
-    }
-    if let Err(error) = crate::engine::profile::initialize_gui() {
+    };
+    if let Err(error) = crate::engine::profile::initialize_gui_with_arguments(&args) {
         super::update::launch_error(&error.to_string());
         return;
     }

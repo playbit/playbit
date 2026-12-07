@@ -13,28 +13,23 @@ static PBSysResult probe_handle(PBSysResult result, void* output) {
 #include <stdlib.h>
 #include <string.h>
 #include "scenes.h"
-static const PBId type = {1}, field = {2};
+static const uint8_t checked_key[] = "done";
 static const uint8_t declaration[] =
     "{\"permissions\":{\"grants\":[]},\"databases\":[{"
     "\"id\":\"2d7dWtQMvj9WttA3mMnX\",\"name\":\"data\","
-    "\"kind\":{\"type\":\"object_db\",\"schema\":{\"types\":{\"8AQGAut7N92awznwCnjuR\":{"
-    "\"name\":\"Item\",\"deprecated\":false,\"fields\":{\"FKoXLpmDjH4AtzasQaUoq\":{"
-    "\"name\":\"done\",\"value_type\":{\"kind\":\"boolean\"},\"repeated\":false,\"deprecated\":false}}}}},"
-    "\"objects\":[{\"id\":\"NVCnWjeL6R5kqzNocNDiF\","
-    "\"type_id\":\"8AQGAut7N92awznwCnjuR\","
-    "\"fields\":{\"FKoXLpmDjH4AtzasQaUoq\":[{\"kind\":\"boolean\",\"value\":false}]}}]}}],\"blobs\":[]}";
+    "\"kind\":{\"type\":\"kv_db\"}}],\"blobs\":[]}";
 
-typedef enum Phase { RESOLVE, QUERY, READ, EDIT, IDLE } Phase;
+typedef enum Phase { RESOLVE, READ, EDIT, IDLE } Phase;
 typedef struct State {
     PBEntryHandle database;
-    PBId object;
     PBOperationHandle operation;
     Phase phase;
     unsigned initialized, destroyed, checked, dirty, opened;
 } State;
 
 static void read_begin(PBContext *ctx, State *s) {
-    assert(probe_handle(pb_object_read_begin(ctx,&s->database,&s->object,&field,1), &s->operation)==PB_OK);
+    PBKvRead query = {.size=sizeof(PBKvRead), .limit=1};
+    assert(probe_handle(pb_kv_read_begin(ctx, &s->database, checked_key, sizeof(checked_key)-1, &query), &s->operation)==PB_OK);
     s->phase=READ; s->dirty=0;
 }
 
@@ -61,39 +56,32 @@ static PBStatus turn(PBContext *ctx, void *state) {
             memcpy(&operation,data,sizeof(operation));
             assert(memcmp(&operation,&s->operation,sizeof(operation))==0);
             switch(s->phase) {
-                case RESOLVE: {
-                    assert(pb_entry_resolve_take(ctx,s->operation,&s->database)==PB_OK);
-                    PBQuery query = {.size=sizeof(PBQuery),.limit=2};memcpy(query.type_id, type, 16);
-                    assert(probe_handle(pb_object_query_begin(ctx,&s->database,&query), &s->operation)==PB_OK);
-                    s->phase=QUERY; break;
-                }
-                case QUERY: {
-                    PBObjectInfo objects[2] = {0};
-                    for (uint32_t i = 0; i < 2; i++) objects[i].size = sizeof(PBObjectInfo);
-                    PBPage page = {.size=sizeof(PBPage),.objects_data=objects,.objects_capacity=2,.objects_count=0,.objects_stride=sizeof(PBObjectInfo),.fields_stride=sizeof(PBField),.values_stride=sizeof(PBValue)};
-                    assert(pb_object_query_take(ctx,s->operation,&page)==PB_OK && page.objects_count==1);
-                    memcpy(s->object, objects[0].id, sizeof(PBId)); read_begin(ctx,s); break;
-                }
+                case RESOLVE:
+                    assert(pb_entry_resolve_take(ctx, s->operation, &s->database)==PB_OK);
+                    read_begin(ctx,s); break;
                 case READ: {
-                    PBField f = {.size=sizeof(PBField)}; PBValue v = {.size=sizeof(PBValue)};
-                    PBObject record = {.size=sizeof(PBObject),.fields_data=&f,.fields_capacity=1,.fields_count=0,.fields_stride=sizeof(PBField),.values_data=&v,.values_capacity=1,.values_count=0,.values_stride=sizeof(PBValue)};
-                    PBStatus status=pb_object_read_take(ctx,s->operation,&record);
+                    // KV chunks carry a root (33 bytes), total and offset (8 bytes each).
+                    uint8_t chunk[50];
+                    uint32_t length=0;
+                    PBStatus status=pb_kv_read_take(ctx,s->operation,chunk,sizeof(chunk),&length);
                     if(status==PB_STALE_HANDLE) { read_begin(ctx,s); break; }
-                    assert(status==PB_OK && record.fields_count==1 && record.values_count==1);
-                    assert(v.kind==PB_BOOLEAN && v.scalar<=1);
-                    s->checked=(unsigned)v.scalar; s->phase=IDLE; s->opened=1;
+                    if(status==PB_NOT_FOUND) s->checked=0;
+                    else {
+                        assert(status==PB_OK && length==sizeof(chunk) && chunk[49]<=1);
+                        s->checked=chunk[49];
+                    }
+                    s->phase=IDLE; s->opened=1;
                     if(s->dirty) read_begin(ctx,s);
                     break;
                 }
                 case EDIT:
-                    assert(pb_object_edit_take(ctx,s->operation)==PB_OK);
+                    assert(pb_kv_put_take(ctx,s->operation)==PB_OK);
                     read_begin(ctx,s); break;
                 case IDLE: assert(0); break;
             }
         } else if (event.kind==PB_EVENT_CLICK && event.target==1 && s->phase==IDLE) {
-            PBValueInput value = {.size=sizeof(PBValueInput),.kind=PB_BOOLEAN,.scalar=!s->checked};
-            PBFieldInput edit = {.size=sizeof(PBFieldInput),.values=&value,.count=1,.present=1,.stride=sizeof(PBValueInput)};memcpy(edit.id, field, 16);
-            assert(probe_handle(pb_object_edit_begin(ctx, &s->database, &s->object, &edit, 1, sizeof(PBFieldInput)), &s->operation)==PB_OK);
+            const uint8_t value=!s->checked;
+            assert(probe_handle(pb_kv_put_begin(ctx, &s->database, checked_key, sizeof(checked_key)-1, &value, sizeof(value)), &s->operation)==PB_OK);
             s->phase=EDIT;
         } else if(event.kind==PB_EVENT_DATA_CHANGED) {
             s->dirty=1;

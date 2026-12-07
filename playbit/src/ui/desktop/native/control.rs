@@ -317,6 +317,7 @@ impl Server {
         profile: &Path,
         instance: Id,
         outputs: async_channel::Sender<Output>,
+        incognito: bool,
     ) -> Result<Self> {
         let path = app_control::socket_path(profile, instance)?;
         // Never unlink another listener or infer that an existing endpoint is dead.
@@ -325,6 +326,9 @@ impl Server {
         let endpoint =
             Endpoint { path: path.clone(), device: metadata.dev(), inode: metadata.ino() };
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        if incognito {
+            endpoint.observe_incognito_end(profile, instance)?;
+        }
         listener.set_nonblocking(true)?;
         let publisher = Publisher {
             instance,
@@ -378,10 +382,54 @@ impl Drop for Server {
         }
     }
 }
+#[derive(Clone)]
 struct Endpoint {
     path: PathBuf,
     device: u64,
     inode: u64,
+}
+impl Endpoint {
+    /// The private GUI has one owner across every source reload. Observe it
+    /// outside the VM worker, including while unmetered Wasm is executing.
+    fn observe_incognito_end(&self, profile: &Path, instance: Id) -> Result<()> {
+        let mut stream = UnixStream::connect(profile.join(crate::paths::ENGINE_SOCKET))?;
+        ipc::verify_peer(&stream)?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        let wait = crate::engine::Request::WaitIncognitoEnd { instance };
+        ipc::write(&mut stream, &codec::encode(&wait, 1024)?)?;
+        let ack =
+            ipc::Response::new(codec::read(&mut stream, crate::engine::incognito::FRAME_BYTES)?)?;
+        if !matches!(ack.archived(), crate::engine::reply::ArchivedReply::IncognitoWatching { instance: id } if id.0 == *instance.as_bytes())
+        {
+            return Err("Incognito run ended before its GUI could observe it".into());
+        }
+        stream.set_read_timeout(None)?;
+        let endpoint = self.clone();
+        std::thread::Builder::new()
+            .name("incognito-lifetime".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                // Only this admitted observer may treat engine loss as retirement.
+                let status = match codec::read(&mut stream, crate::engine::incognito::FRAME_BYTES) {
+                    Ok(bytes) => i32::from(!matches!(
+                        codec::access::<crate::engine::reply::ArchivedReply>(&bytes),
+                        Ok(crate::engine::reply::ArchivedReply::IncognitoEnded)
+                    )),
+                    Err(error) => i32::from(!matches!(
+                        error.kind(),
+                        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+                    )),
+                };
+                drop(endpoint);
+                // Exit handlers could wait on locks held by a wedged guest.
+                #[allow(unsafe_code, reason = "_exit takes only a status and never returns.")]
+                unsafe {
+                    libc::_exit(status);
+                }
+            })?;
+        Ok(())
+    }
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
@@ -785,6 +833,73 @@ impl Drop for Reactor {
 #[allow(clippy::unwrap_used, reason = "Tests assert bounded snapshot and log replies.")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incognito_retirement_exits_a_blocked_owner() {
+        const CHILD: &str = "PLAYBIT_TEST_BLOCKED_INCOGNITO_OWNER";
+        let id = Id::from_bytes([19; 16]);
+        if let Some(profile) = std::env::var_os(CHILD) {
+            let (outputs, _inbox) = async_channel::bounded(1);
+            let _server = Server::start(Path::new(&profile), id, outputs, true).unwrap();
+            // No VM or AppKit worker will service a shutdown message.
+            UnixStream::connect(Path::new(&profile).join("blocked")).unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            panic!("private owner ignored the engine's terminal event");
+        }
+        for reply in [true, false] {
+            let profile = tempfile::tempdir().unwrap();
+            std::fs::create_dir(profile.path().join("control")).unwrap();
+            let listener =
+                UnixListener::bind(profile.path().join(crate::paths::ENGINE_SOCKET)).unwrap();
+            let blocked = UnixListener::bind(profile.path().join("blocked")).unwrap();
+            let endpoint = app_control::socket_path(profile.path(), id).unwrap();
+            let finished = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = codec::read(&mut stream, 1024).unwrap();
+                assert!(
+                    matches!(codec::access::<crate::engine::ArchivedRequest>(&request).unwrap(),
+                    crate::engine::ArchivedRequest::WaitIncognitoEnd { instance } if instance.0 == *id.as_bytes())
+                );
+                let ack = crate::engine::reply::Reply::IncognitoWatching { instance: id };
+                ipc::write(&mut stream, &codec::encode(&ack, 1024).unwrap()).unwrap();
+                blocked.accept().unwrap();
+                if reply {
+                    ipc::write(
+                        &mut stream,
+                        &codec::encode(&crate::engine::reply::Reply::IncognitoEnded, 1024).unwrap(),
+                    )
+                    .unwrap();
+                }
+            });
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ui::desktop::native::control::tests::incognito_retirement_exits_a_blocked_owner"])
+                .env(CHILD, profile.path())
+                .output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            finished.join().unwrap();
+            assert!(!endpoint.exists());
+        }
+    }
+
+    #[test]
+    fn incognito_observer_reports_refusal_before_guest_startup() {
+        let id = Id::from_bytes([7; 16]);
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::create_dir(profile.path().join("control")).unwrap();
+        let listener =
+            UnixListener::bind(profile.path().join(crate::paths::ENGINE_SOCKET)).unwrap();
+        let engine = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            codec::read(&mut stream, 1024).unwrap();
+            let busy = crate::engine::reply::Reply::Error { error: "local engine busy".into() };
+            ipc::write(&mut stream, &codec::encode(&busy, 1024).unwrap()).unwrap();
+        });
+        let (outputs, _inbox) = async_channel::bounded(1);
+        let error = Server::start(profile.path(), id, outputs, true).err().unwrap();
+        assert_eq!(error.to_string(), "local engine busy");
+        assert!(!app_control::socket_path(profile.path(), id).unwrap().exists());
+        engine.join().unwrap();
+    }
 
     #[test]
     fn crash_reports_survive_failure_transport_and_log_encoding() {

@@ -1,7 +1,7 @@
 //! Bounded first-root creation. Replica files are private until one profile
 //! transaction publishes their catalog, credentials, registration and receipt.
 //! A single durable intent bounds abandoned work; recovery discards only that
-//! unpublished root. Opening a published root only establishes additive schema.
+//! unpublished root. Opening a published root validates its declared entries.
 use super::*;
 use crate::store::{DatabaseId, EntryId};
 const INITIALIZATION_CACHE_BYTES: usize = 512 * 1024;
@@ -145,21 +145,12 @@ impl LocalStore {
         // The original receipt is historical evidence, not today's template hash.
         let _: [u8; 32] = required(&self.metadata, receipt_key(id))?;
         self.authorize(access, &self.index(id)?, Permission::Read)?;
-        self.establish_root_schemas(access, id, declaration)?;
+        self.validate_root_entries(id, declaration)?;
         Ok(volume)
     }
 
-    fn establish_root_schemas(
-        &self,
-        access: &Access,
-        volume: Id,
-        declaration: &RootInitialization,
-    ) -> Result<()> {
-        use crate::store::{
-            DatabaseId, InitialDatabaseKind, MAX_REPLICA_DELTA_BYTES, volume_index,
-        };
-        // All schema facts belong to the volume's one Index database. Admission
-        // and staging complete under the volume lock before a single commit.
+    fn validate_root_entries(&self, volume: Id, declaration: &RootInitialization) -> Result<()> {
+        use crate::store::{DatabaseId, volume_index};
         let database = self.db(volume, DatabaseId::Index)?;
         let snapshot = volume_index::IndexSnapshot::new(database.begin_read()?);
         for seed in &declaration.databases {
@@ -170,14 +161,6 @@ impl LocalStore {
             {
                 return Err(Error::InvalidInput("root database kind or protocol differs"));
             }
-            if let InitialDatabaseKind::ObjectDb { .. } = &seed.kind {
-                self.object_database_schema(
-                    access,
-                    volume_index::EntryAddress { volume, entry: seed.id },
-                    Permission::Write,
-                    false,
-                )?;
-            }
         }
         for seed in &declaration.blobs {
             if !matches!(
@@ -187,34 +170,14 @@ impl LocalStore {
                 return Err(Error::InvalidInput("root blob kind differs"));
             }
         }
-        drop(snapshot);
-        let mut tx = database.begin_write_with_delta(now_unix_secs(), MAX_REPLICA_DELTA_BYTES)?;
-        let origin =
-            volume_index::namespace::Origin { installation: self.installation(), label: None };
-        let mut changed = false;
-        for seed in &declaration.databases {
-            if let InitialDatabaseKind::ObjectDb { schema, .. } = &seed.kind {
-                changed |= volume_index::establish_schema(
-                    &mut tx,
-                    seed.id,
-                    schema,
-                    EntryId::generate()?,
-                    &origin,
-                )?;
-            }
-        }
-        if changed {
-            let delta = tx.commit_with_delta()?;
-            self.changes.publish(volume, DatabaseId::Index, delta);
-        }
         Ok(())
     }
 
     /// Trusted engine management, not a scoped app operation. The caller saves
     /// `id` in its source/profile association before requesting initialization.
     /// Reuse accepts only the original declaration; it preserves subsequent
-    /// object edits, deletion, renaming and permission changes. Different seeds
-    /// or schema return an explicit error, never a reset or implicit migration.
+    /// data edits, deletion, renaming and permission changes. A different
+    /// initializer returns an explicit error.
     pub fn initialize_root(
         &self,
         id: Id,
@@ -365,6 +328,7 @@ impl LocalStore {
         fingerprint: [u8; 32],
     ) -> Result<Volume> {
         self.recover_root_initialization()?;
+        self.require_volume_available(id)?;
         let personal = matches!(purpose, RootPurpose::Personal | RootPurpose::Provider { .. });
         if let Some(volume) = self.initialized_volume(id, purpose, fingerprint)? {
             return Ok(volume);
@@ -457,7 +421,7 @@ impl LocalStore {
         checkpoint(2)?;
         for seed in &declaration.databases {
             let database = create(DatabaseId::Entry(seed.id))?;
-            seed.write_objects(&database, volume.owner, now_unix_secs())?;
+            seed.prepare_backing(&database, volume.owner, now_unix_secs())?;
         }
         let blobs = self.prepare_initial_blobs(volume.id, credentials, &declaration.blobs)?;
         let shared = self.shared_initialization_session(volume.id, purpose)?;
@@ -566,7 +530,7 @@ impl LocalStore {
                 tx.del(app_removal::erased_local_volume(volume.id).as_bytes())?;
             }
         }
-        if automatic_binding.is_none() || volume.share_key_with_service {
+        if !self.is_incognito() && (automatic_binding.is_none() || volume.share_key_with_service) {
             tx.put(format!("pending/{}", pending.id).as_bytes(), &encode(&pending)?)?;
         }
         tx.put(receipt_key(volume.id).as_bytes(), &encode(&fingerprint)?)?;
@@ -594,7 +558,7 @@ impl LocalStore {
                     },
                 )?
             };
-        if shared {
+        if shared && !self.is_incognito() {
             changed |= self.publish_shared_session(
                 &mut tx,
                 automatic_binding.expect("Shared initialization has its automatic binding"),

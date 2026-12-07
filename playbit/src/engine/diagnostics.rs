@@ -7,7 +7,8 @@ use super::*;
 pub(crate) fn is_request(request: &Request) -> bool {
     matches!(
         request,
-        Request::DuplicateVolume { .. }
+        Request::RestoreVolume { .. }
+            | Request::DuplicateVolume { .. }
             | Request::DuplicateEntry { .. }
             | Request::Usage { .. }
             | Request::PayloadSize { .. }
@@ -29,6 +30,10 @@ pub(super) fn execute(
     Ok(match request {
         request @ (Request::DuplicateVolume { .. } | Request::DuplicateEntry { .. }) => {
             copy(request, store)?
+        }
+        Request::RestoreVolume { volume } => {
+            super::volume_trash::restore(store, &remote.network_handles(), volume)?;
+            DiagnosticReply::VolumeRestored { restored: volume }
         }
         Request::Usage { volume } => DiagnosticReply::Usage(remote.usage(store, volume)?),
         request @ Request::PayloadSize { volume, entry, .. } => {

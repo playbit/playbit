@@ -474,7 +474,7 @@ impl Adapter {
         });
         self.cleanup_completed |= self.retiring.len() != before;
     }
-    pub fn ready(&mut self) -> Vec<(u64, u64, bool)> {
+    pub fn ready(&mut self) -> Vec<(u64, u64)> {
         let shared = self.completions.upgrade().expect("File adapter retains its completion owner");
         let mut state = shared.lock().expect("local completion lock is not poisoned");
         self.collect();
@@ -486,7 +486,7 @@ impl Adapter {
                     return None;
                 }
                 entry.notified = true;
-                Some((entry.generation, token, false))
+                Some((entry.generation, token))
             })
             .collect()
     }
@@ -577,18 +577,6 @@ pub(super) const OPERATIONS: &[crate::runtime::syscall::Opcode] = &[
     crate::runtime::syscall::Opcode::KvDeleteTake,
     crate::runtime::syscall::Opcode::EntryResolveBegin,
     crate::runtime::syscall::Opcode::EntryResolveTake,
-    crate::runtime::syscall::Opcode::SchemaReadBegin,
-    crate::runtime::syscall::Opcode::SchemaReadTake,
-    crate::runtime::syscall::Opcode::SchemaEstablishBegin,
-    crate::runtime::syscall::Opcode::SchemaEstablishTake,
-    crate::runtime::syscall::Opcode::ObjectCreateBegin,
-    crate::runtime::syscall::Opcode::ObjectCreatePoll,
-    crate::runtime::syscall::Opcode::ObjectReadBegin,
-    crate::runtime::syscall::Opcode::ObjectReadTake,
-    crate::runtime::syscall::Opcode::ObjectEditBegin,
-    crate::runtime::syscall::Opcode::ObjectEditTake,
-    crate::runtime::syscall::Opcode::ObjectQueryBegin,
-    crate::runtime::syscall::Opcode::ObjectQueryTake,
     crate::runtime::syscall::Opcode::FileReadBegin,
     crate::runtime::syscall::Opcode::FileReadTake,
     crate::runtime::syscall::Opcode::FileWriteBegin,

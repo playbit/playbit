@@ -13,6 +13,7 @@ pub(super) mod sync_failure;
 mod synchronization;
 mod volume_invitations;
 pub(super) mod world;
+mod world_recovery;
 use super::completion::Wake;
 use crate::engine::{
     Result,
@@ -41,6 +42,8 @@ use std::{
 };
 #[cfg(feature = "app-host")]
 pub(crate) use sync_failure::sync_failure_parts;
+#[cfg(feature = "app-host")]
+pub(super) use sync_failure::{catalog_denial_message, denied_catalog_sessions};
 pub(super) use synchronization::Synchronization;
 
 /// Private automatic scope credentials never enter AP replication.
@@ -292,6 +295,8 @@ pub struct Remote {
     // Published to data workers only after AP confirms the current document on this transport.
     sync_connection: Arc<Mutex<Option<Arc<ApConnection>>>>,
     blob_transfers: Arc<crate::engine::blob::BlobTransfers>,
+    #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+    bloblog_upload: Option<tokio::task::JoinHandle<()>>,
     canceled: Option<Arc<crate::engine::cancellation::Canceled>>,
     listeners: Mutex<BTreeMap<String, tokio::task::JoinHandle<()>>>,
     traffic: BTreeMap<String, crate::engine::session_channels::SessionChannels>,
@@ -331,6 +336,12 @@ impl PullReceipt {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorldRegistrations {
+    Defer,
+    Publish,
+}
+
 enum StagedBacking {
     Unreadable,
     Missing(crate::store::EntryId),
@@ -360,6 +371,28 @@ type BootstrapPull<'a> = dyn FnMut(
     ) -> Result<Option<PullReceipt>>
     + 'a;
 const _: () = assert!(4 * std::mem::size_of::<crate::trace::Span>() <= 512);
+
+/// Each room requalifies its own cached denial, even if another room restores the catalog.
+struct WorldRequalification<'a> {
+    retries: &'a mut initialization::Initializations,
+    failure: Option<sync_failure::Cause>,
+}
+
+impl WorldRequalification<'_> {
+    fn schedule(&mut self, store: &LocalStore, session: &Session) -> bool {
+        let source = initialization::Source::WorldControls(session.replica_volume());
+        let cause = match self.retries.schedule_retry(source, Instant::now()) {
+            Ok(()) if self.retries.scheduled(source) => return true,
+            Ok(()) => format!(
+                "Automatic World recovery exhausted its retries for session {}. Run Sync to try again.",
+                session.id
+            ).into(),
+            Err(error) => error,
+        };
+        self.failure.get_or_insert_with(|| sync_failure::volume(store, session.root_volume, cause));
+        false
+    }
+}
 
 struct Reconnect {
     account: bool,
@@ -442,6 +475,15 @@ impl Remote {
             *self.publisher.lock().expect("mutex is not poisoned") = Some(live.publisher());
             self.live = Some(live);
         }
+        #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+        if self.bloblog_upload.is_none() {
+            self.bloblog_upload =
+                Some(self.runtime.spawn(self.blob_transfers.logs.clone().publish_pending(
+                    self.blob_transport(),
+                    store.clone(),
+                    self.completion.clone(),
+                )));
+        }
         Ok(())
     }
 
@@ -519,7 +561,7 @@ impl Remote {
         &self,
         store: &LocalStore,
         selected: Option<&[Id]>,
-        unavailable_sessions: Option<&BTreeSet<String>>,
+        session_selection: Option<(&BTreeSet<String>, &[String])>,
         account_dependencies_deferred: bool,
     ) -> Result<()> {
         let Some(live) = &self.live else {
@@ -542,9 +584,14 @@ impl Remote {
             } else {
                 let mut required = false;
                 for session in store.sessions()? {
-                    if (session.replica_volume() != volume.id
-                        && !session.is_distinct_world(volume.id))
-                        || unavailable_sessions.is_some_and(|ids| ids.contains(&session.id))
+                    if session.replica_volume() != volume.id
+                        && !session.is_distinct_world(volume.id)
+                    {
+                        continue;
+                    }
+                    if let Some((unavailable, active)) = session_selection
+                        && (unavailable.contains(&session.id)
+                            || !store.session_sync_requested(&session, active)?)
                     {
                         continue;
                     }
@@ -666,7 +713,6 @@ impl Remote {
     fn canceled(&self) -> bool {
         self.canceled.as_ref().is_some_and(|canceled| canceled.raised())
     }
-    #[cfg(feature = "app-host")]
     pub(super) fn check_cancellation(&self) -> Result<()> {
         if self.canceled() { Err(CanceledOperation.into()) } else { Ok(()) }
     }
@@ -1063,6 +1109,9 @@ impl Remote {
     ) -> Result<crate::engine::recovery::Vault> {
         use crate::store::account_key;
         let state = store.recovery_state()?.ok_or("account key is missing")?;
+        if state.revision > 0 && store.has_pending_backup_deletions()? {
+            return Err("a volume was deleted during Save; retry to back up its deletion".into());
+        }
         let public = account_key::public_key(&state.secret)?;
         let message = account_key::backup_message(
             store.account().id,
@@ -1096,6 +1145,11 @@ impl Remote {
                 ClientIdentity::from_seed("", "", store.account_seed()?)?.public_key()?;
             if self.identity.public_key()? != expected {
                 return Err("saved authentication belongs to another device identity".into());
+            }
+            // An older signed-out profile can retain an account adopted from
+            // AP even after removing its token and before saving recovery keys.
+            if crate::store::device_account_id(&expected) != store.account().id {
+                store.mark_account_authenticated()?;
             }
         }
         if !self.identity.auth_token.is_empty() {
@@ -1184,6 +1238,8 @@ impl Remote {
             authenticated_connection: Arc::new(Mutex::new(None)),
             sync_connection: Arc::new(Mutex::new(None)),
             blob_transfers: Arc::new(Default::default()),
+            #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+            bloblog_upload: None,
             canceled: None,
             listeners: Mutex::new(BTreeMap::new()),
             traffic: BTreeMap::new(),
@@ -1221,6 +1277,7 @@ impl Remote {
             self.identity =
                 ClientIdentity::from_seed("", "Playbit testing", store.account_seed()?)?;
         }
+        store.mark_account_authenticated()?;
         self.testing = Some(credentials);
         self.refresh_connection_status();
         Ok(())
@@ -1359,6 +1416,9 @@ impl Remote {
         store.protect_account_key(account, seed)?;
         identity.save(&self.identity_path)?;
         self.identity = identity;
+        if account == store.account().id {
+            store.mark_account_authenticated()?;
+        }
         self.replacement_required = replacement_required;
         // Once AP has issued and we saved credentials, the caller must finish
         // durable account binding even if cancellation won the publication race.
@@ -1487,6 +1547,9 @@ impl Remote {
         let replacement_required = store.account_replacement_required(account)?;
         identity.save(&self.identity_path)?;
         self.identity = identity;
+        if account == store.account().id {
+            store.mark_account_authenticated()?;
+        }
         self.replacement_required = replacement_required;
         // Enrollment owns the issued credentials even when offline intent
         // arrived during its uncancelable exchange. Retain binding, not transport.
@@ -1517,8 +1580,22 @@ impl Remote {
             return Err("Confirm replacing existing data before signing in".into());
         }
         if let Some(connection) = self.authenticated_transport() {
-            if !connection.is_closed() {
-                return Ok(());
+            let Some(reason) = connection.close_reason() else { return Ok(()) };
+            let error = ClientError::Connection(reason);
+            // Foreground requests can observe closure before the watcher wakes.
+            // Keep the lost transport for its pending or unclaimed recovery.
+            if self.live.is_some()
+                && error.is_transport_lost()
+                && (self.reconnect.as_ref().is_some_and(|retry| !retry.bootstrap)
+                    || self.connection_watch.as_ref().is_some_and(|watch| {
+                        matches!(
+                            watch.state(),
+                            super::connection_watch::State::Open
+                                | super::connection_watch::State::Lost
+                        )
+                    }))
+            {
+                return Err(error.into());
             }
             self.disconnect();
         }
@@ -1839,9 +1916,16 @@ impl Remote {
         Ok(serde_json::from_value(data)?)
     }
     pub fn sync(&mut self, store: &Arc<LocalStore>) -> Result<()> {
-        let mut pending = self.synchronize_next(store, None)?;
+        self.sync_with_active(store, &[])
+    }
+    pub(super) fn sync_with_active(
+        &mut self,
+        store: &Arc<LocalStore>,
+        active: &[String],
+    ) -> Result<()> {
+        let mut pending = self.synchronize_next(store, None, active)?;
         while let Some(continuation) = pending {
-            pending = self.synchronize_next(store, Some(continuation))?;
+            pending = self.synchronize_next(store, Some(continuation), active)?;
         }
         Ok(())
     }
@@ -1849,35 +1933,48 @@ impl Remote {
         &mut self,
         store: &Arc<LocalStore>,
         continuation: Option<Synchronization>,
+        active: &[String],
     ) -> Result<Option<Synchronization>> {
         if let Some(mut continuation) = continuation {
             if self.canceled() {
                 return Err(CanceledOperation.into());
             }
-            return if continuation.advance(self, store)? {
+            return if continuation.advance(self, store, active)? {
                 Ok(None)
             } else {
                 Ok(Some(continuation))
             };
         }
-        let timing = crate::trace::Interval::new("replication.sync");
-        self.begin_synchronization(store)?;
-        Ok(Some(Synchronization::new(store, self.scope.read().clone(), timing)?))
+        self.begin_synchronization(store, active).map(Some)
     }
-    fn begin_synchronization(&mut self, store: &Arc<LocalStore>) -> Result<()> {
-        self.initializations.restart(Instant::now(), |volume| {
-            self.live.as_ref().is_some_and(|live| live.installed_scope(volume).is_some())
-        });
-        // Before the first live driver exists, there is no connection watcher
-        // to schedule recovery. Retain only a failed establishment attempt;
-        // storage/authentication and bootstrap failures must not be replayed.
+    fn begin_synchronization(
+        &mut self,
+        store: &Arc<LocalStore>,
+        active: &[String],
+    ) -> Result<Synchronization> {
+        let timing = crate::trace::Interval::new("replication.sync");
+        // Before there is a live driver, retry only connection establishment.
         let initial = self.enrolled() && self.live.is_none();
         let retry = if initial { self.reconnect.take() } else { None };
-        if let Err(error) = self.require_sync_agreement(store) {
+        // Sync can advance a pending retry before its deadline. Restore its live
+        // subscriptions before the independently fallible registration pass.
+        let scope = self.scope.read().clone();
+        let mut subscriptions = Ok(());
+        if self.live.is_some()
+            && (self.reconnect.as_ref().is_some_and(|retry| !retry.bootstrap)
+                || self.reconnect_ready(Instant::now()))
+        {
+            let _timing = crate::trace::Interval::new("replication.transport_recovery");
+            let pending = self.reestablish_connection(store)?;
+            subscriptions = self.restore_subscriptions(store, pending, active, !scope.provider());
+            self.check_cancellation()?;
+            if self.connection.as_ref().is_none_or(|connection| connection.is_closed()) {
+                subscriptions?;
+                return Err("AP disconnected during subscription recovery".into());
+            }
+        } else if let Err(error) = self.require_sync_agreement(store) {
             if canceled(error.as_ref()) {
-                // Nothing was attempted, so nothing was ruled out: give the
-                // pending attempt back instead of retiring it with this error.
-                // Only what this call took: `retry` is None unless `initial`.
+                // Cancellation leaves the pending initial attempt eligible.
                 if let Some(retry) = retry {
                     self.reconnect = Some(retry);
                 }
@@ -1896,11 +1993,9 @@ impl Remote {
             self.refresh_connection_status();
             return Err(error);
         }
-        self.sync_registrations(
-            store,
-            self.connection.as_ref().expect("connect established the AP connection"),
-            self.scope.read().selected(),
-        )?;
+        // Defer World-dependent registrations until account recovery finishes.
+        let connection = self.connection.as_ref().expect("connect established the AP connection");
+        self.sync_registrations(store, connection, scope.selected(), WorldRegistrations::Defer)?;
         self.ensure_live(store)?;
         self.live
             .as_mut()
@@ -1914,9 +2009,17 @@ impl Remote {
         if let Some(watch) = &self.volume_invitation_watch {
             watch.rescan.notify_one();
         }
+        self.initializations.restart(Instant::now(), |volume| {
+            self.live.as_ref().is_some_and(|live| live.installed_scope(volume).is_some())
+        });
+        self.restore_protected_credentials(store)?;
         let account = self.begin_account_sync(store)?;
         self.finish_account_sync(store, account)?;
-        Ok(())
+        // A previously subscribed volume may have disappeared during the outage.
+        // Report its failure after the current catalog has had its full sync.
+        let mut sync = Synchronization::new(store, scope, timing)?;
+        sync.retain_error(subscriptions);
+        Ok(sync)
     }
     fn finish_synchronization(
         &mut self,
@@ -1924,10 +2027,13 @@ impl Remote {
         volumes: Result<()>,
         targets: &[Id],
         unavailable_sessions: &BTreeSet<String>,
+        active: &[String],
     ) -> Result<()> {
         self.progress.set(Some(TransferProgress::Finishing), &self.completion);
         let result = volumes
-            .and_then(|_| self.live_fence(store, Some(targets), Some(unavailable_sessions), false))
+            .and_then(|_| {
+                self.live_fence(store, Some(targets), Some((unavailable_sessions, active)), false)
+            })
             .and_then(|_| self.refresh_availability(store));
         match &result {
             Ok(()) => self.private_peer_waiting = false,
@@ -1945,12 +2051,26 @@ impl Remote {
         self.traffic.retain(|session, _| {
             store.session_denial(session).is_ok_and(|denial| denial.is_none())
         });
-        // A denied or unavailable session must not tear down healthy sessions'
-        // presence and peer listeners on the account connection.
-        if self.connection.as_ref().is_some_and(|connection| connection.is_closed()) {
+        // The connection watcher owns transport-loss recovery. Keep its live
+        // scopes and retry wake when the network drops during a sync.
+        if let Some(reason) =
+            self.connection.as_ref().and_then(|connection| connection.close_reason())
+            && !ClientError::Connection(reason).is_transport_lost()
+        {
             self.disconnect();
         }
         result
+    }
+
+    fn pending_subscription(&self, store: &LocalStore) -> Result<()> {
+        if let Some((scope, _)) = self.live.as_ref().and_then(|live| live.next_readiness()) {
+            return Err(Box::new(initialization::Pending::Subscription(sync_failure::recovery(
+                store,
+                &scope,
+                "waiting to retry live subscription".into(),
+            ))));
+        }
+        Ok(())
     }
 
     pub(crate) fn needs_gap_recovery(&self) -> bool {
@@ -2001,8 +2121,13 @@ impl Remote {
     /// Transport recovery retries connection establishment. Ordinary scope
     /// failures retain their latch; explicit initial source readiness has its
     /// own bounded episode, independent of transport-loss classification.
-    pub(crate) fn reconnect(&mut self, store: &Arc<LocalStore>) -> Result<()> {
+    pub(crate) fn reconnect(&mut self, store: &Arc<LocalStore>, active: &[String]) -> Result<()> {
         let _timing = crate::trace::Interval::new("replication.transport_recovery");
+        let pending = self.reestablish_connection(store)?;
+        self.restore_subscriptions(store, pending, active, false)
+    }
+
+    fn reestablish_connection(&mut self, store: &LocalStore) -> Result<Reconnect> {
         // Claiming the episode below is destructive: it consumes the transport
         // loss and takes the scopes that need recovery out of the live driver.
         // A canceled operation must not claim it, or the cancellation silently
@@ -2040,27 +2165,55 @@ impl Remote {
             self.refresh_connection_status();
             return Err(error);
         }
+        Ok(retry)
+    }
+
+    fn restore_subscriptions(
+        &mut self,
+        store: &Arc<LocalStore>,
+        retry: Reconnect,
+        active: &[String],
+        session_pass_follows: bool,
+    ) -> Result<()> {
         let mut first_error = None;
-        if retry.account
-            && let Err(error) =
-                self.recover_account(store, crate::engine::live::RecoveryKind::Transport)
-        {
+        let account = if retry.account {
+            self.recover_account(store, crate::engine::live::RecoveryKind::Transport)
+        } else if !self.live.as_ref().is_some_and(|live| live.account_bootstrap_started()) {
+            self.initialize_account(store)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = account {
             first_error = Some(error);
         }
+        let mut denied = Vec::new();
         for scope in retry.scopes {
-            if let Err(error) =
-                self.recover_scope(store, &scope, crate::engine::live::RecoveryKind::Transport)
-            {
-                first_error.get_or_insert(error);
+            if let Err(error) = self.recover_scope(
+                store,
+                &scope,
+                crate::engine::live::RecoveryKind::Transport,
+                active,
+                session_pass_follows,
+                &mut denied,
+            ) {
+                initialization::retain_error(&mut first_error, error);
             }
         }
         // Peer and session-event listeners are restored by their existing
         // lifecycle callers; a replica retry must not force unrelated admission.
         if let Err(error) = self.start_volume_invitations(store) {
-            first_error.get_or_insert(error);
+            initialization::retain_error(&mut first_error, error);
         }
-        let availability = self.refresh_availability(store);
-        first_error.map_or(availability, Err)
+        if let Err(error) = self.refresh_availability(store) {
+            initialization::retain_error(&mut first_error, error);
+        }
+        if !denied.is_empty() {
+            initialization::retain_error(
+                &mut first_error,
+                sync_failure::session_catalog_denial(store, denied),
+            );
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn reconnect_transport(&mut self, store: &LocalStore) -> Result<()> {
@@ -2096,7 +2249,11 @@ impl Remote {
 
     /// One episode on the existing network worker. Never admit unrelated
     /// sessions, fetch apps, back up credentials or synchronize private peers.
-    pub(crate) fn recover_gaps(&mut self, store: &Arc<LocalStore>) -> Result<()> {
+    pub(crate) fn recover_gaps(
+        &mut self,
+        store: &Arc<LocalStore>,
+        active: &[String],
+    ) -> Result<()> {
         let _timing = crate::trace::Interval::new("replication.gap_recovery");
         let live = self.live.as_mut().ok_or("live replication is unavailable")?;
         let mut scopes = live.take_recoveries(crate::engine::live::RecoveryKind::Gap);
@@ -2112,15 +2269,27 @@ impl Remote {
         {
             first_error = Some(error);
         }
+        let mut denied = Vec::new();
         for scope in scopes {
-            if let Err(error) =
-                self.recover_scope(store, &scope, crate::engine::live::RecoveryKind::Gap)
-            {
+            if let Err(error) = self.recover_scope(
+                store,
+                &scope,
+                crate::engine::live::RecoveryKind::Gap,
+                active,
+                false,
+                &mut denied,
+            ) {
                 initialization::retain_error(&mut first_error, error);
             }
         }
         if let Err(error) = self.refresh_availability(store) {
             initialization::retain_error(&mut first_error, error);
+        }
+        if !denied.is_empty() {
+            initialization::retain_error(
+                &mut first_error,
+                sync_failure::session_catalog_denial(store, denied),
+            );
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -2130,9 +2299,91 @@ impl Remote {
         store: &Arc<LocalStore>,
         scope: &crate::engine::live::ScopeKey,
         kind: crate::engine::live::RecoveryKind,
+        active: &[String],
+        session_pass_follows: bool,
+        denied: &mut Vec<(String, Id)>,
     ) -> Result<()> {
-        self.recover_scope_with(store, scope, kind, Self::recover_scope_once)
-            .map_err(|error| sync_failure::recovery(store, scope, error))
+        let mut owner = None;
+        if scope.entry.is_none()
+            && let Some((id, _)) = scope.session
+        {
+            let session = store.catalog_session(&crate::identifier::encode(&id))?;
+            if session.root_volume == scope.volume {
+                let volume = store.volume(scope.volume)?;
+                let owned = volume.owner == store.account().id;
+                let direct = !owned && store.has_direct_volume_grant(volume.id)?;
+                if !store.session_sync_requested(&session, active)? {
+                    let live = self.live.as_mut().ok_or("live replication is unavailable")?;
+                    if !self.runtime.block_on(live.retire_catalog(scope))? {
+                        return Ok(());
+                    }
+                    if owned {
+                        return self.sync_owned_volume(store, volume);
+                    }
+                    if direct {
+                        return self.sync_direct_volume(store, volume.id);
+                    }
+                    // Full sync will admit each requested room before capturing its
+                    // World. Trying the replacement here too can retain a transient
+                    // admission error even after that session's pass succeeds.
+                    if session_pass_follows {
+                        return Ok(());
+                    }
+                    let mut requalify =
+                        WorldRequalification { retries: &mut self.initializations, failure: None };
+                    let remaining = Self::initialization_session(
+                        store,
+                        volume.id,
+                        None,
+                        active,
+                        matches!(kind, crate::engine::live::RecoveryKind::Transport)
+                            .then_some(&mut requalify),
+                    )?;
+                    let mut failure = requalify.failure;
+                    if let Some(remaining) = remaining {
+                        let result = if remaining.is_distinct_world(volume.id) {
+                            self.sync_optional_world(store, &remaining, true)
+                        } else {
+                            self.sync_required_session(store, &remaining)
+                        };
+                        if let Err(error) =
+                            Self::retain_catalog_recovery(result, remaining.id, volume.id, denied)
+                        {
+                            if !error.is::<initialization::Pending>() {
+                                return Err(error);
+                            }
+                            failure.get_or_insert(error);
+                        }
+                    }
+                    return failure.map_or(Ok(()), Err);
+                }
+                if !owned && !direct {
+                    owner = Some(session.id);
+                }
+            }
+        }
+        let result = self
+            .recover_scope_with(store, scope, kind, Self::recover_scope_once)
+            .map_err(|error| sync_failure::recovery(store, scope, error));
+        match owner {
+            Some(session) => Self::retain_catalog_recovery(result, session, scope.volume, denied),
+            None => result,
+        }
+    }
+
+    fn retain_catalog_recovery(
+        result: Result<()>,
+        session: String,
+        volume: Id,
+        denied: &mut Vec<(String, Id)>,
+    ) -> Result<()> {
+        if let Err(error) = result {
+            if sync_failure::denied_catalog(error.as_ref()) != Some(volume) {
+                return Err(error);
+            }
+            denied.push((session, volume));
+        }
+        Ok(())
     }
 
     fn recover_scope_with(
@@ -2190,14 +2441,19 @@ impl Remote {
                     return Ok(());
                 }
                 Err(error)
-                    if matches!(kind, crate::engine::live::RecoveryKind::Gap) && {
+                    if {
                         let reason = sync_failure::reason(error.as_ref());
+                        // AP rejects capacity before dispatch. Either recovery can
+                        // retry at its captured boundary with fresh authorization.
                         !reason.is::<crate::engine::live::LiveGap>()
-                            && matches!(
-                                reason.to_string().as_str(),
+                            && match reason.to_string().as_str() {
+                                initialization::AP_CAPACITY => true,
                                 "waiting for initial database synchronization"
-                                    | "waiting for initial volume synchronization"
-                            )
+                                | "waiting for initial volume synchronization" => {
+                                    matches!(kind, crate::engine::live::RecoveryKind::Gap)
+                                }
+                                _ => false,
+                            }
                     } =>
                 {
                     let scheduled = self
@@ -2206,7 +2462,7 @@ impl Remote {
                         .expect("live recovery owns its entry")
                         .defer_readiness(scope, gaps, Instant::now())?;
                     return Err(if scheduled {
-                        Box::new(initialization::Pending(sync_failure::recovery(
+                        Box::new(initialization::Pending::Subscription(sync_failure::recovery(
                             store, scope, error,
                         )))
                     } else {
@@ -2513,7 +2769,8 @@ impl Remote {
         let account = self.begin_account_sync(store)?;
         self.finish_account_sync(store, account)?;
         let connection = self.connection.as_ref().ok_or("AP disconnected")?;
-        let mut deferred = self.sync_registrations(store, connection, None)?;
+        let mut deferred =
+            self.sync_registrations(store, connection, None, WorldRegistrations::Publish)?;
         // An older service may still publish a build or a grant on another volume.
         // Fence the supported replicas. Keep account records that depend on a
         // deferred Shared volume in their durable outbox until it can be admitted.
@@ -2552,14 +2809,26 @@ impl Remote {
         self.initializations.retrying(error)
     }
     #[cfg(feature = "app-host")]
-    pub(crate) fn gap_readiness_retrying(&self, error: &(dyn std::error::Error + 'static)) -> bool {
-        error.is::<initialization::Pending>()
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|live| live.readiness_wake_after(Instant::now()).is_some())
+    pub(crate) fn recovery_retrying(&self, error: &(dyn std::error::Error + 'static)) -> bool {
+        matches!(
+            error.downcast_ref::<initialization::Pending>(),
+            Some(initialization::Pending::Subscription(_))
+        ) && self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.readiness_wake_after(Instant::now()).is_some())
     }
-    pub(crate) fn initialize_volumes(&mut self, store: &Arc<LocalStore>) -> Result<()> {
+    pub(crate) fn initialize_volumes(
+        &mut self,
+        store: &Arc<LocalStore>,
+        active: &[String],
+    ) -> Result<()> {
+        if self.initializations.world_recovery_due(Instant::now()) {
+            let source = initialization::Source::AccountWorld;
+            self.initializations.start(source);
+            self.initialize_account(store)?;
+            self.initializations.forget(source);
+        }
         // Accepted bloblog calls wait here for registration and connection-bound
         // session admission, before sending an append that might commit remotely.
         let calls = self.blob_transfers.logs.clone();
@@ -2605,7 +2874,8 @@ impl Remote {
             request.finish(&calls, result);
         }
         let publisher = self.live.as_ref().ok_or("live replication is unavailable")?.publisher();
-        let controls = self.retry_world_controls(store);
+        let mut denied = Vec::new();
+        let controls = self.retry_world_controls(store, active, &mut denied);
         if controls.is_err()
             && self.connection.as_ref().is_none_or(|connection| connection.is_closed())
         {
@@ -2643,7 +2913,8 @@ impl Remote {
                 self.runtime.block_on(publisher.forget_scope((*volume).into()))?;
                 continue;
             }
-            let result = (|| -> Result<()> {
+            let mut world_owner = None;
+            let result = (|| -> Result<bool> {
                 let descriptor = store.volume(*volume)?;
                 if descriptor.owner == store.account().id {
                     self.sync_owned(store, std::slice::from_ref(volume))
@@ -2659,16 +2930,33 @@ impl Remote {
                         .as_ref()
                         .and_then(|live| live.installed_scope(*volume))
                         .and_then(|scope| scope.session);
-                    let session = Self::initialization_session(store, *volume, captured)?;
-                    if session.is_distinct_world(*volume) {
-                        self.sync_optional_world(store, &session)
+                    let Some(session) =
+                        Self::initialization_session(store, *volume, captured, active, None)?
+                    else {
+                        // Only this Remote can start a full-volume bootstrap. Retire
+                        // the unclaimed discovery slot without disturbing live or
+                        // entry-specific publications, or their pending writes.
+                        if publisher.state(*volume)
+                            == Some((0, super::publisher::PublishState::NeedsBootstrap))
+                        {
+                            self.runtime.block_on(publisher.forget_scope((*volume).into()))?;
+                        }
+                        return Ok(false);
+                    };
+                    let result = if session.is_distinct_world(*volume) {
+                        self.sync_optional_world(store, &session, true)
                     } else {
                         self.sync_required_session(store, &session)
+                    };
+                    if *volume == session.root_volume {
+                        world_owner = Some(session.id);
                     }
-                }
+                    result
+                }?;
+                Ok(true)
             })();
             if let Err(error) = result {
-                if error.is::<SessionBuildUnavailable>() {
+                if sync_failure::reason(error.as_ref()).is::<SessionBuildUnavailable>() {
                     // This root still lacks admission. Keep its local data and
                     // let a later explicit synchronization retry it.
                     self.initializations.forget(*volume);
@@ -2692,10 +2980,17 @@ impl Remote {
                         &sync_failure::reason(error.as_ref()).to_string(),
                     ))?;
                 }
-                initialization::retain_error(&mut first_error, error);
+                if let Some(session) = world_owner
+                    && sync_failure::denied_catalog(error.as_ref()) == Some(*volume)
+                {
+                    denied.push((session, *volume));
+                } else {
+                    initialization::retain_error(&mut first_error, error);
+                }
             } else {
                 self.initializations.forget(*volume);
-                if !store.volume(*volume)?.share_key_with_service
+                if matches!(result, Ok(true))
+                    && !store.volume(*volume)?.share_key_with_service
                     && !store.has_direct_volume_grant(*volume)?
                 {
                     self.private_peer_waiting = true;
@@ -2708,13 +3003,21 @@ impl Remote {
         if let Err(error) = self.refresh_availability(store) {
             initialization::retain_error(&mut first_error, error);
         }
+        if !denied.is_empty() {
+            initialization::retain_error(
+                &mut first_error,
+                sync_failure::session_catalog_denial(store, denied),
+            );
+        }
         first_error.map_or(Ok(()), Err)
     }
     fn initialization_session(
         store: &LocalStore,
         volume: Id,
         captured: Option<([u8; 32], [u8; 32])>,
-    ) -> Result<Session> {
+        active: &[String],
+        mut requalify: Option<&mut WorldRequalification<'_>>,
+    ) -> Result<Option<Session>> {
         // A missing named backing shares its already installed World's exact authority.
         // A second session can open the same World with a different, unprovisioned build.
         if let Some((id, version)) = captured {
@@ -2725,32 +3028,66 @@ impl Remote {
                 &session.id,
                 &session.resolved_build_id,
             );
-            if store.authorize_replication(&access, volume, Permission::Read).is_ok() {
-                return Ok(session);
+            if store.session_sync_requested(&session, active)?
+                && store.authorize_replication(&access, volume, Permission::Read).is_ok()
+            {
+                return Ok(Some(session));
             }
         }
+        let mut qualified = None;
         let mut uncaptured = None;
+        let mut removed = false;
+        let mut requested = false;
+        let mut deferred = false;
         for session in store.sessions()? {
+            if session.replica_volume() != volume && !session.is_distinct_world(volume) {
+                continue;
+            }
+            if !store.session_sync_requested(&session, active)? {
+                removed = true;
+                continue;
+            }
+            requested = true;
             if store.session_denial(&session.id)?.is_some() {
                 continue;
             }
-            if session.replica_volume() == volume {
-                return Ok(session);
-            }
-            if session.is_distinct_world(volume) && !store.world_denied(&session)? {
-                if store.invited_world_ready(&session.id, volume)? {
-                    return Ok(session);
+            if session.replica_volume() != volume && store.world_denied(&session)? {
+                if let Some(requalify) = requalify.as_deref_mut() {
+                    // Provisioning can change while disconnected. Only hand off
+                    // the recheck if this room actually has a retry deadline.
+                    deferred |= requalify.schedule(store, &session);
                 }
+            } else if session.replica_volume() == volume
+                || store.invited_world_ready(&session.id, volume)?
+            {
+                if requalify.is_none() {
+                    return Ok(Some(session));
+                }
+                qualified.get_or_insert(session);
+            } else {
                 // Account discovery can precede the initial World catalog. Open
                 // will authorize this route if no previously qualified one exists.
                 uncaptured.get_or_insert(session);
             }
         }
-        uncaptured.ok_or_else(|| "received volume has no authorized invitation".into())
+        if let Some(route) = qualified.or(uncaptured) {
+            Ok(Some(route))
+        } else if let Some(error) = requalify.and_then(|r| r.failure.take()) {
+            Err(error)
+        } else if (removed && !requested) || deferred {
+            Ok(None)
+        } else {
+            Err("received volume has no authorized invitation".into())
+        }
     }
     fn sync_owned(&mut self, store: &Arc<LocalStore>, selected: &[Id]) -> Result<()> {
         let connection = self.connection.as_ref().ok_or("AP disconnected")?.clone();
-        let mut deferred = self.sync_registrations(store, &connection, Some(selected))?;
+        let mut deferred = self.sync_registrations(
+            store,
+            &connection,
+            Some(selected),
+            WorldRegistrations::Publish,
+        )?;
         self.sync_registered_owners(store, Some(selected), &mut deferred)?;
         deferred.first().map_or(Ok(()), |&id| {
             Err(sync_failure::volume(store, id, wire::SharedServiceUpgradeRequired))
@@ -2794,6 +3131,9 @@ impl Remote {
                     &mut first_error,
                     sync_failure::volume(store, id, error),
                 );
+                if store.is_publisher_world(id)? {
+                    continue;
+                }
             }
             ready.push(id);
         }
@@ -2894,7 +3234,7 @@ impl Remote {
                 if waiting { "waiting for initial volume synchronization" } else { &cause };
             self.initializations.failed_capture(id, reason, Instant::now(), receiving)?;
             if self.initializations.scheduled(id) {
-                return Err(Box::new(initialization::Pending(sync_failure::volume(
+                return Err(Box::new(initialization::Pending::Source(sync_failure::volume(
                     store, id, error,
                 ))));
             }
@@ -2908,6 +3248,7 @@ impl Remote {
         store: &LocalStore,
         connection: &ApConnection,
         selected: Option<&[Id]>,
+        worlds: WorldRegistrations,
     ) -> Result<BTreeSet<Id>> {
         // Signed build admission precedes registration of its session.
         // Replay retained operations without reallocating their identities.
@@ -2924,6 +3265,7 @@ impl Remote {
             store.pending_operations()?,
             selected,
             Some(&mut deferred),
+            worlds,
         )?;
         Ok(deferred)
     }
@@ -2984,6 +3326,7 @@ impl Remote {
             pending,
             Some(selected),
             None,
+            WorldRegistrations::Publish,
         )
     }
     fn publish_registrations(
@@ -2993,6 +3336,7 @@ impl Remote {
         mut pending: Vec<crate::store::PendingOperation>,
         selected: Option<&[Id]>,
         mut deferred: Option<&mut BTreeSet<Id>>,
+        worlds: WorldRegistrations,
     ) -> Result<()> {
         pending.sort_by_key(|op| match op.operation {
             PendingKind::RegisterVolume { .. } => 0,
@@ -3014,31 +3358,55 @@ impl Remote {
             {
                 continue;
             }
+            if worlds == WorldRegistrations::Defer
+                && let PendingKind::RegisterSession { session, .. } = &op.operation
+                && session.shared_volume.is_none()
+                && store.is_publisher_world(session.root_volume)?
+            {
+                continue;
+            }
+            if let PendingKind::RegisterSession { session, envelope } = &op.operation
+                && let Some(provision) = store.world_invitation_provision(session, envelope)?
+                && let Err(error) = self.provision_replica(connection, provision)
+            {
+                // RegisterVolume must precede this immutable key check. A
+                // losing World retains its invitation; the per-volume pass
+                // reports its conflict while other registrations can proceed.
+                if deferred.is_some() && Self::operation_conflict(error.as_ref()) {
+                    continue;
+                }
+                return Err(sync_failure::volume(store, session.root_volume, error));
+            }
             let known = matches!(&op.operation, PendingKind::UploadBuild { build_id, .. }
                 if store.build_uploaded(build_id)?);
-            if !known && let Err(error) = self.publish_registration(connection, op) {
-                if error.is::<wire::SharedServiceUpgradeRequired>() {
-                    if let Some(deferred) = deferred.as_deref_mut()
-                        && let PendingKind::RegisterSession { session, .. } = &op.operation
-                        && let Some(volume) = session.shared_volume
-                    {
-                        deferred.insert(volume);
-                        continue;
+            let result =
+                if known { Ok(None) } else { self.publish_registration(store, connection, op) };
+            let original = match result {
+                Ok(original) => original,
+                Err(error) => {
+                    if error.is::<wire::SharedServiceUpgradeRequired>() {
+                        if let Some(deferred) = deferred.as_deref_mut()
+                            && let PendingKind::RegisterSession { session, .. } = &op.operation
+                            && let Some(volume) = session.shared_volume
+                        {
+                            deferred.insert(volume);
+                            continue;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                    // A build upload has no unique volume, even when sessions share the build.
+                    return Err(match &op.operation {
+                        PendingKind::RegisterVolume { volume } => {
+                            sync_failure::volume(store, volume.id, error)
+                        }
+                        PendingKind::RegisterSession { session, .. } => {
+                            sync_failure::volume(store, session.replica_volume(), error)
+                        }
+                        PendingKind::UploadBuild { .. } => error,
+                    });
                 }
-                // A build upload has no unique volume, even when sessions share the build.
-                return Err(match &op.operation {
-                    PendingKind::RegisterVolume { volume } => {
-                        sync_failure::volume(store, volume.id, error)
-                    }
-                    PendingKind::RegisterSession { session, .. } => {
-                        sync_failure::volume(store, session.replica_volume(), error)
-                    }
-                    PendingKind::UploadBuild { .. } => error,
-                });
-            }
-            store.acknowledge_pending(op)?;
+            };
+            store.finish_pending_registration(op, original.as_deref())?;
         }
         Ok(())
     }
@@ -3064,11 +3432,30 @@ impl Remote {
             }),
         }
     }
-    fn publish_registration(
+    fn provision_replica(
         &self,
         connection: &ApConnection,
-        op: &crate::store::PendingOperation,
+        provision: crate::store::ServiceProvisioning,
     ) -> Result<()> {
+        let volume = provision.volume;
+        self.runtime.block_on(wire::request(
+            connection,
+            &ServiceRequest::ProvisionReplica {
+                operation_id: stable_operation("provision", &volume.id.to_string()),
+                volume_id: volume.id.to_string(),
+                owner_account_id: volume.owner.to_string(),
+                personal: volume.personal,
+                database_key: provision.database_key,
+            },
+        ))?;
+        Ok(())
+    }
+    fn publish_registration(
+        &self,
+        store: &LocalStore,
+        connection: &ApConnection,
+        op: &crate::store::PendingOperation,
+    ) -> Result<Option<Vec<u8>>> {
         let operation_id = op.id.to_string();
         let request = match &op.operation {
             PendingKind::RegisterVolume { volume } => ServiceRequest::RegisterVolume {
@@ -3096,11 +3483,63 @@ impl Remote {
                 envelope: crate::store::envelope_text(envelope),
             },
             PendingKind::UploadBuild { build_id, path } => {
-                return self.upload_pending_build(connection, operation_id, build_id, path);
+                self.upload_pending_build(connection, operation_id, build_id, path)?;
+                return Ok(None);
             }
         };
-        self.runtime.block_on(wire::request(connection, &request))?;
-        Ok(())
+        let Err(error) = self.runtime.block_on(wire::request(connection, &request)) else {
+            return Ok(None);
+        };
+        if Self::operation_conflict(error.as_ref())
+            && let PendingKind::RegisterSession { session, .. } = &op.operation
+            && let Some(original) = store.original_world_registration(op)?
+            && self.original_registration_committed(store, connection, session, &original)?
+        {
+            return Ok(Some(original));
+        }
+        Err(error)
+    }
+    fn original_registration_committed(
+        &self,
+        store: &LocalStore,
+        connection: &ApConnection,
+        session: &Session,
+        original: &[u8],
+    ) -> Result<bool> {
+        // A previous engine may have lost the immutable registration ACK
+        // before this exact pending operation was resealed with recovered keys.
+        let response = self.runtime.block_on(wire::request(
+            connection,
+            &ServiceRequest::ReadInvitation {
+                operation_id: Id::generate()?.to_string(),
+                session_id: session.id.clone(),
+                proof: store.session_proof(&session.id, store.account().id)?,
+            },
+        ))?;
+        Self::matches_original_registration(
+            store,
+            session,
+            original,
+            &response.data.ok_or("missing invitation response")?,
+        )
+    }
+    fn matches_original_registration(
+        store: &LocalStore,
+        session: &Session,
+        original: &[u8],
+        data: &serde_json::Value,
+    ) -> Result<bool> {
+        let envelope = crate::store::parse_envelope_text(
+            data["envelope"].as_str().ok_or("invalid invitation response")?,
+        )?;
+        let registered: Session = serde_json::from_value(data["session"].clone())?;
+        let opened = crate::store::Invitation::open(&store.session_seed(&session.id)?, &envelope)?;
+        Ok(envelope == original && registered == *session && opened.session == *session)
+    }
+    fn operation_conflict(error: &(dyn std::error::Error + 'static)) -> bool {
+        error
+            .downcast_ref::<ServiceFailure>()
+            .is_some_and(|failure| failure.code() == "operation_conflict")
     }
     fn upload_pending_build(
         &self,
@@ -3185,15 +3624,7 @@ impl Remote {
         if recovered {
             self.pull_owner_volume(store, volume.id)?;
         }
-        let provision = store.service_provisioning(volume.id)?;
-        let request = ServiceRequest::ProvisionReplica {
-            operation_id: stable_operation("provision", &volume.id.to_string()),
-            volume_id: volume.id.to_string(),
-            owner_account_id: volume.owner.to_string(),
-            personal: volume.personal,
-            database_key: provision.database_key,
-        };
-        self.runtime.block_on(wire::request(&connection, &request))?;
+        self.provision_replica(&connection, store.service_provisioning(volume.id)?)?;
         if store.durable_revision(volume.id, crate::store::DatabaseId::Index)?.is_some() {
             let database = crate::store::DatabaseId::Revocations;
             if store.durable_revision(volume.id, database)?.is_none() {
@@ -3261,23 +3692,25 @@ impl Remote {
         store: &LocalStore,
         volume: Id,
         synchronized: impl IntoIterator<Item = &'a Session>,
+        active: &[String],
     ) -> Result<()> {
         let descriptor = store.volume(volume)?;
+        let session = if descriptor.owner == store.account().id
+            || store.has_direct_volume_grant(volume)?
+        {
+            None
+        } else {
+            let Some(session) = self.sync_blob_session(store, volume, synchronized, active)? else {
+                return Ok(());
+            };
+            Some(session)
+        };
         self.sync_registration_dependencies(store, volume, None)?;
         if !descriptor.share_key_with_service
             && store.replica_root(volume, crate::store::DatabaseId::Index)?.is_none()
         {
             return Err("waiting for an authorized peer to provide private-volume data".into());
         }
-        let session =
-            if descriptor.owner == store.account().id || store.has_direct_volume_grant(volume)? {
-                None
-            } else {
-                let Some(session) = self.sync_blob_session(store, volume, synchronized)? else {
-                    return Ok(());
-                };
-                Some(session)
-            };
         self.sync_blob_volume(store, volume, session)
     }
 
@@ -3286,10 +3719,13 @@ impl Remote {
         store: &LocalStore,
         volume: Id,
         synchronized: impl IntoIterator<Item = &'a Session>,
+        active: &[String],
     ) -> Result<Option<&'a str>> {
         let mut denied = None;
         for session in synchronized {
-            if session.replica_volume() != volume {
+            if session.replica_volume() != volume
+                || !store.session_sync_requested(session, active)?
+            {
                 continue;
             }
             match store.authorize_replication(
@@ -3376,7 +3812,11 @@ impl Remote {
         result
     }
 
-    fn checkpoint_pending_changes(&mut self, store: &Arc<LocalStore>) -> Result<()> {
+    fn checkpoint_pending_changes(
+        &mut self,
+        store: &Arc<LocalStore>,
+        active: &[String],
+    ) -> Result<()> {
         let result = self.runtime.block_on(
             self.live
                 .as_ref()
@@ -3389,7 +3829,7 @@ impl Remote {
             {
                 // Only a confirmed delivery gap starts a fresh authority capture.
                 // Already acknowledged publications and uncertain effects never replay.
-                self.recover_gaps(store)?;
+                self.recover_gaps(store, active)?;
                 self.runtime.block_on(
                     self.live
                         .as_ref()
@@ -3462,7 +3902,7 @@ impl Remote {
             let mutation_epoch = mutations.idle_epoch();
             let result = (|| -> Result<()> {
                 self.select_provider_volumes(store, &[volume])?;
-                self.checkpoint_pending_changes(store)?;
+                self.checkpoint_pending_changes(store, &[])?;
                 self.sync_blob_volume(store, volume, None)?;
                 let live = self.live.as_ref().ok_or("live replication is unavailable")?;
                 self.runtime.block_on(live.account_fence())?;
@@ -3528,16 +3968,6 @@ impl Remote {
         self.sync_session_volume(store, session, session.replica_volume(), private_root)
     }
 
-    fn sync_optional_world(&mut self, store: &Arc<LocalStore>, session: &Session) -> Result<()> {
-        if session.is_distinct_world(session.root_volume)
-            && session.app.publisher != store.account().id
-            && store.shared_session_initialized(&session.id)?
-        {
-            self.sync_invited_world(store, session)?;
-        }
-        Ok(())
-    }
-
     fn sync_session_volume(
         &mut self,
         store: &Arc<LocalStore>,
@@ -3556,7 +3986,7 @@ impl Remote {
                 let error = sync_failure::volume(store, volume, error);
                 self.initializations.failed(volume, &cause, Instant::now())?;
                 return Err(if self.initializations.scheduled(volume) {
-                    Box::new(initialization::Pending(error))
+                    Box::new(initialization::Pending::Source(error))
                 } else {
                     error
                 });
@@ -3691,11 +4121,14 @@ impl Remote {
         }
         Ok(())
     }
-    fn start_listeners(&self, store: &Arc<LocalStore>) -> Result<()> {
+    fn start_listeners(&self, store: &Arc<LocalStore>, active: &[String]) -> Result<()> {
         let connection = self.connection.as_ref().ok_or("AP disconnected")?;
         let mut first_error = None;
         for session in store.sessions()? {
-            if session.shared_volume.is_some() || store.is_local_session(&session.id)? {
+            if session.shared_volume.is_some()
+                || store.is_local_session(&session.id)?
+                || !store.session_sync_requested(&session, active)?
+            {
                 continue;
             }
             if self
@@ -3961,7 +4394,7 @@ impl Remote {
             if store.session(&session.id)?.resolved_build_id == session.resolved_build_id {
                 // The room is admitted and its build is ready. World failures remain
                 // observable via synchronization and never invalidate this room.
-                if let Err(error) = self.sync_optional_world(store, session)
+                if let Err(error) = self.sync_optional_world(store, session, false)
                     && (canceled(error.as_ref()) || store.session_denial(&session.id)?.is_some())
                 {
                     return Err(error);
@@ -3977,7 +4410,7 @@ impl Remote {
         if result.is_ok()
             && store.session(&session.id)?.resolved_build_id == session.resolved_build_id
         {
-            self.start_listeners(store)?;
+            self.start_listeners(store, std::slice::from_ref(&session.id))?;
             self.refresh_availability(store)?;
         }
         result
@@ -4056,23 +4489,35 @@ impl Remote {
             store,
             session,
             volume,
-            None,
+            || store.prepare_received_volume(volume),
             |database, target, request| {
-                if let ReceivedPull::Backing {
-                    cut,
-                    protocol: crate::store::volume_index::DatabaseProtocol::BlobLog,
-                } = request
-                {
-                    let crate::store::DatabaseId::Entry(log) = database else {
-                        return Err("append log requires named database identity".into());
-                    };
-                    self.pull_received_log(store, session, volume, log, target, cut)
-                } else {
-                    self.pull_into(store, session, volume, database, target).map(Some)
-                }
+                self.pull_received_database(store, session, volume, database, target, request)
             },
             |index, repair| self.repair_received_controls(store, session, volume, index, repair),
         )
+    }
+
+    fn pull_received_database(
+        &self,
+        store: &LocalStore,
+        session: Option<&Session>,
+        volume: Id,
+        database: crate::store::DatabaseId,
+        target: &crate::store::Database,
+        request: ReceivedPull,
+    ) -> Result<Option<PullReceipt>> {
+        if let ReceivedPull::Backing {
+            cut,
+            protocol: crate::store::volume_index::DatabaseProtocol::BlobLog,
+        } = request
+        {
+            let crate::store::DatabaseId::Entry(log) = database else {
+                return Err("append log requires named database identity".into());
+            };
+            self.pull_received_log(store, session, volume, log, target, cut)
+        } else {
+            self.pull_into(store, session, volume, database, target).map(Some)
+        }
     }
 
     fn repair_received_controls(
@@ -4151,7 +4596,7 @@ impl Remote {
             store,
             session,
             volume,
-            None,
+            || store.prepare_received_volume(volume),
             |database, target, _| pull(database, target).map(Some),
             |_, _| Ok(false),
         )
@@ -4161,7 +4606,7 @@ impl Remote {
         store: &LocalStore,
         session: Option<&Session>,
         volume: Id,
-        entry: Option<crate::store::EntryId>,
+        mut prepare: impl FnMut() -> crate::store::Result<ReceivedVolume>,
         mut pull: impl FnMut(
             crate::store::DatabaseId,
             &crate::store::Database,
@@ -4179,15 +4624,7 @@ impl Remote {
         );
         for _ in 0..3 {
             let _attempt = crate::trace::Span::new("replication.receive_volume_attempt");
-            let mut stage = match entry {
-                Some(entry) => {
-                    store.prepare_received_entry(crate::store::volume_index::EntryAddress {
-                        volume,
-                        entry,
-                    })?
-                }
-                None => store.prepare_received_volume(volume)?,
-            };
+            let mut stage = prepare()?;
             let scope_error =
                 |database, error| sync_failure::database(store, &access, volume, database, error);
             let Some((cut, controls)) = Self::pull_controls(store, &access, &stage, &mut pull)?
@@ -4196,7 +4633,8 @@ impl Remote {
                 continue;
             };
             let mut ap_source = controls.index.ap_source && controls.revocations.ap_source;
-            let world = entry.is_none() && session.is_some_and(|s| s.is_distinct_world(volume));
+            let world = stage.entry_scope().is_none()
+                && session.is_some_and(|s| s.is_distinct_world(volume));
             let mut repair = |stage: &crate::store::ReceivedVolume, request| {
                 Self::restore_captured_controls(stage, &controls, |index| {
                     restore_controls(index, request)
@@ -4833,14 +5271,27 @@ impl Remote {
             if page.more && (page.entries.is_empty() || cursor.as_ref() == Some(&page.cursor)) {
                 return Err("bloblog catch-up did not advance".into());
             }
-            crate::store::bloblog::Log {
+            let backing = crate::store::bloblog::Log {
                 database: target,
                 volume,
                 entry: log,
                 encryption_key: None,
                 now: now(),
+            };
+            if private {
+                backing.apply_page(&page)?;
+            } else {
+                backing.validate_cursor(&page.cursor)?;
+                backing.apply_ap(
+                    &page.entries,
+                    crate::store::bloblog::ApReceipt::Page {
+                        after: cursor.as_ref(),
+                        cursor: &page.cursor,
+                        more: page.more,
+                    },
+                )?;
+                backing.save_cursor(&page.cursor)?;
             }
-            .apply_page(&page)?;
             cursor = Some(page.cursor);
             if !page.more {
                 return Ok(Some(pulled));
@@ -5056,6 +5507,10 @@ impl Remote {
 }
 impl Drop for Remote {
     fn drop(&mut self) {
+        #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+        if let Some(task) = self.bloblog_upload.take() {
+            task.abort();
+        }
         self.volume_invitation_watch = None;
         if let Some(lookup) = self.address_lookup.take() {
             lookup.abort();
@@ -5235,7 +5690,7 @@ mod tests {
                     remote.initializations.start(volume);
                 }
                 remote.initializations.failed(volume, waiting, now).unwrap();
-                let pending = initialization::Pending(waiting.into());
+                let pending = initialization::Pending::Source(waiting.into());
                 assert_eq!(remote.initialization_retrying(&pending), attempt < 6);
                 let result = if attempt < 6 {
                     Ok(NetworkResult::InitializationPending(waiting.into()))
@@ -5310,7 +5765,7 @@ mod tests {
             )
             .unwrap();
         store.delete_volume(volume.id).unwrap();
-        remote.initialize_volumes(&store).unwrap();
+        remote.initialize_volumes(&store, &[]).unwrap();
         assert!(remote.initializations.wake_after(Instant::now()).is_none());
         assert!(publisher.state(volume.id).is_none());
         assert!(!publisher.needs_initialization());
@@ -5373,7 +5828,9 @@ mod tests {
         remote.ensure_build(store, &session, &path).unwrap();
     }
 
-    fn gap_fixture() -> (
+    fn recovery_fixture(
+        kind: crate::engine::live::RecoveryKind,
+    ) -> (
         tempfile::TempDir,
         crate::engine::Engine,
         crate::engine::live::ScopeKey,
@@ -5397,9 +5854,14 @@ mod tests {
         .unwrap();
         let scope = ScopeKey { entry: None, volume: Id::from_bytes([1; 16]), session: None };
         let neighbor = ScopeKey { entry: None, volume: Id::from_bytes([2; 16]), session: None };
-        observed_entry(&mut live, scope, 1, [1; 16], PublishState::Ready, ReplicaState::Gap);
+        let (publication, receive) = match kind {
+            RecoveryKind::Gap => (PublishState::Ready, ReplicaState::Gap),
+            RecoveryKind::Transport => (PublishState::Disconnected, ReplicaState::Disconnected),
+        };
+        observed_entry(&mut live, scope, 1, [1; 16], publication, receive);
+        assert_eq!(live.take_recoveries(kind), [scope]);
+        // A healthy subscription installed after the loss has no recovery to claim.
         observed_entry(&mut live, neighbor, 1, [1; 16], PublishState::Ready, ReplicaState::Live);
-        assert_eq!(live.take_recoveries(RecoveryKind::Gap), [scope]);
         remote.live = Some(live);
         (directory, engine, scope, neighbor)
     }
@@ -5417,7 +5879,7 @@ mod tests {
             (Some(database), false, Some(waiting)),
             (Some(crate::store::DatabaseId::Index), true, Some("pending backing")),
         ] {
-            let (_directory, mut engine, scope, neighbor) = gap_fixture();
+            let (_directory, mut engine, scope, neighbor) = recovery_fixture(RecoveryKind::Gap);
             let store = engine.services.store.clone();
             let remote = engine.remote.as_mut().unwrap();
             let mut captures = 0;
@@ -5483,6 +5945,31 @@ mod tests {
     }
 
     #[test]
+    fn ap_capacity_rejection_defers_the_claimed_gap_or_transport_capture() {
+        use crate::engine::live::RecoveryKind;
+        for kind in [RecoveryKind::Gap, RecoveryKind::Transport] {
+            let (_directory, mut engine, scope, neighbor) = recovery_fixture(kind);
+            let store = engine.services.store.clone();
+            let remote = engine.remote.as_mut().unwrap();
+            let error = remote
+                .recover_scope_with(&store, &scope, kind, |_, _, _, _| {
+                    Err(sync_failure::target_database(
+                        scope.volume,
+                        crate::store::DatabaseId::Index,
+                        initialization::AP_CAPACITY,
+                    ))
+                })
+                .unwrap_err();
+            assert!(remote.recovery_retrying(error.as_ref()));
+            let live = remote.live.as_ref().unwrap();
+            let mut due = Vec::new();
+            live.append_readiness_recoveries(&mut due, Instant::now() + Duration::from_millis(250));
+            assert_eq!(due, [scope]);
+            assert!(live.is_installed(neighbor.volume, None));
+        }
+    }
+
+    #[test]
     fn readiness_recovery_stops_on_denied_storage_and_uncertain_errors() {
         use crate::engine::live::RecoveryKind;
         for message in [
@@ -5491,7 +5978,7 @@ mod tests {
             "request timed out",
             "waiting for initial database synchronization: unexpected context",
         ] {
-            let (_directory, mut engine, scope, neighbor) = gap_fixture();
+            let (_directory, mut engine, scope, neighbor) = recovery_fixture(RecoveryKind::Gap);
             let store = engine.services.store.clone();
             let remote = engine.remote.as_mut().unwrap();
             let now = Instant::now();
@@ -5536,7 +6023,7 @@ mod tests {
             "stale apply wait",
             "storage failed",
         ] {
-            let (_directory, mut engine, scope, neighbor) = gap_fixture();
+            let (_directory, mut engine, scope, neighbor) = recovery_fixture(RecoveryKind::Gap);
             let store = engine.services.store.clone();
             let remote = engine.remote.as_mut().unwrap();
             let mut captures = 0;
@@ -5640,34 +6127,22 @@ mod tests {
     fn receive_fixture()
     -> (tempfile::TempDir, LocalStore, Id, crate::store::volume_index::EntryAddress, Id, Access)
     {
-        use crate::store::object_contract::{Schema, TypeDeclaration};
         let directory = tempfile::tempdir().unwrap();
         let store = LocalStore::open(directory.path()).unwrap();
         let volume = store.create_volume("Receive race", true).unwrap().id;
         let access = Access::owner(store.account().id);
-        let type_id = Id::generate().unwrap();
+        let key_id = Id::generate().unwrap();
         let entry = store
             .create_database(
                 &access,
                 volume,
                 "data",
-                crate::store::volume_index::EntryKind::ObjectDb {
-                    schema: Schema {
-                        types: BTreeMap::from([(
-                            type_id,
-                            TypeDeclaration {
-                                name: "Item".into(),
-                                deprecated: false,
-                                fields: BTreeMap::new(),
-                            },
-                        )]),
-                    },
-                },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
         let address = crate::store::volume_index::EntryAddress { volume, entry: entry.id };
-        store.create_object_with_fields(&access, address, type_id, &BTreeMap::new()).unwrap();
-        (directory, store, volume, address, type_id, access)
+        store.kv_put(&access, address, b"seed", b"initial").unwrap();
+        (directory, store, volume, address, key_id, access)
     }
 
     fn receive_snapshot(
@@ -5758,11 +6233,9 @@ mod tests {
     fn bootstrap_complete_birth_needs_only_one_backing_snapshot() {
         use crate::store::DatabaseId;
         for hosted in [true, false] {
-            let (_directory, store, volume, address, type_id, access) = receive_fixture();
-            let created = store
-                .create_object_with_fields(&access, address, type_id, &BTreeMap::new())
-                .unwrap()
-                .object_id;
+            let (_directory, store, volume, address, key_id, access) = receive_fixture();
+            let created = key_id;
+            store.kv_put(&access, address, created.as_bytes(), b"changed").unwrap();
             let mut calls = Vec::new();
             let received = Remote::receive_volume_with(&store, None, volume, |database, target| {
                 calls.push(database);
@@ -5778,10 +6251,9 @@ mod tests {
             assert_eq!(calls, expected);
             received
                 .with_database(DatabaseId::Entry(address.entry), |db| {
-                    assert!(
-                        crate::store::object_database::Snapshot::new(db.begin_read()?)
-                            .read(created, None)
-                            .is_ok()
+                    assert_eq!(
+                        db.begin_read()?.get(created.as_bytes())?.as_deref(),
+                        Some(b"changed".as_slice())
                     );
                     Ok(())
                 })
@@ -5807,18 +6279,15 @@ mod tests {
     fn bootstrap_retries_backing_edits_even_when_the_index_clock_is_unchanged() {
         use crate::store::DatabaseId;
         for hosted in [true, false] {
-            let (_directory, store, volume, address, type_id, access) = receive_fixture();
+            let (_directory, store, volume, address, key_id, access) = receive_fixture();
             let mut created = None;
             let mut calls = Vec::new();
             let received = Remote::receive_volume_with(&store, None, volume, |database, target| {
                 calls.push(database);
                 let receipt = receive_snapshot(&store, &access, volume, database, target, hosted)?;
                 if database == DatabaseId::Index && created.is_none() {
-                    created = Some(
-                        store
-                            .create_object_with_fields(&access, address, type_id, &BTreeMap::new())?
-                            .object_id,
-                    );
+                    store.kv_put(&access, address, key_id.as_bytes(), b"changed")?;
+                    created = Some(key_id);
                 }
                 Ok(receipt)
             })
@@ -5836,10 +6305,9 @@ mod tests {
             assert_eq!(calls, expected);
             received
                 .with_database(DatabaseId::Entry(address.entry), |database| {
-                    assert!(
-                        crate::store::object_database::Snapshot::new(database.begin_read()?)
-                            .read(created.unwrap(), None)
-                            .is_ok()
+                    assert_eq!(
+                        database.begin_read()?.get(created.unwrap().as_bytes())?.as_deref(),
+                        Some(b"changed".as_slice())
                     );
                     Ok(())
                 })
@@ -5852,15 +6320,8 @@ mod tests {
     #[test]
     fn bootstrap_retries_a_write_between_named_backing_snapshots() {
         use crate::store::{DatabaseId, volume_index::EntryKind};
-        let (_directory, store, volume, address, type_id, access) = receive_fixture();
-        let second = store
-            .create_database(
-                &access,
-                volume,
-                "second",
-                EntryKind::ObjectDb { schema: store.schema(&access, address).unwrap() },
-            )
-            .unwrap();
+        let (_directory, store, volume, address, key_id, access) = receive_fixture();
+        let second = store.create_database(&access, volume, "second", EntryKind::KvDb {}).unwrap();
         let mut captured = None;
         let mut created = None;
         let mut named_pulls = 0;
@@ -5869,16 +6330,13 @@ mod tests {
                 named_pulls += 1;
                 let copied = captured.get_or_insert(entry);
                 if named_pulls == 2 {
-                    created = Some(
-                        store
-                            .create_object_with_fields(
-                                &access,
-                                crate::store::volume_index::EntryAddress { volume, entry: *copied },
-                                type_id,
-                                &BTreeMap::new(),
-                            )?
-                            .object_id,
-                    );
+                    store.kv_put(
+                        &access,
+                        crate::store::volume_index::EntryAddress { volume, entry: *copied },
+                        key_id.as_bytes(),
+                        b"changed",
+                    )?;
+                    created = Some(key_id);
                 }
             }
             receive_snapshot(&store, &access, volume, database, target, true)
@@ -5888,10 +6346,9 @@ mod tests {
         assert!([address.entry, second.id].contains(&captured.unwrap()));
         received
             .with_database(DatabaseId::Entry(captured.unwrap()), |database| {
-                assert!(
-                    crate::store::object_database::Snapshot::new(database.begin_read()?)
-                        .read(created.unwrap(), None)
-                        .is_ok()
+                assert_eq!(
+                    database.begin_read()?.get(created.unwrap().as_bytes())?.as_deref(),
+                    Some(b"changed".as_slice())
                 );
                 Ok(())
             })
@@ -5995,7 +6452,7 @@ mod tests {
                 &store,
                 None,
                 volume,
-                None,
+                || store.prepare_received_volume(volume),
                 |database, target, _| {
                     if missing
                         && (database == DatabaseId::Entry(blocked)
@@ -6064,15 +6521,8 @@ mod tests {
     fn interrupted_upload_fallbacks_require_one_current_local_cut() {
         use crate::store::{DatabaseId, SnapshotToken, volume_index::EntryKind};
         for all_fallbacks in [true, false] {
-            let (_directory, store, volume, address, type_id, access) = receive_fixture();
-            store
-                .create_database(
-                    &access,
-                    volume,
-                    "second",
-                    EntryKind::ObjectDb { schema: store.schema(&access, address).unwrap() },
-                )
-                .unwrap();
+            let (_directory, store, volume, _, key_id, access) = receive_fixture();
+            store.create_database(&access, volume, "second", EntryKind::KvDb {}).unwrap();
             let mut first = None;
             let mut created = None;
             let mut named_pulls = 0;
@@ -6081,19 +6531,13 @@ mod tests {
                     named_pulls += 1;
                     let copied = *first.get_or_insert(entry);
                     if named_pulls == 2 {
-                        created = Some(
-                            store
-                                .create_object_with_fields(
-                                    &access,
-                                    crate::store::volume_index::EntryAddress {
-                                        volume,
-                                        entry: copied,
-                                    },
-                                    type_id,
-                                    &BTreeMap::new(),
-                                )?
-                                .object_id,
-                        );
+                        store.kv_put(
+                            &access,
+                            crate::store::volume_index::EntryAddress { volume, entry: copied },
+                            key_id.as_bytes(),
+                            b"changed",
+                        )?;
+                        created = Some(key_id);
                     }
                     if all_fallbacks || entry == copied {
                         return Err("waiting for initial database synchronization".into());
@@ -6109,10 +6553,9 @@ mod tests {
             assert_eq!(named_pulls, 4, "one mixed attempt followed by one stable attempt");
             received
                 .with_database(DatabaseId::Entry(first.unwrap()), |database| {
-                    assert!(
-                        crate::store::object_database::Snapshot::new(database.begin_read()?)
-                            .read(created.unwrap(), None)
-                            .is_ok()
+                    assert_eq!(
+                        database.begin_read()?.get(created.unwrap().as_bytes())?.as_deref(),
+                        Some(b"changed".as_slice())
                     );
                     Ok(())
                 })
@@ -6212,7 +6655,7 @@ mod tests {
                 &store,
                 None,
                 volume,
-                None,
+                || store.prepare_received_volume(volume),
                 |database, target, request| {
                     if let ReceivedPull::Backing { cut, protocol: DatabaseProtocol::BlobLog } =
                         request
@@ -6315,7 +6758,7 @@ mod tests {
 
     #[test]
     fn bootstrap_policy_churn_is_bounded_and_does_not_adopt_partial_data() {
-        let (_directory, store, volume, address, _type_id, access) = receive_fixture();
+        let (_directory, store, volume, address, _key_id, access) = receive_fixture();
         let mut calls = 0;
         let result = Remote::receive_volume_with(&store, None, volume, |database, target| {
             calls += 1;
@@ -6336,19 +6779,17 @@ mod tests {
     }
 
     #[test]
-    fn a_transferred_database_names_its_backing_when_local_validation_fails() {
+    fn a_transfer_error_names_its_backing() {
         let (_directory, store, volume, address, _, access) = receive_fixture();
         let named = crate::store::DatabaseId::Entry(address.entry);
         let result = Remote::receive_volume_with(&store, None, volume, |database, target| {
             let receipt = receive_snapshot(&store, &access, volume, database, target, true)?;
             if database == named {
-                let mut write = target.begin_write(now())?;
-                write.put(b"object/x", b"malformed creation")?;
-                write.commit()?;
+                return Err("storage read failed".into());
             }
             Ok(receipt)
         });
-        let error = result.err().expect("invalid transferred backing must not be adopted");
+        let error = result.err().expect("failed transfer must not be adopted");
         let message = error.to_string();
         let (scope, cause) = sync_failure_parts(&message).expect("database scope");
         assert_eq!(
@@ -6357,12 +6798,12 @@ mod tests {
                 "Couldn’t sync database \"data\" ({named}) in volume \"Receive race\" ({volume})"
             )
         );
-        assert!(cause.contains("object creation key has the wrong ID width"), "{cause}");
+        assert!(cause.contains("storage read failed"), "{cause}");
     }
 
     #[test]
     fn bootstrap_does_not_retry_an_authorization_or_storage_error() {
-        let (_directory, store, volume, _address, _type_id, _access) = receive_fixture();
+        let (_directory, store, volume, _address, _key_id, _access) = receive_fixture();
         for message in ["access denied", "storage failed"] {
             let mut calls = 0;
             let result = Remote::receive_volume_with(&store, None, volume, |database, _| {
@@ -6721,7 +7162,7 @@ mod tests {
 
     /// An already enrolled identity, so a test connects the way a signed-in
     /// device does instead of registering.
-    fn preissued_identity(store: &LocalStore) -> ClientIdentity {
+    pub(super) fn preissued_identity(store: &LocalStore) -> ClientIdentity {
         let account = store.account().id;
         let mut identity = ClientIdentity::from_seed(
             "close@disconnect.invalid",
@@ -7088,7 +7529,7 @@ mod tests {
             timing: Default::default(),
             ok: false,
             operation_id: operation.clone(),
-            error: Some("unauthorized replica entry: schema removal".into()),
+            error: Some("unauthorized replica entry: immutable creation".into()),
             code: Some("operation_failed".into()),
             denial: None,
             data: None,
@@ -7098,7 +7539,7 @@ mod tests {
         };
         assert_eq!(
             decode(&response).unwrap_err().to_string(),
-            "unauthorized replica entry: schema removal"
+            "unauthorized replica entry: immutable creation"
         );
         response.operation_id = crate::identifier::encode(&[0xcd; 16]);
         assert!(decode(&response).unwrap_err().to_string().contains("identity differs"));
@@ -7335,7 +7776,7 @@ mod tests {
                 engine.network.connection_status.snapshot().state,
                 ApConnectionState::Connecting
             );
-            let remote = engine.remote.as_ref().unwrap();
+            let remote = engine.remote.as_mut().unwrap();
             let retry = remote.reconnect.as_ref().unwrap();
             assert_eq!(retry.bootstrap, initial);
             if !initial {
@@ -7343,6 +7784,19 @@ mod tests {
                 assert_eq!(retry.scopes, [scope]);
             }
             assert!(remote.reconnect_after(Instant::now()).unwrap() <= Duration::from_millis(250));
+            if !initial {
+                // A pinned World has its own retry. An offline manual Sync must
+                // leave it scheduled for the reconnected worker.
+                remote.ensure_live(&engine.services.store).unwrap();
+                let world = initialization::Source::AccountWorld;
+                remote.initializations.schedule_retry(world, Instant::now()).unwrap();
+                let error = remote.sync(&engine.services.store).unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<ClientError>(),
+                    Some(ClientError::ConnectTimeout)
+                ));
+                assert!(remote.initializations.scheduled(world));
+            }
             drop(gate);
         }
     }
@@ -7481,7 +7935,7 @@ mod tests {
                     let _ = tokio::time::timeout(RETURN_BY, finished).await.unwrap();
                 })
             });
-            let error = if initial { remote.sync(&store) } else { remote.reconnect(&store) }
+            let error = if initial { remote.sync(&store) } else { remote.reconnect(&store, &[]) }
                 .expect_err("the connection was refused");
             done.send(()).unwrap();
             server.join().unwrap();
@@ -7543,7 +7997,7 @@ mod tests {
             canceled.raise();
         });
         let started = Instant::now();
-        let error = remote.reconnect(&store).expect_err("canceled").to_string();
+        let error = remote.reconnect(&store, &[]).expect_err("canceled").to_string();
         owner.join().unwrap();
         assert_eq!(error, super::CANCELED);
         assert!(

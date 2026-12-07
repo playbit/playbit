@@ -5,8 +5,8 @@
 use super::*;
 use crate::store::{DatabaseId, EntryId, volume_index};
 
-fn pair() -> (tempfile::TempDir, LocalStore, tempfile::TempDir, LocalStore, Volume, Access, Access)
-{
+pub(in crate::store::local) fn pair()
+-> (tempfile::TempDir, LocalStore, tempfile::TempDir, LocalStore, Volume, Access, Access) {
     let (alice_dir, alice, volume, owner) = setup();
     alice
         .set_permissions(
@@ -1397,10 +1397,9 @@ fn selected_equal_root_reconciliation_retains_backing_edits_at_every_durable_bou
         // Select the existing sole entry so a valid scoped projection can equal
         // the complete local Index root, including the required build policy.
         let address = data(&alice, volume.id);
-        let object =
-            alice.create_object_with_fields(&owner, address, id(1), &title("accepted")).unwrap();
+        let row = alice.insert_row(&owner, address, b"accepted").unwrap();
         bob.adopt_received_volume(&participant, &receive(&alice, &bob, volume.id)).unwrap();
-        bob.edit_fields(&participant, address, object.object_id, &title("offline edit")).unwrap();
+        bob.kv_put(&participant, address, row.key.as_bytes(), b"offline edit").unwrap();
         alice
             .set_permissions(
                 &owner,
@@ -1451,8 +1450,8 @@ fn selected_equal_root_reconciliation_retains_backing_edits_at_every_durable_bou
         let bob = LocalStore::open(bob_dir.path()).unwrap();
         assert!(!bob.has_pending_publication(volume.id).unwrap());
         assert_eq!(
-            bob.read_object(&participant, address, object.object_id).unwrap(),
-            alice.read_object(&owner, address, object.object_id).unwrap()
+            bob.read_row(&participant, address, row.key).unwrap(),
+            alice.read_row(&owner, address, row.key).unwrap()
         );
         assert_eq!(bob.rejected_entry_cuts(&participant, address).unwrap().len(), 1);
     }
@@ -1550,51 +1549,47 @@ fn selected_accepted_head_confirms_its_omitted_provisional_history() {
 
 #[test]
 #[cfg(feature = "connected-engine")]
-fn qualified_receipt_retains_large_schema_birth_within_shared_decoder_budget() {
+fn qualified_receipt_retains_large_acl_birth_within_shared_decoder_budget() {
     // A large supported declaration borrows unused plan capacity; receipt
     // retention must not impose a smaller per-record decoding limit.
-    use crate::store::object_contract::{FieldDeclaration, Schema, TypeDeclaration, ValueType};
+    use crate::store::object_contract::{Grant, Principal, Subject};
     use volume_index::namespace::{payloads, receipt};
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let fields = (1..=200u64)
+    let id = EntryId::generate().unwrap();
+    let grants = (1..=300u64)
         .map(|number| {
-            let mut bytes = [1; 16];
-            bytes[8..].copy_from_slice(&number.to_be_bytes());
-            (
-                Id::from_bytes(bytes),
-                FieldDeclaration {
-                    name: format!("field-{number}"),
-                    value_type: ValueType::Text,
-                    repeated: false,
-                    deprecated: false,
-                },
-            )
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&number.to_le_bytes());
+            Grant {
+                subject: Subject::Principal(Principal::Human(Id::from_bytes(bytes))),
+                permissions: vec![Permission::Read],
+            }
         })
+        .chain([Grant {
+            subject: Subject::Public,
+            permissions: vec![Permission::Read, Permission::Write],
+        }])
         .collect();
-    let schema = Schema {
-        types: BTreeMap::from([(
-            Id::from_bytes([4; 16]),
-            TypeDeclaration { name: "Row".into(), deprecated: false, fields },
-        )]),
+    let index = alice.db(volume.id, DatabaseId::Index).unwrap();
+    let entry = volume_index::EntryInfo {
+        namespace: Default::default(),
+        origin: volume_index::namespace::Origin { installation: alice.installation(), label: None },
+        initial_permissions: EntryAcl::Replace(Acl { grants }),
+        created_revision: EntryId::generate().unwrap(),
+        name: "large-grants".into(),
+        kind: volume_index::EntryKind::Directory {},
+        protocol: None,
     };
-    let entry = alice
-        .create_database(
-            &owner,
-            volume.id,
-            "large-schema",
-            volume_index::EntryKind::ObjectDb { schema },
-        )
-        .unwrap();
+    let mut tx = index.begin_write(now_unix_secs()).unwrap();
+    volume_index::create(&mut tx, id, &entry).unwrap();
+    tx.commit().unwrap();
     let mut stage = receive(&alice, &bob, volume.id);
     qualify(&mut stage);
     let witnesses = stage
         .with_database(DatabaseId::Index, |index| receipt::capture(&index.begin_read()?, None))
         .unwrap();
-    let birth = &witnesses
-        .iter()
-        .find(|row| row.source.entry == entry.id && row.source.birth)
-        .unwrap()
-        .source;
+    let birth =
+        &witnesses.iter().find(|row| row.source.entry == id && row.source.birth).unwrap().source;
     bob.adopt_received_volume(&participant, &stage).unwrap();
     let index = bob.db(volume.id, DatabaseId::Index).unwrap();
     let bytes = payloads::read(&index.begin_read().unwrap(), birth).unwrap().unwrap();
@@ -1605,11 +1600,11 @@ fn qualified_receipt_retains_large_schema_birth_within_shared_decoder_budget() {
     qualify(&mut repeat);
     assert!(!bob.adopt_received_volume(&participant, &repeat).unwrap().metadata_changed);
     drop(repeat);
-    alice.rename_entry(&owner, volume.id, entry.id, "renamed-schema").unwrap();
+    alice.rename_entry(&owner, volume.id, id, "renamed-grants").unwrap();
     let mut changed = receive(&alice, &bob, volume.id);
     qualify(&mut changed);
     bob.adopt_received_volume(&participant, &changed).unwrap();
-    assert_eq!(bob.entry(&participant, volume.id, entry.id).unwrap().info.name, "renamed-schema");
+    assert_eq!(bob.entry(&participant, volume.id, id).unwrap().info.name, "renamed-grants");
 }
 
 #[test]
@@ -2147,19 +2142,19 @@ fn write_withdrawal_selects_no_upload_but_entry_override_can_keep_one_writer() {
 #[test]
 fn named_index_publishes_after_complete_backing_and_repeat_is_unchanged() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let (address, object) = super::live::new_named_object(&alice, &owner, volume.id, "new");
+    let (address, row) = super::live::new_named_row(&alice, &owner, volume.id, "new");
     let stage = receive(&alice, &bob, volume.id);
-    assert!(bob.read_object(&participant, address, object.object_id).is_err());
+    assert!(bob.read_row(&participant, address, row.key).is_err());
     let outcome = bob.adopt_received_volume(&participant, &stage).unwrap();
     assert!(outcome.metadata_changed && outcome.databases_changed);
-    assert_eq!(bob.read_object(&participant, address, object.object_id).unwrap(), object);
+    assert_eq!(bob.read_row(&participant, address, row.key).unwrap(), row);
     assert!(!bob.adopt_received_volume(&participant, &stage).unwrap().changed());
 }
 
 #[test]
 fn metadata_failure_retains_old_catalog_and_the_same_stage_can_retry() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let (address, object) = super::live::new_named_object(&alice, &owner, volume.id, "new");
+    let (address, row) = super::live::new_named_row(&alice, &owner, volume.id, "new");
     let old = bob.replica_root(volume.id, crate::store::DatabaseId::Index).unwrap();
     let stage = receive(&alice, &bob, volume.id);
     *bob.before_creation_commit.lock().unwrap() = Some(Arc::new(|db| {
@@ -2175,7 +2170,7 @@ fn metadata_failure_retains_old_catalog_and_the_same_stage_can_retry() {
         old
     );
     assert!(
-        bob.read_object(&participant, address, object.object_id)
+        bob.read_row(&participant, address, row.key)
             .unwrap_err()
             .to_string()
             .contains("publication requires recovery")
@@ -2184,7 +2179,7 @@ fn metadata_failure_retains_old_catalog_and_the_same_stage_can_retry() {
     let outcome = bob.adopt_received_volume(&participant, &stage).unwrap();
     assert!(outcome.metadata_changed);
     assert!(!outcome.databases_changed);
-    assert_eq!(bob.read_object(&participant, address, object.object_id).unwrap(), object);
+    assert_eq!(bob.read_row(&participant, address, row.key).unwrap(), row);
 }
 
 // Interrupt real backing/index commits at each durable boundary. Reopening the
@@ -2197,14 +2192,11 @@ fn received_publication_recovers_every_durable_boundary() {
         let (_a, alice, bob_dir, bob, volume, owner, participant) = pair();
         let first = data(&alice, volume.id);
         let (second, second_object) =
-            super::live::new_named_object(&alice, &owner, volume.id, "second");
-        let first_object =
-            alice.create_object_with_fields(&owner, first, id(1), &title("Initial")).unwrap();
+            super::live::new_named_row(&alice, &owner, volume.id, "second");
+        let first_object = alice.insert_row(&owner, first, b"Initial").unwrap();
         sync_volume(&alice, &bob, volume.id);
-        alice.edit_fields(&owner, first, first_object.object_id, &title("First updated")).unwrap();
-        alice
-            .edit_fields(&owner, second, second_object.object_id, &title("Second updated"))
-            .unwrap();
+        alice.kv_put(&owner, first, first_object.key.as_bytes(), b"First updated").unwrap();
+        alice.kv_put(&owner, second, second_object.key.as_bytes(), b"Second updated").unwrap();
         alice.rename_entry(&owner, volume.id, first.entry, "renamed").unwrap();
         let stage = receive(&alice, &bob, volume.id);
         let first_backing = DatabaseId::Entry(first.entry.min(second.entry));
@@ -2224,7 +2216,7 @@ fn received_publication_recovers_every_durable_boundary() {
         assert!(bob.adopt_received_volume(&participant, &stage).is_err());
         assert!(bob.has_pending_publication(volume.id).unwrap());
         assert!(
-            bob.read_object(&participant, first, first_object.object_id)
+            bob.read_row(&participant, first, first_object.key)
                 .unwrap_err()
                 .to_string()
                 .contains("publication requires recovery")
@@ -2235,10 +2227,10 @@ fn received_publication_recovers_every_durable_boundary() {
         drop(bob);
         let reopened = LocalStore::open(bob_dir.path()).unwrap();
         assert!(!reopened.has_pending_publication(volume.id).unwrap());
-        for (address, object) in [(first, first_object), (second, second_object)] {
+        for (address, row) in [(first, first_object), (second, second_object)] {
             assert_eq!(
-                reopened.read_object(&participant, address, object.object_id).unwrap(),
-                alice.read_object(&owner, address, object.object_id).unwrap()
+                reopened.read_row(&participant, address, row.key).unwrap(),
+                alice.read_row(&owner, address, row.key).unwrap()
             );
         }
         assert_eq!(
@@ -2260,14 +2252,11 @@ fn received_publication_survives_process_exit_at_each_durable_boundary() {
         let (_a, alice, bob_dir, bob, volume, owner, participant) = pair();
         let first = data(&alice, volume.id);
         let (second, second_object) =
-            super::live::new_named_object(&alice, &owner, volume.id, "second");
-        let first_object =
-            alice.create_object_with_fields(&owner, first, id(1), &title("Initial")).unwrap();
+            super::live::new_named_row(&alice, &owner, volume.id, "second");
+        let first_object = alice.insert_row(&owner, first, b"Initial").unwrap();
         sync_volume(&alice, &bob, volume.id);
-        alice.edit_fields(&owner, first, first_object.object_id, &title("First updated")).unwrap();
-        alice
-            .edit_fields(&owner, second, second_object.object_id, &title("Second updated"))
-            .unwrap();
+        alice.kv_put(&owner, first, first_object.key.as_bytes(), b"First updated").unwrap();
+        alice.kv_put(&owner, second, second_object.key.as_bytes(), b"Second updated").unwrap();
         let stage = receive(&alice, &bob, volume.id);
         *bob.received.after_checkpoint.lock().unwrap() = Some(Arc::new(|checkpoint| {
             if checkpoint == PublicationCheckpoint::Intent {
@@ -2297,10 +2286,10 @@ fn received_publication_survives_process_exit_at_each_durable_boundary() {
         assert_eq!(child.status.code(), Some(73), "{}", String::from_utf8_lossy(&child.stderr));
         let reopened = LocalStore::open(bob_dir.path()).unwrap();
         assert!(!reopened.has_pending_publication(volume.id).unwrap());
-        for (address, object) in [(first, first_object), (second, second_object)] {
+        for (address, row) in [(first, first_object), (second, second_object)] {
             assert_eq!(
-                reopened.read_object(&participant, address, object.object_id).unwrap(),
-                alice.read_object(&owner, address, object.object_id).unwrap()
+                reopened.read_row(&participant, address, row.key).unwrap(),
+                alice.read_row(&owner, address, row.key).unwrap()
             );
         }
     }
@@ -2380,9 +2369,7 @@ fn journal_recovery_does_not_grant_access_to_a_later_revoked_participant() {
     use crate::store::local::received::PublicationCheckpoint;
     let (_a, alice, bob_dir, bob, volume, owner, participant) = pair();
     let address = data(&alice, volume.id);
-    let object = alice
-        .create_object_with_fields(&owner, address, id(1), &title("Accepted earlier"))
-        .unwrap();
+    let row = alice.insert_row(&owner, address, b"Accepted earlier").unwrap();
     let stage = receive(&alice, &bob, volume.id);
     *bob.received.after_checkpoint.lock().unwrap() = Some(Arc::new(|checkpoint| {
         if checkpoint == PublicationCheckpoint::Intent {
@@ -2413,19 +2400,17 @@ fn journal_recovery_does_not_grant_access_to_a_later_revoked_participant() {
     let reopened = LocalStore::open(bob_dir.path()).unwrap();
     assert!(!reopened.has_pending_publication(volume.id).unwrap());
     assert!(matches!(
-        reopened.read_object(&participant, address, object.object_id),
+        reopened.read_row(&participant, address, row.key),
         Err(Error::AccessDenied(_))
     ));
-    let retained = crate::store::object_database::Snapshot::new(
-        reopened
-            .db(volume.id, crate::store::DatabaseId::Entry(address.entry))
-            .unwrap()
-            .begin_read()
-            .unwrap(),
-    )
-    .read(object.object_id, None)
-    .unwrap();
-    assert_eq!(retained, object, "recovery completes previously accepted data without granting it");
+    let backing = reopened.db(volume.id, DatabaseId::Entry(address.entry)).unwrap();
+    let tx = backing.begin_read().unwrap();
+    let retained = tx.get(row.key.as_bytes()).unwrap().unwrap();
+    assert_eq!(
+        retained.as_ref(),
+        row.value,
+        "recovery completes previously accepted data without granting it"
+    );
 }
 
 // Credits charge the lifetime of reserved stage handles, including completed
@@ -2434,7 +2419,7 @@ fn journal_recovery_does_not_grant_access_to_a_later_revoked_participant() {
 #[cfg(feature = "connected-engine")]
 fn only_the_current_pull_can_certify_an_unchanged_world_backing() {
     let (_dir, store, volume, access) = setup();
-    let (address, _) = super::live::new_named_object(&store, &access, volume.id, "saves");
+    let (address, _) = super::live::new_named_row(&store, &access, volume.id, "saves");
     let database = DatabaseId::Entry(address.entry);
     let root = store.replica_root(volume.id, database).unwrap();
     assert!(root.is_some());
@@ -2474,7 +2459,7 @@ fn received_preparation_bounds_reserved_handles_and_releases_credits() {
 #[test]
 fn index_only_receipt_exposes_pending_entry_without_empty_backing() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let (address, object) = super::live::new_named_object(&alice, &owner, volume.id, "new");
+    let (address, row) = super::live::new_named_row(&alice, &owner, volume.id, "new");
     let stage = bob.prepare_received_volume(volume.id).unwrap();
     alice
         .with_replica(volume.id, crate::store::DatabaseId::Index, |source| {
@@ -2485,29 +2470,23 @@ fn index_only_receipt_exposes_pending_entry_without_empty_backing() {
         .unwrap();
     let outcome = bob.adopt_received_volume(&participant, &stage).unwrap();
     assert!(outcome.metadata_changed && !outcome.databases_changed);
-    assert!(matches!(
-        bob.read_object(&participant, address, object.object_id),
-        Err(Error::NotFound(_))
-    ));
+    assert!(matches!(bob.read_row(&participant, address, row.key), Err(Error::NotFound(_))));
     assert!(!bob.entry_details(&participant, volume.id, address.entry).unwrap().backing_ready);
     let complete = receive(&alice, &bob, volume.id);
     bob.adopt_received_volume(&participant, &complete).unwrap();
-    assert_eq!(bob.read_object(&participant, address, object.object_id).unwrap(), object);
+    assert_eq!(bob.read_row(&participant, address, row.key).unwrap(), row);
 }
 
 #[test]
 fn current_local_metadata_and_values_win_against_an_older_stage() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
     let address = data(&alice, volume.id);
-    let object =
-        alice.create_object_with_fields(&owner, address, id(1), &title("Initial")).unwrap();
+    let row = alice.insert_row(&owner, address, b"Initial").unwrap();
     sync_volume(&alice, &bob, volume.id);
     let stage = receive(&alice, &bob, volume.id);
-    bob.edit_fields(&participant, address, object.object_id, &title("Concurrent local")).unwrap();
-    let retained = bob.read_object(&participant, address, object.object_id).unwrap();
-    let local = bob
-        .create_object_with_fields(&participant, address, id(1), &title("Local creation"))
-        .unwrap();
+    bob.kv_put(&participant, address, row.key.as_bytes(), b"Concurrent local").unwrap();
+    let retained = bob.read_row(&participant, address, row.key).unwrap();
+    let local = bob.insert_row(&participant, address, b"Local creation").unwrap();
     bob.rename_entry(&participant, volume.id, address.entry, "renamed during transfer").unwrap();
     bob.adopt_received_volume(&participant, &stage).unwrap();
     assert_eq!(
@@ -2515,16 +2494,14 @@ fn current_local_metadata_and_values_win_against_an_older_stage() {
         address.entry
     );
     assert!(bob.resolve_entry(&participant, volume.id, "data").is_err());
-    assert_eq!(bob.read_object(&participant, address, local.object_id).unwrap(), local);
-    assert_eq!(bob.read_object(&participant, address, object.object_id).unwrap(), retained);
+    assert_eq!(bob.read_row(&participant, address, local.key).unwrap(), local);
+    assert_eq!(bob.read_row(&participant, address, row.key).unwrap(), retained);
 }
 
 #[test]
 fn denial_recorded_after_receipt_prevents_all_adoption() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    alice
-        .create_object_with_fields(&owner, data(&alice, volume.id), id(1), &title("Denied"))
-        .unwrap();
+    alice.insert_row(&owner, data(&alice, volume.id), b"Denied").unwrap();
     let stage = receive(&alice, &bob, volume.id);
     let before = bob.replica_root(volume.id, crate::store::DatabaseId::Index).unwrap();
     bob.record_session_denial(
@@ -2538,9 +2515,7 @@ fn denial_recorded_after_receipt_prevents_all_adoption() {
 #[test]
 fn local_permission_contraction_is_not_overridden_by_staged_grant() {
     let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    alice
-        .create_object_with_fields(&owner, data(&alice, volume.id), id(1), &title("Denied"))
-        .unwrap();
+    alice.insert_row(&owner, data(&alice, volume.id), b"Denied").unwrap();
     let stage = receive(&alice, &bob, volume.id);
     bob.set_permissions(&owner, volume.id, Acl::default()).unwrap();
     let before = bob.replica_root(volume.id, crate::store::DatabaseId::Index).unwrap();
@@ -2710,7 +2685,7 @@ fn stage_binding_rejects_another_volumes_metadata() {
 }
 
 #[test]
-fn local_first_object_after_an_empty_remote_snapshot_remains_adoptable() {
+fn local_first_key_after_an_empty_remote_snapshot_remains_adoptable() {
     let (_a, alice, _b, bob, volume, _owner, participant) = pair();
     let stage = receive(&alice, &bob, volume.id);
     let address = data(&bob, volume.id);
@@ -2720,22 +2695,27 @@ fn local_first_object_after_an_empty_remote_snapshot_remains_adoptable() {
             Ok(())
         })
         .unwrap();
-    let local = bob
-        .create_object_with_fields(&participant, address, id(1), &title("Created during receipt"))
-        .unwrap();
+    let local = bob.insert_row(&participant, address, b"Created during receipt").unwrap();
     assert!(!bob.adopt_received_volume(&participant, &stage).unwrap().changed());
-    assert_eq!(bob.read_object(&participant, address, local.object_id).unwrap(), local);
+    assert_eq!(bob.read_row(&participant, address, local.key).unwrap(), local);
 }
 
 #[test]
 fn staged_volume_adopts_an_existing_large_value_across_bounded_fragments() {
-    let (_a, alice, _b, bob, volume, owner, participant) = pair();
-    let text = "x".repeat(600 * 1024);
+    let (_a, alice, _b, bob, volume, _owner, participant) = pair();
+    let row = KvRow { key: Id::generate().unwrap(), value: vec![0x78; 600 * 1024] };
     let address = data(&alice, volume.id);
-    let object = alice.create_object_with_fields(&owner, address, id(1), &title(&text)).unwrap();
+    alice
+        .with_replica(volume.id, crate::store::DatabaseId::Entry(address.entry), |database| {
+            let mut tx = database.begin_write(now_unix_secs())?;
+            tx.put(row.key.as_bytes(), &row.value)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
     let stage = receive(&alice, &bob, volume.id);
     bob.adopt_received_volume(&participant, &stage).unwrap();
-    assert_eq!(bob.read_object(&participant, address, object.object_id).unwrap(), object);
+    assert_eq!(bob.read_row(&participant, address, row.key).unwrap(), row);
     let database = crate::store::DatabaseId::Entry(address.entry);
     assert_eq!(
         bob.replica_root(volume.id, database).unwrap(),
@@ -2752,7 +2732,7 @@ fn receipt_rechecks_withdrawn_session_mounts() {
             &Access::owner(store.account.id),
             personal.id,
             "data",
-            crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
+            crate::store::volume_index::EntryKind::KvDb {},
         )
         .unwrap();
     let v1 = crate::identifier::encode(&[0x11; 32]);
@@ -2784,7 +2764,7 @@ fn receipt_rechecks_withdrawn_session_mounts() {
     let candidate = Access::session_version(store.account.id, &session.id, &v2);
     assert!(store.adopt_received_volume(&candidate, &stage).is_ok());
     assert!(
-        store.schema(&access, data(&store, personal.id)).is_ok(),
+        store.kv_keys(&access, data(&store, personal.id), None, None, 1).is_ok(),
         "candidate refusal keeps retained consent usable"
     );
     assert!(

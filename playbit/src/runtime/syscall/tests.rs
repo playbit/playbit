@@ -8,16 +8,12 @@ use super::test_support::{call, read, write};
 use super::*;
 
 const ROOT: Id = [1; 16];
-const TYPE: Id = [2; 16];
-const FIELD: Id = [3; 16];
-const OBJECT: Id = [9; 16];
 const CALLER: &str = r#"(module
-    (import "playbit" "pb_syscall" (func $dispatch_log (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_view (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_event (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_identity (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_volumes (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
-    (import "playbit" "pb_syscall" (func $dispatch_create (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
+    (import "playbit" "pb_syscall" (func $dispatch_log (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_edit (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
     (import "playbit" "pb_syscall" (func $dispatch_defer (param i32 i64 i64 i64 i64 i64 i64) (result i64)))
 
@@ -41,22 +37,11 @@ const CALLER: &str = r#"(module
     (func $volumes (param i32) (result i32)
         (i32.wrap_i64 (call $dispatch_volumes (i32.const 7)
             (i64.extend_i32_u (local.get 0)) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
-    (func $create_begin (param i32 i32 i32 i32 i32) (result i32)
-        (call $save_handle (i32.wrap_i64 (i64.extend_i32_u (local.get 4))) (call $dispatch_create (i32.const 276)
-            (i64.extend_i32_u (local.get 0)) (i64.extend_i32_u (local.get 1))
-            (i64.extend_i32_u (local.get 2)) (i64.extend_i32_u (local.get 3))
-            (i64.const 40) (i64.const 0))))
-    (func $edit_begin (param i32 i32 i32 i32 i32) (result i32)
-        (call $save_handle (i32.wrap_i64 (i64.extend_i32_u (local.get 4))) (call $dispatch_edit (i32.const 306)
-            (i64.extend_i32_u (local.get 0)) (i64.extend_i32_u (local.get 1))
-            (i64.extend_i32_u (local.get 2)) (i64.extend_i32_u (local.get 3))
-            (i64.const 40) (i64.const 0))))
-
     (func $defer (param i64) (result i32)
         (i32.wrap_i64 (call $dispatch_defer (i32.const 9)
             (local.get 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))))
     (func (export "invoke") (param i32 i64 i64 i64 i64 i64 i64) (result i64)
-        (call $dispatch_create
+        (call $dispatch_log
             (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4) (local.get 5) (local.get 6)))
     (memory (export "memory") 2)
     (func (export "pb_main"))
@@ -70,11 +55,6 @@ const CALLER: &str = r#"(module
         local.get 0 call $identity)
     (func (export "volumes") (param i32) (result i32)
         local.get 0 call $volumes)
-    (func (export "create_begin") (param i32 i32 i32 i32 i32) (result i32)
-        local.get 0 local.get 1 local.get 2 local.get 3 local.get 4 call $create_begin)
-    (func (export "edit_begin") (param i32 i32 i32 i32 i32) (result i32)
-        local.get 0 local.get 1 local.get 2 local.get 3 local.get 4 call $edit_begin)
-
     (func (export "defer") (param i64) (result i32)
         local.get 0 call $defer)
 )"#;
@@ -82,15 +62,6 @@ const CALLER: &str = r#"(module
 #[derive(Default)]
 struct Records {
     session_key_secret: Option<[u8; 16]>,
-    creates: usize,
-    edits: usize,
-    queries: usize,
-    denied: bool,
-    fields: Vec<FieldChange>,
-    volumes: Vec<crate::runtime::host::EntryAddress>,
-    schema_reads: usize,
-    calls: Vec<Arc<crate::runtime::host::DataCall>>,
-    results: std::collections::BTreeMap<u64, HostResult<Arc<crate::runtime::host::DataResult>>>,
 }
 
 struct TestHost(Arc<Mutex<Records>>);
@@ -100,148 +71,7 @@ impl Host for TestHost {
         Ok(self.0.lock().unwrap().session_key_secret)
     }
     fn supported_operations(&self) -> &[Opcode] {
-        &[
-            Opcode::SchemaReadBegin,
-            Opcode::SchemaReadTake,
-            Opcode::ObjectCreateBegin,
-            Opcode::ObjectCreatePoll,
-            Opcode::ObjectReadBegin,
-            Opcode::ObjectReadTake,
-            Opcode::ObjectEditBegin,
-            Opcode::ObjectEditTake,
-            Opcode::ObjectQueryBegin,
-            Opcode::ObjectQueryTake,
-        ]
-    }
-    fn begin_data(&mut self, _: u64, call: Arc<crate::runtime::host::DataCall>) -> HostResult<u64> {
-        let mut records = self.0.lock().unwrap();
-        records.calls.push(call);
-        Ok(records.calls.len() as u64)
-    }
-    fn peek_data(&mut self, token: u64) -> HostResult<Arc<crate::runtime::host::DataResult>> {
-        self.0.lock().unwrap().results.get(&token).cloned().unwrap_or(Err(HostError::WouldBlock))
-    }
-    fn release_data(&mut self, token: u64) {
-        self.0.lock().unwrap().results.remove(&token);
-    }
-    fn schema(&mut self, volume: crate::runtime::host::EntryAddress) -> HostResult<Schema> {
-        assert_eq!(volume.volume_id, ROOT);
-        self.0.lock().unwrap().schema_reads += 1;
-        Ok(Schema {
-            types: vec![TypeDeclaration {
-                id: TYPE,
-                name: "Counter".to_owned(),
-                deprecated: false,
-                fields: vec![FieldDeclaration {
-                    id: FIELD,
-                    name: "value".to_owned(),
-                    value_type: ValueType::Integer,
-                    repeated: false,
-                    deprecated: false,
-                }],
-            }],
-        })
-    }
-    fn establish_schema(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        _schema: &Schema,
-    ) -> HostResult<()> {
-        self.0.lock().unwrap().volumes.push(volume);
-        Ok(())
-    }
-    fn create_object(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        type_id: Id,
-        changes: &[FieldChange],
-    ) -> HostResult<Id> {
-        assert_eq!(type_id, TYPE);
-        let mut records = self.0.lock().unwrap();
-        records.volumes.push(volume);
-        records.creates += 1;
-        records.fields = changes.to_vec();
-        Ok(OBJECT)
-    }
-    fn read_object(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        object_id: Id,
-        fields: &[Id],
-    ) -> HostResult<ObjectRecord> {
-        assert_eq!(volume.volume_id, ROOT);
-        assert_eq!(object_id, OBJECT);
-        let records = self.0.lock().unwrap();
-        if records.denied {
-            return Err(HostError::AccessDenied);
-        }
-        Ok(ObjectRecord {
-            id: OBJECT,
-            type_id: TYPE,
-            fields: fields
-                .iter()
-                .map(|id| {
-                    records
-                        .fields
-                        .iter()
-                        .find(|field| field.field_id == *id)
-                        .cloned()
-                        .unwrap_or(FieldChange { field_id: *id, values: None })
-                })
-                .collect(),
-        })
-    }
-    fn edit_fields(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        object_id: Id,
-        changes: &[FieldChange],
-    ) -> HostResult<()> {
-        assert_eq!(volume.volume_id, ROOT);
-        assert_eq!(object_id, OBJECT);
-        let mut records = self.0.lock().unwrap();
-        if records.denied {
-            return Err(HostError::AccessDenied);
-        }
-        records.edits += 1;
-        for change in changes {
-            records.fields.retain(|field| field.field_id != change.field_id);
-            records.fields.push(change.clone());
-        }
-        Ok(())
-    }
-    fn query_objects(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        type_id: Id,
-        _after: Option<Id>,
-        _limit: u32,
-        projection: Option<&[Id]>,
-    ) -> HostResult<ObjectPage> {
-        assert_eq!(volume.volume_id, ROOT);
-        assert_eq!(type_id, TYPE);
-        let mut records = self.0.lock().unwrap();
-        records.queries += 1;
-        Ok(ObjectPage {
-            objects: if records.denied { vec![] } else { vec![OBJECT] },
-            next: None,
-            records: projection.map(|fields| {
-                if records.denied {
-                    vec![]
-                } else {
-                    vec![ObjectRecord {
-                        id: OBJECT,
-                        type_id: TYPE,
-                        fields: records
-                            .fields
-                            .iter()
-                            .filter(|field| fields.contains(&field.field_id))
-                            .cloned()
-                            .collect(),
-                    }]
-                }
-            }),
-        })
+        &[Opcode::EntryResolveBegin, Opcode::EntryResolveTake]
     }
 }
 
@@ -284,8 +114,8 @@ fn context() -> GuestContext {
         trace_catalog: None,
         required_capabilities: BTreeSet::from([
             "event.poll".to_owned(),
-            "object.read.begin".to_owned(),
-            "object.read.take".to_owned(),
+            "entry.resolve.begin".to_owned(),
+            "entry.resolve.take".to_owned(),
         ]),
         participants: Vec::new(),
     }
@@ -548,31 +378,11 @@ struct ImageFileHost(Arc<Mutex<ImageFileData>>);
 impl Host for ImageFileHost {
     fn supported_operations(&self) -> &[Opcode] {
         &[
-            Opcode::ObjectReadBegin,
-            Opcode::ObjectReadTake,
+            Opcode::EntryResolveBegin,
+            Opcode::EntryResolveTake,
             Opcode::FileReadBegin,
             Opcode::FileReadTake,
         ]
-    }
-    fn read_object(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        object_id: Id,
-        fields: &[Id],
-    ) -> HostResult<ObjectRecord> {
-        assert_eq!((volume.volume_id, object_id, fields), (ROOT, OBJECT, [FIELD].as_slice()));
-        let data = self.0.lock().unwrap();
-        if data.denied {
-            return Err(HostError::AccessDenied);
-        }
-        Ok(ObjectRecord {
-            id: OBJECT,
-            type_id: TYPE,
-            fields: vec![FieldChange {
-                field_id: FIELD,
-                values: Some(vec![Value::File { volume_id: ROOT, entry_id: [7; 15] }]),
-            }],
-        })
     }
     fn file_metadata(
         &mut self,
@@ -747,7 +557,7 @@ fn native_file_presentation_rechecks_scene_generation_hash_and_authority() {
 }
 
 #[test]
-fn object_file_scene_requires_current_read_capabilities_and_rejects_path_images() {
+fn file_scene_requires_current_read_capabilities_and_rejects_path_images() {
     for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
         let (mut guest, _) = guest(backend);
         for opcode in [18, 19] {
@@ -869,299 +679,12 @@ fn words(guest: &mut GuestInstance, pointer: usize, values: &[u32]) {
         put_u32(guest, pointer + index * 4, *value);
     }
 }
-// Real wasm32 C records, with separate arrays and nonnull input IDs.
-fn stage_changes(guest: &mut GuestInstance, changes: &[FieldChange]) {
-    write(guest, 16, &TYPE);
-    write(guest, 32, &OBJECT);
-    write(guest, 48, &FIELD);
-    let mut value_offset = 8192usize;
-    let mut byte_offset = 32768usize;
-    for (index, field) in changes.iter().enumerate() {
-        let offset = 1024 + index * 40;
-        write(guest, offset, &[0; 40]);
-        put_u32(guest, offset, 40);
-        write(guest, offset + 8, &field.field_id);
-        put_u32(guest, offset + 24, value_offset as u32);
-        put_u32(guest, offset + 28, field.values.as_ref().map_or(0, Vec::len) as u32);
-        put_u32(guest, offset + 32, 80);
-        put_u32(guest, offset + 36, u32::from(field.values.is_some()));
-        for value in field.values.iter().flatten() {
-            use playbit_api::abi::data as tag;
-            let mut record = [0u8; 80];
-            let kind = match value {
-                Value::Text(text) => {
-                    record[12..16].copy_from_slice(&(text.len() as u32).to_le_bytes());
-                    record[72..76].copy_from_slice(&(byte_offset as u32).to_le_bytes());
-                    write(guest, byte_offset, text.as_bytes());
-                    byte_offset += text.len();
-                    tag::TEXT
-                }
-                Value::Bytes(bytes) => {
-                    record[12..16].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    record[72..76].copy_from_slice(&(byte_offset as u32).to_le_bytes());
-                    write(guest, byte_offset, bytes);
-                    byte_offset += bytes.len();
-                    tag::BYTES
-                }
-                Value::Boolean(value) => {
-                    record[16..24].copy_from_slice(&u64::from(*value).to_le_bytes());
-                    tag::BOOLEAN
-                }
-                Value::Integer(value) => {
-                    record[16..24].copy_from_slice(&value.to_le_bytes());
-                    tag::INTEGER
-                }
-                Value::Float(value) => {
-                    record[16..24].copy_from_slice(&value.to_le_bytes());
-                    tag::FLOAT
-                }
-                Value::Reference { volume_id, database_id, object_id } => {
-                    record[24..40].copy_from_slice(volume_id);
-                    record[40..56].copy_from_slice(object_id);
-                    record[56..71].copy_from_slice(database_id);
-                    tag::REFERENCE
-                }
-                Value::File { volume_id, entry_id } => {
-                    record[24..40].copy_from_slice(volume_id);
-                    record[56..71].copy_from_slice(entry_id);
-                    tag::FILE
-                }
-            };
-            record[..4].copy_from_slice(&80u32.to_le_bytes());
-            record[8..12].copy_from_slice(&kind.to_le_bytes());
-            write(guest, value_offset, &record);
-            value_offset += 80;
-        }
-    }
-}
-const DATA_HANDLE: usize = 98304;
 fn scalar(guest: &mut GuestInstance, opcode: Opcode, args: [u64; 6]) -> i32 {
     super::test_support::invoke(
         guest,
         "invoke",
         (opcode as u32, args[0], args[1], args[2], args[3], args[4], args[5]),
     )
-}
-fn execute_guest(
-    guest: &mut GuestInstance,
-    records: &Arc<Mutex<Records>>,
-    pending: OperationHandle,
-) {
-    let (token, owned) = match guest
-        .store
-        .data()
-        .app
-        .capabilities
-        .operation(crate::capability::Handle::new(pending.generation, pending.slot))
-        .unwrap()
-    {
-        PendingOperation::Data { token, call, .. } => (*token, call.as_ref().clone()),
-        _ => panic!("data operation"),
-    };
-    // This driver executes between exports, never in a guest syscall.
-    let result = owned.execute(&mut TestHost(records.clone())).map(Arc::new);
-    assert!(records.lock().unwrap().results.insert(token, result).is_none());
-}
-fn packed(handle: OperationHandle) -> u64 {
-    playbit_api::abi::dispatch::pack_handle(handle.generation, handle.slot)
-}
-fn begin_query(
-    guest: &mut GuestInstance,
-    volume: VolumeHandle,
-    input: u32,
-) -> Result<OperationHandle, i32> {
-    let (entry, _) = super::test_support::entry_pointers(guest, volume);
-    let status = scalar(
-        guest,
-        Opcode::ObjectQueryBegin,
-        [u64::from(entry), u64::from(input), DATA_HANDLE as u64, 0, 0, 0],
-    );
-    if status < 0 {
-        return Err(status);
-    }
-    assert_eq!(status, 0);
-    Ok(super::test_support::operation_handle(guest, DATA_HANDLE))
-}
-fn query(
-    guest: &mut GuestInstance,
-    records: &Arc<Mutex<Records>>,
-    volume: VolumeHandle,
-    input: u32,
-    output: u32,
-) -> i32 {
-    let pending = match begin_query(guest, volume, input) {
-        Ok(handle) => handle,
-        Err(status) => return status,
-    };
-    execute_guest(guest, records, pending);
-    scalar(guest, Opcode::ObjectQueryTake, [packed(pending), u64::from(output), 0, 0, 0, 0])
-}
-
-fn read_object(
-    guest: &mut GuestInstance,
-    handle: VolumeHandle,
-    records: &Arc<Mutex<Records>>,
-) -> i32 {
-    write(guest, 32, &OBJECT);
-    write(guest, 48, &FIELD);
-    words(guest, 64, &[68, 0, 0, 0, 0, 0, 1024, 16, 0, 40, 8192, 16, 0, 80, 32768, 1024, 0]);
-    stage_records(guest, 1024, 16, 40);
-    stage_records(guest, 8192, 16, 80);
-    let (entry, _) = super::test_support::entry_pointers(guest, handle);
-    let status = scalar(
-        guest,
-        Opcode::ObjectReadBegin,
-        [u64::from(entry), 32, 48, 1, DATA_HANDLE as u64, 0],
-    );
-    if status < 0 {
-        return status;
-    }
-    let pending = super::test_support::operation_handle(guest, DATA_HANDLE);
-    execute_guest(guest, records, pending);
-    scalar(guest, Opcode::ObjectReadTake, [packed(pending), 64, 0, 0, 0, 0])
-}
-
-#[test]
-fn query_projection_extends_ids_and_retains_its_short_result() {
-    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let (mut guest, records) = guest(backend);
-        records.lock().unwrap().fields = vec![
-            FieldChange { field_id: FIELD, values: Some(vec![Value::Text("hello".into())]) },
-            FieldChange { field_id: [4; 16], values: None },
-        ];
-        let handle = guest.volume_handle(ROOT).unwrap();
-        let (_entry, _stale_entry) = super::test_support::entry_pointers(&mut guest, handle);
-        words(&mut guest, 64, &[60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0]);
-        write(&mut guest, 72, &TYPE);
-        words(
-            &mut guest,
-            128,
-            &[92, 0, 0, 0, 0, 0, 0, 0, 1024, 1, 0, 48, 2048, 2, 0, 40, 4096, 1, 0, 80, 8192, 5, 0],
-        );
-        stage_records(&mut guest, 1024, 1, 48);
-        stage_records(&mut guest, 2048, 2, 40);
-        stage_records(&mut guest, 4096, 1, 80);
-        assert_eq!(query(&mut guest, &records, handle, 64, 128), 0);
-        assert_eq!(get_u32(&mut guest, 168), 1);
-        assert_eq!(read(&mut guest, 1032, 16), OBJECT);
-        assert_eq!(get_u32(&mut guest, 156), 0);
-        assert_eq!(get_u32(&mut guest, 1068), 0);
-        // Request projection, then retry a byte buffer that is one byte short.
-        put_u32(&mut guest, 104, 2);
-        put_u32(&mut guest, 112, 256);
-        put_u32(&mut guest, 116, 2);
-        write(&mut guest, 256, &[FIELD, [4; 16]].concat());
-        put_u32(&mut guest, 212, 4);
-        let pending = begin_query(&mut guest, handle, 64).unwrap();
-        execute_guest(&mut guest, &records, pending);
-        let before = read(&mut guest, 0, 131072);
-        assert_eq!(
-            scalar(&mut guest, Opcode::ObjectQueryTake, [packed(pending), 128, 0, 0, 0, 0]),
-            HostError::BufferTooSmall as i32
-        );
-        assert_eq!(
-            [
-                get_u32(&mut guest, 168),
-                get_u32(&mut guest, 184),
-                get_u32(&mut guest, 200),
-                get_u32(&mut guest, 216)
-            ],
-            [1, 2, 1, 5]
-        );
-        let mut after = read(&mut guest, 0, 131072);
-        for offset in [132, 168, 184, 200, 216, 1028, 2052, 2092, 4100] {
-            after[offset..offset + 4].copy_from_slice(&before[offset..offset + 4]);
-        }
-        assert!(
-            after == before,
-            "unexpected memory write at {:?}",
-            after.iter().zip(&before).position(|(a, b)| a != b)
-        );
-        put_u32(&mut guest, 212, 5);
-        assert_eq!(
-            scalar(&mut guest, Opcode::ObjectQueryTake, [packed(pending), 128, 0, 0, 0, 0]),
-            0
-        );
-        assert_eq!(get_u32(&mut guest, 156), 1);
-        assert_eq!(get_u32(&mut guest, 1068), 2);
-        assert_eq!(read(&mut guest, 1048, 16), TYPE);
-        assert_eq!(read(&mut guest, 2056, 16), FIELD);
-        assert_eq!(get_u32(&mut guest, 2080), 1);
-        assert_eq!(read(&mut guest, 2096, 16), [4; 16]);
-        assert_eq!(get_u32(&mut guest, 2120), 0);
-        assert_eq!(get_u32(&mut guest, 4104), playbit_api::abi::data::TEXT);
-        assert_eq!(get_u32(&mut guest, 4152), 0);
-        assert_eq!(get_u32(&mut guest, 4172), 5);
-        assert_eq!(read(&mut guest, 8192, 5), b"hello");
-        records.lock().unwrap().denied = true;
-        assert_eq!(query(&mut guest, &records, handle, 64, 128), 0);
-        assert_eq!(
-            [
-                get_u32(&mut guest, 168),
-                get_u32(&mut guest, 184),
-                get_u32(&mut guest, 200),
-                get_u32(&mut guest, 216)
-            ],
-            [0; 4]
-        );
-        assert_eq!(records.lock().unwrap().queries, 3);
-        for (flags, pointer, count) in
-            [(2u32, 256u32, 0u32), (2, 0, 2), (2, 131056, 2), (0, 256, 2)]
-        {
-            put_u32(&mut guest, 104, flags);
-            put_u32(&mut guest, 112, pointer);
-            put_u32(&mut guest, 116, count);
-            assert_eq!(
-                query(&mut guest, &records, handle, 64, 128),
-                HostError::InvalidArgument as i32
-            );
-        }
-        put_u32(&mut guest, 104, 2);
-        put_u32(&mut guest, 112, 256);
-        put_u32(&mut guest, 116, 2);
-        write(&mut guest, 272, &FIELD);
-        assert_eq!(query(&mut guest, &records, handle, 64, 128), HostError::InvalidArgument as i32);
-        assert_eq!(records.lock().unwrap().queries, 3, "invalid projection never reaches host");
-    }
-}
-
-#[test]
-fn projected_query_rejects_host_identity_type_field_and_value_violations() {
-    let record = ObjectRecord {
-        id: OBJECT,
-        type_id: TYPE,
-        fields: vec![FieldChange { field_id: FIELD, values: Some(vec![Value::Text("ok".into())]) }],
-    };
-    let mut page =
-        ObjectPage { objects: vec![OBJECT], next: None, records: Some(vec![record.clone()]) };
-    let validate = |page: &ObjectPage| {
-        data_validation::query_page(
-            page,
-            TYPE,
-            None,
-            64,
-            Some(&[FIELD]),
-            abi::MAX_DATA_BYTES as u32,
-        )
-    };
-    validate(&page).unwrap();
-    page.records.as_mut().unwrap()[0].id = [99; 16];
-    assert_eq!(validate(&page), Err(HostError::Internal));
-    page.records = Some(vec![record.clone()]);
-    page.records.as_mut().unwrap()[0].type_id = [99; 16];
-    assert_eq!(validate(&page), Err(HostError::Internal));
-    page.records = Some(vec![record.clone()]);
-    page.records.as_mut().unwrap()[0].fields[0].field_id = [99; 16];
-    assert_eq!(validate(&page), Err(HostError::Internal));
-    page.records = Some(vec![record.clone()]);
-    page.records.as_mut().unwrap()[0].fields.push(record.fields[0].clone());
-    assert_eq!(validate(&page), Err(HostError::Internal));
-    page.records = Some(vec![record]);
-    page.records.as_mut().unwrap()[0].fields[0].values = Some(vec![Value::Float(f64::NAN)]);
-    assert_eq!(validate(&page), Err(HostError::Internal));
-    page.records.as_mut().unwrap()[0].fields[0].values =
-        Some(vec![Value::Bytes(vec![0; abi::MAX_DATA_BYTES + 1])]);
-    assert_eq!(validate(&page), Err(HostError::LimitExceeded));
 }
 
 #[test]
@@ -1206,7 +729,7 @@ fn session_info_returns_only_the_current_session_and_admits_the_complete_output_
 #[test]
 fn identity_records_preserve_principals_and_optional_session() {
     for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let (mut guest, records) = guest(backend);
+        let (mut guest, _) = guest(backend);
         for session in [None, Some([42; 32])] {
             guest.store.data_mut().app.context.identity.session_id = session;
             for service in [false, true] {
@@ -1239,9 +762,6 @@ fn identity_records_preserve_principals_and_optional_session() {
                 }
             }
         }
-        let records = records.lock().unwrap();
-        assert_eq!((records.queries, records.creates, records.edits), (0, 0, 0));
-        assert!(records.volumes.is_empty());
     }
 }
 
@@ -1279,109 +799,6 @@ fn benchmark_identity() {
         );
         assert!(lookup[989] < 2_000);
         assert!(imported[989] < 10_000);
-    }
-}
-
-#[test]
-fn real_conformance_guest_runs_on_native_and_pulley() {
-    let wasm = wat::parse_str(include_str!("../../../tests/fixtures/v1-conformance.wat")).unwrap();
-    let mut views = Vec::new();
-    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let runtime = Runtime::with_backend(backend).unwrap();
-        let records = Arc::new(Mutex::new(Records::default()));
-        let mut guest = runtime
-            .create_guest(&wasm, context(), Box::new(TestHost(Arc::clone(&records))))
-            .unwrap();
-        let frame = guest.pump().unwrap();
-        assert!(frame.logs().is_empty());
-        assert!(frame.view().is_none());
-        let mut frame = frame;
-        for completed in 0..5 {
-            let (token, owned) = {
-                let recorded = records.lock().unwrap();
-                assert_eq!(recorded.calls.len(), completed + 1);
-                (recorded.calls.len() as u64, recorded.calls.last().unwrap().as_ref().clone())
-            };
-            let creation =
-                matches!(owned.operation, crate::runtime::host::DataOperation::Create { .. });
-            let result = owned.execute(&mut TestHost(records.clone())).map(Arc::new);
-            assert!(records.lock().unwrap().results.insert(token, result).is_none());
-            if creation {
-                guest.notify_creation(guest.generation(), token).unwrap();
-            } else {
-                guest.notify_data(guest.generation(), token).unwrap();
-            }
-            frame = guest.pump().unwrap();
-            if completed < 4 {
-                assert!(frame.view().is_none());
-                assert!(frame.logs().is_empty());
-            }
-        }
-        assert_eq!(frame.logs(), ["Hello"]);
-        assert!(frame.view().is_some());
-        views.push(frame.into_view());
-        let stored = records.lock().unwrap();
-        assert_eq!(stored.creates, 1);
-        assert_eq!(stored.edits, 1);
-        assert_eq!(stored.volumes, [EntryAddress { volume_id: ROOT, entry_id: [5; 15] }]);
-        assert_eq!(
-            stored.fields,
-            [FieldChange { field_id: FIELD, values: Some(vec![Value::Integer(42)]) }]
-        );
-        drop(stored);
-        let generation = guest.generation();
-        guest
-            .queue_event(
-                generation,
-                Event {
-                    object_id: 0,
-                    kind: EventKind::Click,
-                    target: 7,
-                    data: b"Clicked".to_vec(),
-                },
-            )
-            .unwrap();
-        assert_eq!(guest.pump().unwrap().logs(), ["Clicked"]);
-        assert!(guest.pump().unwrap().logs().is_empty());
-    }
-    assert_eq!(views[0], views[1]);
-}
-
-#[test]
-fn creation_initial_fields_are_validated_before_one_host_mutation() {
-    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let (mut guest, records) = guest(backend);
-        let handle = guest.volume_handle(ROOT).unwrap();
-        let (_entry, _stale_entry) = super::test_support::entry_pointers(&mut guest, handle);
-        let field = FieldChange { field_id: FIELD, values: Some(vec![Value::Integer(42)]) };
-        stage_changes(&mut guest, &[field.clone(), field.clone()]);
-        for (pointer, count, output) in
-            [(0u32, 1u32, 65536u32), (131056, 1, 65536), (1024, 2, 65536)]
-        {
-            let before = read(&mut guest, 0, 131072);
-            assert_eq!(
-                call(&mut guest, "create_begin", (_entry, 16u32, pointer, count, output)),
-                HostError::InvalidArgument as i32
-            );
-            assert_eq!(read(&mut guest, 0, 131072), before);
-            assert_eq!(records.lock().unwrap().creates, 0);
-        }
-        assert_eq!(call(&mut guest, "create_begin", (_entry, 16u32, 1024u32, 1u32, 65536u32)), 0);
-        let pending = super::test_support::operation_handle(&mut guest, 65536);
-        assert_eq!(
-            scalar(&mut guest, Opcode::ObjectCreatePoll, [packed(pending), 65552, 0, 0, 0, 0]),
-            -6
-        );
-        assert_eq!(records.lock().unwrap().creates, 0);
-        execute_guest(&mut guest, &records, pending);
-        assert_eq!(
-            scalar(&mut guest, Opcode::ObjectCreatePoll, [packed(pending), 65552, 0, 0, 0, 0]),
-            0
-        );
-        assert_eq!(read(&mut guest, 65552, 16), OBJECT);
-        let records = records.lock().unwrap();
-        assert_eq!(records.creates, 1);
-        assert_eq!(records.fields, [field]);
     }
 }
 
@@ -1458,41 +875,6 @@ fn text_changed_is_bounded_committed_utf8_for_enabled_editors_only() {
 }
 
 #[test]
-fn mutation_admits_memory_before_host_effects() {
-    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let (mut guest, records) = guest(backend);
-        let handle = guest.volume_handle(ROOT).unwrap();
-        let (_entry, _stale_entry) = super::test_support::entry_pointers(&mut guest, handle);
-        stage_changes(&mut guest, &[]);
-        let before = read(&mut guest, 0, 131072);
-        assert_eq!(
-            call(&mut guest, "create_begin", (_entry, u32::MAX, 0u32, 0u32, 65536u32)),
-            HostError::InvalidArgument as i32
-        );
-        assert_eq!(read(&mut guest, 0, 131072), before);
-        assert_eq!(records.lock().unwrap().creates, 0);
-        assert_eq!(call(&mut guest, "create_begin", (_entry, 16u32, 0u32, 0u32, 65536u32)), 0);
-        let pending = super::test_support::operation_handle(&mut guest, 65536);
-        assert_eq!(
-            scalar(&mut guest, Opcode::ObjectCreatePoll, [packed(pending), 65552, 0, 0, 0, 0]),
-            -6
-        );
-        assert_eq!(records.lock().unwrap().creates, 0);
-        execute_guest(&mut guest, &records, pending);
-        assert_eq!(
-            scalar(&mut guest, Opcode::ObjectCreatePoll, [packed(pending), 65552, 0, 0, 0, 0]),
-            0
-        );
-        assert_eq!(read(&mut guest, 65552, 16), OBJECT);
-        assert_eq!(records.lock().unwrap().creates, 1);
-        assert_eq!(
-            call(&mut guest, "log", (8u32, (abi::MAX_CALL_BYTES + 1) as u32)),
-            HostError::InvalidArgument as i32
-        );
-    }
-}
-
-#[test]
 fn event_retries_preserve_queue_and_guest_epochs_are_independent_of_handles() {
     for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
         let (mut first, _) = guest(backend);
@@ -1522,7 +904,7 @@ fn event_retries_preserve_queue_and_guest_epochs_are_independent_of_handles() {
         assert_eq!(get_u32(&mut first, 84), 7);
         assert_eq!(read(&mut first, 128, 5), b"hello");
         assert_eq!(call(&mut first, "event", (64u32, 128u32, 5u32)), HostError::WouldBlock as i32);
-        let (mut replacement, replacement_records) = guest(backend);
+        let (mut replacement, _) = guest(backend);
         assert_ne!(replacement.generation(), old_generation);
         assert_eq!(
             replacement.queue_event(
@@ -1533,7 +915,10 @@ fn event_retries_preserve_queue_and_guest_epochs_are_independent_of_handles() {
         );
         // Capability numbers belong to their receiving guest's local namespace.
         assert_eq!(replacement.volume_handle(ROOT), Some(old_handle));
-        assert_eq!(read_object(&mut replacement, old_handle, &replacement_records), 0);
+        assert_eq!(
+            resolve_volume(&replacement.store.data().app, old_handle, VolumeRights::READ),
+            Ok(ROOT)
+        );
         assert_eq!(replacement.store.data().app.events.len(), 1);
     }
 }
@@ -1581,35 +966,6 @@ fn required_capabilities_roots_and_replaced_imports_fail_explicitly() {
     ] {
         assert!(runtime.validate_guest(&wat::parse_str(module).unwrap()).is_err(), "{module}");
     }
-}
-
-#[test]
-fn volume_ceiling_and_current_host_authority_both_apply() {
-    let (mut guest, records) = guest(ExecutionBackend::Native);
-    let read_only = guest.volume_handle([8; 16]).unwrap();
-    let (_entry, _) = super::test_support::entry_pointers(&mut guest, read_only);
-    stage_changes(&mut guest, &[]);
-    assert_eq!(
-        call(&mut guest, "create_begin", (_entry, 16u32, 0u32, 0u32, 65536u32)),
-        HostError::AccessDenied as i32
-    );
-    assert_eq!(records.lock().unwrap().creates, 0);
-    records.lock().unwrap().fields = vec![
-        FieldChange { field_id: FIELD, values: Some(vec![Value::Integer(42)]) },
-        FieldChange {
-            field_id: [4; 16],
-            values: Some(vec![Value::File { volume_id: [6; 16], entry_id: [7; 15] }]),
-        },
-    ];
-    let handle = guest.volume_handle(ROOT).unwrap();
-    assert_eq!(read_object(&mut guest, handle, &records), 0);
-    assert_eq!(read(&mut guest, 72, 16), TYPE);
-    assert_eq!(get_u32(&mut guest, 96), 1);
-    assert_eq!(read(&mut guest, 1032, 16), FIELD);
-    assert_eq!(get_u32(&mut guest, 8200), playbit_api::abi::data::INTEGER);
-    assert_eq!(read(&mut guest, 8208, 8), 42i64.to_le_bytes());
-    records.lock().unwrap().denied = true;
-    assert_eq!(read_object(&mut guest, handle, &records), HostError::AccessDenied as i32);
 }
 
 #[test]
@@ -1759,92 +1115,6 @@ fn volume_context_change_measurement() {
             samples[1979],
             samples[1999]
         );
-    }
-}
-
-#[test]
-fn malformed_edits_never_reach_storage_and_values_round_trip() {
-    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let (mut guest, records) = guest(backend);
-        let handle = guest.volume_handle(ROOT).unwrap();
-        let (_entry, _stale_entry) = super::test_support::entry_pointers(&mut guest, handle);
-        let changes = vec![FieldChange {
-            field_id: FIELD,
-            values: Some(vec![
-                Value::Text("text".into()),
-                Value::Boolean(true),
-                Value::Integer(-5),
-                Value::Float(1.25),
-                Value::Bytes(vec![0, 255]),
-                Value::Reference { volume_id: ROOT, database_id: [5; 15], object_id: OBJECT },
-            ]),
-        }];
-        stage_changes(&mut guest, &changes);
-        for (pointer, count) in [(0u32, 1u32), (1025, 1), (131056, 1), (1024, abi::MAX_FIELDS + 1)]
-        {
-            assert!(call(&mut guest, "edit_begin", (_entry, 32u32, pointer, count, 65536u32)) < 0);
-        }
-        // Invalid presence, value pointer, value count, tag, and UTF-8 payload.
-        for (offset, value) in [
-            (1060, 2u32),
-            (1048, 8193),
-            (1052, abi::MAX_VALUES + 1),
-            (8200, 99),
-            (32768, 0xffffffff),
-        ] {
-            stage_changes(&mut guest, &changes);
-            put_u32(&mut guest, offset, value);
-            assert!(call(&mut guest, "edit_begin", (_entry, 32u32, 1024u32, 1u32, 65536u32)) < 0);
-        }
-        assert_eq!(records.lock().unwrap().edits, 0);
-        stage_changes(&mut guest, &changes);
-        assert_eq!(call(&mut guest, "edit_begin", (_entry, 32u32, 1024u32, 1u32, 65536u32)), 0);
-        let pending = super::test_support::operation_handle(&mut guest, 65536);
-        assert_eq!(records.lock().unwrap().edits, 0);
-        assert_eq!(
-            scalar(&mut guest, Opcode::ObjectEditTake, [packed(pending), 0, 0, 0, 0, 0]),
-            -6
-        );
-        execute_guest(&mut guest, &records, pending);
-        assert_eq!(scalar(&mut guest, Opcode::ObjectEditTake, [packed(pending), 0, 0, 0, 0, 0]), 0);
-        assert_eq!(records.lock().unwrap().fields, changes);
-        assert_eq!(records.lock().unwrap().edits, 1);
-    }
-}
-
-#[test]
-fn file_references_round_trip_and_cannot_forge_content_metadata() {
-    let changes = vec![FieldChange {
-        field_id: FIELD,
-        values: Some(vec![Value::File { volume_id: [6; 16], entry_id: [7; 15] }]),
-    }];
-    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let (mut guest, records) = guest(backend);
-        let handle = guest.volume_handle(ROOT).unwrap();
-        let (_entry, _stale_entry) = super::test_support::entry_pointers(&mut guest, handle);
-        stage_changes(&mut guest, &changes);
-        write(&mut guest, 8208, &1_u64.to_le_bytes());
-        assert_eq!(
-            call(&mut guest, "edit_begin", (_entry, 32u32, 1024u32, 1u32, 65536u32)),
-            HostError::InvalidArgument as i32
-        );
-        assert_eq!(records.lock().unwrap().edits, 0);
-        stage_changes(&mut guest, &changes);
-        assert_eq!(call(&mut guest, "edit_begin", (_entry, 32u32, 1024u32, 1u32, 65536u32)), 0);
-        let pending = super::test_support::operation_handle(&mut guest, 65536);
-        execute_guest(&mut guest, &records, pending);
-        assert_eq!(scalar(&mut guest, Opcode::ObjectEditTake, [packed(pending), 0, 0, 0, 0, 0]), 0);
-        assert_eq!(records.lock().unwrap().edits, 1);
-        records.lock().unwrap().fields = changes.clone();
-        assert_eq!(read_object(&mut guest, handle, &records), 0);
-        assert_eq!(get_u32(&mut guest, 96), 1);
-        assert_eq!(get_u32(&mut guest, 112), 1);
-        assert_eq!(get_u32(&mut guest, 128), 0);
-        assert_eq!(read(&mut guest, 1032, 16), FIELD);
-        assert_eq!(get_u32(&mut guest, 8200), playbit_api::abi::data::FILE);
-        assert_eq!(read(&mut guest, 8208, 8), [0; 8]);
-        assert_eq!(read(&mut guest, 8216, 16), [6; 16]);
-        assert_eq!(read(&mut guest, 8248, 15), [7; 15]);
     }
 }
 

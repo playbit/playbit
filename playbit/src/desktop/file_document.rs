@@ -53,7 +53,7 @@ pub(super) fn with_path<T: 'static>(
     }
 }
 
-pub(super) fn is_app(text: &str) -> bool {
+pub(super) fn has_extension(text: &str, expected: &str) -> bool {
     // SAFETY: URL parsing is bounded by the incoming URL limit and performs no I/O.
     unsafe {
         let pool = NSAutoreleasePool::new(nil);
@@ -62,11 +62,11 @@ pub(super) fn is_app(text: &str) -> bool {
         let extension: id = if url == nil { nil } else { msg_send![url, pathExtension] };
         let bytes: *const std::ffi::c_char =
             if extension == nil { std::ptr::null() } else { msg_send![extension, UTF8String] };
-        let app =
-            !bytes.is_null() && CStr::from_ptr(bytes).to_bytes().eq_ignore_ascii_case(b"pbapp");
+        let matches = !bytes.is_null()
+            && CStr::from_ptr(bytes).to_bytes().eq_ignore_ascii_case(expected.as_bytes());
         let _: () = msg_send![string, release];
         pool.drain();
-        app
+        matches
     }
 }
 
@@ -175,10 +175,10 @@ mod tests {
             "file://{}",
             path.to_str().unwrap().replace(' ', "%20").replace('#', "%23").replace('é', "%C3%A9")
         );
-        assert!(is_app(&url));
-        assert!(is_app("file:///tmp/App.PBAPP"));
-        assert!(!is_app("file:///tmp/App.pbdb"));
-        assert!(!is_app("file:///tmp/App.pbapp.txt"));
+        assert!(has_extension(&url, "pbapp"));
+        assert!(has_extension("file:///tmp/App.PBAPP", "pbapp"));
+        assert!(!has_extension("file:///tmp/App.pbdb", "pbapp"));
+        assert!(!has_extension("file:///tmp/App.pbapp.txt", "pbapp"));
         let actual = with_path(&url, |path| {
             let mut bytes = String::new();
             open_regular(path)?.read_to_string(&mut bytes).map_err(|error| error.to_string())?;

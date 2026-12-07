@@ -1,5 +1,8 @@
 //! Native helper lifecycle. Receive traffic is deliberately absent from the clock.
-use super::{Engine, Result, publisher::PublishHealth};
+use super::{
+    Engine, Result,
+    publisher::{AccountOutbox, PublishHealth, PublishState},
+};
 use std::time::Duration;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -77,21 +80,33 @@ impl Outgoing {
         // must never reset the idle clock. No storage reads on the active path.
         // A guest commit advances its generation before enqueuing the record.
         // Never sample a provisional empty feed while that writer is running.
-        if !engine.background_pending()
-            && !engine.service_executor.pending()
-            && !engine.file_pending()
-        {
-            let publisher = engine.network.publisher.lock().expect("mutex is not poisoned");
-            if publisher.as_ref().is_some_and(|publisher| {
-                matches!(
-                    publisher.health(
-                        engine.services.store.change_status(),
-                        engine.services.store.pending_change_count()
-                    ),
-                    PublishHealth::Ready | PublishHealth::Private
-                )
-            }) {
-                self.published = Some(generation);
+        if !engine.service_executor.pending() && !engine.file_pending() {
+            let background = engine.background_pending();
+            let mut check_trash = false;
+            let health =
+                engine.network.publisher.lock().expect("mutex is not poisoned").as_ref().map(
+                    |publisher| {
+                        publisher.health_with_account(
+                            engine.services.store.change_status(),
+                            engine.services.store.pending_change_count(),
+                            |state, outbox| {
+                                check_trash = can_defer_account(outbox, background);
+                                if check_trash { PublishState::Ready } else { state }
+                            },
+                        )
+                    },
+                );
+            if matches!(health, Some(PublishHealth::Ready | PublishHealth::Private)) {
+                let eligible = if check_trash {
+                    check_outboxes
+                        && self.settled != Some(generation)
+                        && engine.services.store.has_pending_trash_account_record()?
+                } else {
+                    !background
+                };
+                if eligible {
+                    self.published = Some(generation);
+                }
             }
         }
         if !check_outboxes {
@@ -102,14 +117,21 @@ impl Outgoing {
         // settled merely because their RAM queue is empty.
         if self.settled != Some(generation) && self.published == Some(generation) {
             let settled = !engine.services.store.has_pending_operations()?
-                && engine.services.store.pending_account_record(None)?.is_none()
-                && !engine.services.store.has_pending_blob_uploads()?;
+                && !engine.services.store.has_pending_non_trash_account_record()?
+                && !engine.services.store.has_pending_blob_uploads()?
+                && !engine.services.store.has_bloblog_uploads()?;
             if settled && engine.services.store.publication_generation() == generation {
                 self.settled = Some(generation);
             }
         }
         Ok(!changed && self.settled == Some(generation))
     }
+}
+
+// A failed or slow trash publication holds no idle lease. While a worker
+// might still write, only its actual account outbox fence can be discounted.
+fn can_defer_account(outbox: AccountOutbox, background: bool) -> bool {
+    outbox == AccountOutbox::Fenced || (outbox == AccountOutbox::Publishing && !background)
 }
 
 #[cfg(test)]
@@ -134,6 +156,14 @@ mod tests {
         assert_eq!(idle.observe(TIMEOUT, false, 2), Some(TIMEOUT * 2));
         // A connection opened and closed during one turn still counts.
         assert_eq!(idle.observe(TIMEOUT * 2, false, 3), Some(TIMEOUT * 3));
+    }
+
+    #[test]
+    fn cold_background_account_fence_can_check_for_trash_only_settlement() {
+        assert!(can_defer_account(AccountOutbox::Fenced, true));
+        assert!(!can_defer_account(AccountOutbox::Publishing, true));
+        assert!(can_defer_account(AccountOutbox::Publishing, false));
+        assert!(!can_defer_account(AccountOutbox::Inactive, false));
     }
 
     #[test]
@@ -162,6 +192,16 @@ mod tests {
         identity.ca_certificate = vec![1];
         identity.instance_certificate = vec![1];
         identity.save(&directory.path().join("instance.json")).unwrap();
+        store
+            .save_recovery_state(&crate::store::RecoveryState {
+                secret: [3; 16],
+                acknowledged: true,
+                revision: 1,
+                synchronized_digest: None,
+                pending: None,
+            })
+            .unwrap();
+        store.set_work_offline(true).unwrap();
         drop(store);
         let engine = Engine::open(directory.path()).unwrap();
         assert!(engine.enrolled());
@@ -170,14 +210,42 @@ mod tests {
         // The publisher previously reached Ready; now transport is gone.
         outgoing.published = Some(engine.services.store.publication_generation());
         assert!(outgoing.observe(&engine, true));
-        engine.services.store.create_volume("Unregistered", true).unwrap();
+        let volume = engine.services.store.create_volume("Unregistered", true).unwrap();
         outgoing.published = Some(engine.services.store.publication_generation());
         assert!(!outgoing.observe(&engine, true));
         assert!(!outgoing.observe(&engine, true)); // Empty RAM queues cannot erase the outbox.
         for op in engine.services.store.pending_operations().unwrap() {
             engine.services.store.acknowledge_pending(&op).unwrap();
         }
+        assert!(!outgoing.observe(&engine, true)); // Its ordinary account record still needs publication.
+        let creation = engine.services.store.pending_account_record(None).unwrap().unwrap();
+        engine.services.store.acknowledge_account_record(&creation).unwrap();
         assert!(outgoing.observe(&engine, true));
+        let mut idle = Idle::default();
+        assert_eq!(idle.observe(Duration::ZERO, false, 0), Some(TIMEOUT));
+        let generation = engine.services.store.publication_generation();
+        engine.services.store.trash_volume(volume.id).unwrap();
+        assert!(engine.services.store.pending_account_record(None).unwrap().is_some());
+        assert_eq!(engine.services.store.publication_generation(), generation);
+        assert!(outgoing.observe(&engine, true));
+        assert_eq!(idle.observe(TIMEOUT, false, 0), Some(TIMEOUT));
+        // Rechecking the durable queues also reaches settlement with only a
+        // trash record outstanding. A subsequent volume edit requires its
+        // own publisher settlement even if no new account record was queued.
+        outgoing.settled = None;
+        assert!(outgoing.observe(&engine, true));
+        let owner = crate::store::Access::owner(engine.services.store.account().id);
+        engine
+            .services
+            .store
+            .create_database(
+                &owner,
+                volume.id,
+                "new data",
+                crate::store::volume_index::EntryKind::KvDb {},
+            )
+            .unwrap();
+        assert!(!outgoing.observe(&engine, true));
     }
 
     #[test]

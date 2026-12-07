@@ -119,12 +119,6 @@ cargo tree --locked -p playbit --no-default-features \
   --features connected-engine -e normal
 ```
 
-The private real-AP test `service/ap/tests/connected_engine.rs` enrolls this owner,
-creates a TODO session, joins it with the ordinary Wasm engine, and checks edits
-in both directions through live subscriptions. It uses isolated profiles and a
-local test AP. Build the TODO Wasm fixture, then run it from `service/ap/` with
-`cargo test --locked --test connected_engine`.
-
 Native app hosts can use `engine::native::Apps::attach_session` with the retained
 session ID, matching package, native callback descriptor and connected blob
 transport. The host vouches that its trusted callbacks implement that package.
@@ -149,10 +143,7 @@ flowchart TD
 ```
 
 The installed native Mac launcher uses this session attachment API with standard
-sign-in, recovery and session-selection UI. Build apps with `pb build --native`
-as described below. The integration test executes the real native TODO callbacks
-and the Wasm TODO in the same AP-backed session; packaged UI and latency checks
-remain separate qualification work.
+sign-in, recovery and session-selection UI. Build apps with `pb build --native`.
 
 ## AppKit-owned host UI
 
@@ -305,15 +296,6 @@ target/native-runtime/runtime-probe --ignored --nocapture
 The engine host opens local services and persists edits without app execution.
 The runtime probe links an ordinary C17 app and a Rust SDK app through the scalar C syscall entry. It exercises two instances, event delivery, a checkbox scene,
 callback failure and destruction, malformed outputs, and callback thread checks.
-With `native-runtime,local-store`, the durable consumers use the production
-`InProcessHost` around `DataHost`. Guest callbacks Begin, return and Take on
-exact readiness events; the fixture driver waits outside callbacks. They cover
-schema bootstrap, projected pagination, C/Rust checkbox commits, explicit peer
-invalidation, accepted edit/readback drain after deactivation and durable reopen.
-Idle frames retain their prior snapshot. `DataHost` owns the same
-principal-bound local operations used by the connected Wasm host, independently
-of that host's AP-backed file transport.
-The C compiler checks the installed header; the probe compares its record layouts
 with Rust. The scene is decoded and inspected in memory; no window is created.
 
 ```mermaid
@@ -343,25 +325,15 @@ pointers safe. The safe Rust context borrows a valid callback context and slices
 
 This is phase 3 work in progress. Implemented operations are log, identity,
 event polling, view submission, wake scheduling, update deferral, available-volume
-enumeration, schema read/establishment, object create/read/edit, paged queries,
+enumeration, key-value reads and writes,
 capabilities, startup arguments, presence, bundle File reads and file
-reads/writes, pending creation/copy/selection, and authenticated field reads. Result fields/values and bytes occupy
+reads/writes, copy and selection. Output records and bytes occupy
 caller-owned arrays; a short result reports required counts without changing the
 arrays. Typed Rust methods borrow inputs/results without request encoding or SDK
 allocation. All registered native operation adapters are present. Production Wasm and web apps
 use the single scalar dispatch import, `pb_syscall`. The universal byte-envelope transport has been
 removed. Native window composition and project scaffolding are described below.
 
-The original control probe uses synthetic authority and volatile C state. The
-data probe uses dedicated temporary profiles. The C app can establish its own
-Boolean schema, create its initial object and discover it after reopening; the
-Rust SDK probe also establishes all schema value types and pages projected data.
-Both use the shared checked persistent operations. Neither creates a native
-window or provisions an ordinary portable app.
-The operator timing tests report volatile/durable turns and small/maximum
-metadata reads separately.
-Durable timing includes read/commit/readback through validated CPU scene; both
-exclude the renderer, scanout, OS launch and competing workloads.
 
 ```mermaid
 flowchart LR
@@ -425,68 +397,18 @@ tests. The hosted Linux web job independently compiles the fixtures using
 The web scalar-binding tests consume these C and Rust fixtures, so they also
 require this preparation when run locally.
 
-All 40 operation wrappers must lower to the single scalar import with identical argument bits,
+The operation wrappers must lower to the single scalar import with identical argument bits,
 including high-bit u32/u64 values, pointer offsets and flattened handles. The
 observer verifies that rejected context/reserved-handle calls never reach it.
 The safe Rust `Context::guest(&mut state)` adapter returns a context and encoder;
 its event prepass and typed operations are also exercised. Record size, alignment
 and field offsets from both compilers must match
-the 205 entries in `wasm-probe/layout.tsv`. No generator participates in the build.
+the entries in `wasm-probe/layout-v2.tsv`. No generator participates in the build.
 
 This test does no engine work and dereferences no guest arguments. Its marker
 pointers/counts exist only to check lowering, not to model valid app requests.
 It does not qualify host memory validation, guest authority, native/Wasm UI parity
 or board performance. Production Wasm and web callers use these same scalar imports.
-
-The script also compiles `memory-app.c` and `memory-app.rs` and runs them through
-the checked Wasm operation adapters on native Wasmtime and Pulley. These apps
-use actual C records and safe Rust SDK methods for identity, object creation and
-editing, with returned-ID checks. Production adapters and packaged apps use the scalar imports; this compiler
-probe separately checks their C/Rust lowering and memory contracts.
-
-For the new boundary's CPU timing, run:
-
-```sh
-cargo test --locked --release -p playbit --features native-runtime --lib \
-  runtime::wasm::operations::tests::named_import_creation_cpu_timing \
-  -- --ignored --nocapture
-```
-
-This measures 1,000 calls with a 4-KiB field against a controlled in-memory host,
-after 100 warmups. Compilation, storage, networking and rendering are excluded.
-
-`result-app.c` and `result-app.rs` extend the compiler probe to the qualified
-metadata and data imports: capabilities, startup arguments, participants, volumes,
-object fields, file chunks/write/readback and packaged resources. The Rust
-consumer validates them through the safe SDK. Both consumers run on native
-Wasmtime and Pulley against a controlled host; no durable-store or UI qualification
-is implied.
-
-For the 4-KiB object-read CPU baseline, use the same optimized test command with
-`runtime::wasm::operations::result_tests::named_object_read_cpu_timing`. It measures
-1,000 imports after 100 warmups, including a cloned host snapshot, output admission,
-record/byte copies and return. Storage, networking and rendering remain excluded.
-
-`schema-app.c` and `schema-app.rs` establish and read a schema through the same
-qualified imports, checking reference identity and repeated/deprecated flags.
-They run on both backends as part of `build-wasm-probe.sh`; the Rust consumer
-uses borrowed safe SDK declarations and result views.
-
-`query-app.c` and `query-app.rs` consume a projected two-object page and verify
-its continuation cursor and global field/value ranges. The same script executes
-both independently compiled modules on native Wasmtime and Pulley.
-
-`pending-app.c` and `pending-app.rs` start and complete object creation, file copy
-and selection, checking scoped handles and result identities through all six
-imports. The compiler probe uses controlled immediately ready results; the Wasm
-boundary tests separately exercise WouldBlock, readiness, invalid outputs,
-cancellation, revocation and exactly-once consumption on both backends.
-
-`authenticated-app.c` and `authenticated-app.rs` read values, revision and
-provenance from one controlled snapshot. With these consumers, the compiler
-script exercises every named operation on native Wasmtime and Pulley. Production
-callers use the same scalar dispatch boundary. Keep regression/UI
-qualification separate from these compiler-controlled fixtures.
 
 ## Trusted C engine host
 
@@ -570,7 +492,7 @@ sequenceDiagram
     Host->>Engine: Attach app to an owned root
     Host->>Engine: Advance one cooperative turn
     Engine->>App: Init once, then turn with scoped context
-    App->>Store: Named schema/object operations
+    App->>Store: KV reads and writes
     Store-->>Host: Wake: schedule later work
     App-->>Engine: Submit bounded semantic scene
     Engine-->>Host: Borrow scene/log output#59; report readiness/deadline
@@ -639,26 +561,6 @@ flowchart LR
 
 Selecting `desktop-ui` alone builds the renderer. Native Mac apps built with
 `pb build --native` compose it with services and the native app owner.
-
-## Shared TODO application source
-
-`guests/todo/src/app.rs` owns the example's state, typed operations and responsive
-scene. `lib.rs` registers the app with `playbit_api::app`. The SDK supplies the
-Wasm entry point and native init/turn/destroy callbacks, with one owned allocation
-per native instance. The runtime receives the callback descriptor and root
-declaration without interpreting TODO schema fields.
-
-```sh
-sh scripts/prepare-apps.sh
-cargo rustc --locked -p todo --lib --crate-type cdylib --release --target wasm32-unknown-unknown
-cargo test --locked -p todo --tests
-```
-
-The parity tests compare the same source through both adapters on 1/32/64-row
-roots, including edits, rejection and durable reopen. A separate four-instance
-native test exercises shared data and independent drafts through local services.
-Native app builds use the standard `pb build --native` workflow below.
-
 
 ## Native Mac host ownership
 
@@ -731,28 +633,6 @@ This identifies the host platform, not its surface size, input facilities or
 memory capacity. Those require their own supplied host state.
 
 
-## Query limits for portable apps
-
-`Context::host_limit(HostLimit::QueryRecords)` returns the instance's maximum
-requested page size; `QueryValueBytes` returns the aggregate logical value payload
-ceiling. C calls the inline `pb_host_limit(ctx, PB_LIMIT_QUERY_RECORDS)` or
-`PB_LIMIT_QUERY_VALUE_BYTES` wrapper. Both use opcode `0xd` through the existing
-`pb_syscall`; unknown kinds return `Unsupported` without adding ABI symbols.
-
-Embedders select smaller limits with `Host::query_limits()`, captured before app
-callbacks. Oversized row requests fail before host query work. Oversized host
-results fail before output copies. Hosts must separately admit their workspace
-before allocating results; these limits do not claim to bound total heap use.
-Desktop/web keep 64 records and 1 MiB. Bounded embedding fixtures exercise eight
-records and 8 KiB. Discover support for `object.query.begin` and `object.query.take` separately, page through the
-returned cursor, and honor `BufferTooSmall` rather than assuming every row fits.
-See the [ABI contract](../../../playbit-api/src/abi/README.md#host-resource-limits)
-for byte accounting and failure semantics. TODO adapts its query buffers and
-paging to these limits. `HostLimit::ViewBytes` (C: `PB_LIMIT_VIEW_BYTES`) reports
-the complete encoded-scene limit. Embedders select it with `view_bytes_limit()`;
-Embedding fixtures exercise 8 KiB and desktop/web use 1 MiB. Scene-byte admission
-precedes decoding; renderer feature, node and text limits remain separate.
-
 ## Surface changes and responsive layout
 
 Mac native/Wasm windows and the iOS host deliver `EventKind::SurfaceChanged` (C:
@@ -791,10 +671,6 @@ The shared Mac renderer measures the selected extent after layout, independent
 of scroll content, and retains only its last admitted surface. Failed admission
 leaves it unsent for a later eligible layout. Recovery and app replacement reset
 the remembered value. Existing input queue bounds and error behavior apply.
-The TODO keeps its draft and task controls while arranging input/Add vertically
-below 480 logical units and horizontally otherwise. A surface change does not
-query or edit data.
-The app uses the wide layout before its first surface event.
 
 The iOS host measures its safe-area/keyboard-bounded scroll viewport, subtracts
 the status/update rows and outer insets, and supplies touch/keyboard input bits.
@@ -812,9 +688,7 @@ shared Mac renderer and a dedicated local profile. It takes bounded UTF-8
 profile/title strings, a single ordinary Root declaration (the source role map is projected by the probe builder), and a
 `PBApp` callback table. Call on the process's main thread. App callbacks execute
 on the existing native worker. The host creates a random root once per profile;
-reopening preserves its ID and user edits and establishes compatible schema
-additions in existing databases. Missing required entries, incompatible schema
-changes or unrelated preexisting volumes are errors. See
+reopening preserves its ID and user edits. Missing required entries and unrelated preexisting volumes are errors. See
 [root creation and reopening](../../../docs/root-initialization.md).
 
 This entry owns the standalone application's AppKit lifecycle: ordinary Quit
@@ -877,14 +751,12 @@ python3.11 playbit/platform/native/mac-probe/build.py /path/to/app-project /tmp/
 The builder copies the public app SDK and supplied project's source tree, title
 and root declaration, then denies checkout reads and outbound IP while
 compiling/linking. The Rust app is compiled as its own crate with each toolchain
-and linked to the supplied C SDK. The project owns its schema and seed workload;
-the builder preserves its declaration. A later compatible declaration may add
-schema fields without replacing the profile's data or its original seeds.
+and linked to the supplied C SDK. The project supplies its root declaration.
 
 The C consumer uses the public headers and a synthetic checkbox fixture. It
 checks failed admission before launch and exactly one initialization/destruction
 at normal process exit. Its UI fixtures are generated from the public app SDK;
-query/read/edit calls use Begin/Take and render an Opening state or a disabled
+KV reads and writes use Begin/Take and render an Opening state or a disabled
 Updating checkbox until readiness. Idle frames do no storage I/O. All linker
 warnings are errors.
 

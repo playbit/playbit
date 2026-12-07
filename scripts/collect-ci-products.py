@@ -16,7 +16,7 @@ def collect(public, output):
     shutil.copy2(public / 'LICENSE', kit / 'LICENSE.txt')
     # This is an output list, not a second source-publication configuration.
     for name in ['Playbit.app', 'pb', 'playbit-engine', 'playbit-mcp',
-                 'todo.pbapp', 'micro-kart.pbapp', 'ui-gallery.pbapp']:
+                 'shared-note.pbapp', 'micro-kart.pbapp', 'ui-gallery.pbapp']:
         source = public / 'target/debug' / name
         if source.is_dir():
             shutil.copytree(source, kit / name, symlinks=True)
@@ -33,7 +33,7 @@ def collect(public, output):
     source = public / 'target/web'
     expected = {'index.html', 'playbit.js', 'native-handoff.js', 'runtime-worker.js', 'ap-worker.js', 'controls.css',
                 'invitation.css', 'InterVariable.ttf', 'playbit.wasm',
-                'todo.pbapp', 'micro-kart.pbapp', 'shared-note.pbapp'}
+                'micro-kart.pbapp', 'shared-note.pbapp'}
     expected |= {p.name for p in (public / 'playbit/assets').glob('check-*.svg')}
     expected |= {p.name for p in (public / 'playbit/platform/web/invitation').glob('*.svg')}
     web = output / 'web'

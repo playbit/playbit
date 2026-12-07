@@ -18,7 +18,7 @@ rustup target add wasm32-unknown-unknown
 | --- | --- |
 | Mac app | `target/debug/Playbit.app` |
 | Packaged CLI, engine and MCP | `target/debug/Playbit.app/Contents/MacOS/` |
-| TODO, Micro Kart and UI Gallery bundles | `target/debug/{todo,micro-kart,ui-gallery}.pbapp` |
+| Shared Note, Micro Kart and UI Gallery bundles | `target/debug/{shared-note,micro-kart,ui-gallery}.pbapp` |
 | Web client | `target/web/` |
 | Workspace test binaries | `target/debug/` |
 
@@ -37,10 +37,10 @@ example apps are excluded from the kit.
 The Mac launcher installs the published Little List and Football packages from
 `playbit/platform/macos/examples` with their original Playbit signatures. Public and shared Testing each select the
 package signed by Playbit in that environment. Personal development environments
-keep their original sealed templates signed by the opening developer. Little
+use sealed templates signed by the opening developer. Little
 List source lives in `guests/little-list`. Football source and its launcher icon
 come from the public `playbit/apps` revision pinned in the Mac packaging script.
-For the official room-private Little List source variant, follow `guests/little-list/README.md`.
+To build the session-scoped Little List template, follow `guests/little-list/README.md`.
 Updating a bundled example requires a new publication by its publisher. Add its
 exact build ID, signed build admission and signer status. Retain released build
 pins and evidence so existing offline sessions continue to open.
@@ -92,7 +92,7 @@ python3 scripts/test-packaged-workflow.py --native
 ```
 
 This uses a temporary profile, generates source with `pb init`, checks builds
-and bundles, runs TODO in its matching GUI owner, submits edits, and checks
+and bundles, runs Shared Note in its matching GUI owner, submits edits, and checks
 retained data after reopening. It also checks the generated native build path
 and failed-build retention. Engine operations run with outbound IP networking
 denied; native SDK consumers build without checkout access. It is a correctness
@@ -156,10 +156,9 @@ AP convergence, sleep/wake or production account replication. See
 The root workspace does not depend on `service/`. The remote AP service is a
 separate private workspace with its own build and test instructions.
 
-Release mirrors contain only the allowlisted client source, with one commit per
-merged change that affects published paths and a tag per release. If working
-from a mirror, submit patches as diffs attached to issues: the next release
-replaces its tree. Mirror access remains private during beta.
+The source mirror contains one commit per Playbit release. Each tag points to
+that release's allowlisted client tree, even when its contents match the previous
+release. To submit a patch from the mirror, attach a diff to an issue.
 
 The macOS minimum version is defined in [`.cargo/config.toml`](../.cargo/config.toml)
 and read by native scripts through [`scripts/macos-env.sh`](../scripts/macos-env.sh).

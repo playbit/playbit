@@ -3,6 +3,7 @@ use super::*;
 
 struct RowsChanged {
     sessions: bool,
+    transfer: bool,
     profile: bool,
     account: bool,
     volumes: bool,
@@ -34,6 +35,18 @@ impl Shell {
         url: Result<String, &'static str>,
         cx: &mut Context<Self>,
     ) {
+        let url = match url {
+            Ok(url)
+                if url.starts_with("file:")
+                    && file_document::has_extension(&url, crate::docdb_schema::EXTENSION) =>
+            {
+                cx.defer(move |cx| {
+                    schema_editor::show_or_open(cx, Some(schema_editor::OpenTarget::FileUrl(url)))
+                });
+                return;
+            }
+            url => url,
+        };
         if self.signing_out {
             return;
         }
@@ -54,7 +67,7 @@ impl Shell {
                 }
                 self.join_preview = None;
                 if url.starts_with("file:") {
-                    if file_document::is_app(&url) {
+                    if file_document::has_extension(&url, "pbapp") {
                         self.show_app_document(url, cx);
                     } else {
                         self.open_database_document(url, cx);
@@ -156,13 +169,21 @@ impl Shell {
         if !self.prepare_browser_navigation(cx) {
             return;
         }
-        self.pending_database = None;
-        let Some(volume) = self.catalog_volume(reference.volume).cloned() else {
+        let selected = if let Some(index) =
+            self.trashed_volumes.iter().position(|volume| volume.id == reference.volume)
+        {
+            self.select_trashed_volume(index, cx)
+        } else if let Some(volume) = self.catalog_volume(reference.volume).cloned() {
+            self.select_volume(volume, cx)
+        } else {
+            self.pending_database = None;
             self.error = "The referenced volume is not available on this account or device.".into();
             return;
         };
-        self.error.clear();
-        self.select_volume(volume, cx);
+        if !selected {
+            return;
+        }
+        self.pending_database = None;
         if let Some(browser) = &self.browser {
             browser.update(cx, |browser, cx| browser.open_database(reference.entry, cx));
         }
@@ -423,75 +444,60 @@ impl Shell {
         }
         (browser_response, browser_failed)
     }
-    fn apply_transfer_response(
-        &mut self,
-        transfer_status: Option<TransferStatus>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if let Some(transfer) = transfer_status {
-            if self.apply_reviewed_transfer(&transfer, cx) {
-                self.last_transfer = transfer;
-                return true;
-            }
-            if self.last_transfer == transfer
-                && !matches!(
-                    transfer.kind,
-                    TransferKind::Complete | TransferKind::Failed | TransferKind::Paused
-                )
-            {
-                return false;
-            }
-            match transfer.kind {
-                TransferKind::Complete => {
-                    if let Some(session) = transfer.session.as_deref()
-                        && self.joining
-                        && self.opening.as_deref().or_else(|| {
-                            self.invitation.as_ref().map(|preview| preview.session.as_str())
-                        }) == Some(session)
-                    {
-                        self.opening = Some(session.into());
-                        if let Err(error) = self.prepare_session(session.into(), cx) {
-                            self.error = error.into();
-                            self.joining = false;
-                        }
-                    }
-                }
-                TransferKind::Failed | TransferKind::Paused => {
-                    if let Some(session) = transfer.session.as_deref() {
-                        let preparing = self.pending_windows.contains_key(session);
-                        if !preparing
-                            && self
-                                .launches
-                                .get(session)
-                                .is_some_and(|progress| progress.instance.is_none())
-                        {
-                            self.launches.remove(session);
-                        }
-                        if !preparing && self.opening.as_deref() == Some(session) {
-                            self.joining = false;
-                            if transfer.kind == TransferKind::Paused {
-                                self.opening = None;
-                            }
-                        } else if !preparing
-                            && self.joining
-                            && self
-                                .invitation
-                                .as_ref()
-                                .is_some_and(|invitation| invitation.session == session)
-                        {
-                            if transfer.kind == TransferKind::Paused {
-                                self.dismiss_invitation(cx);
-                            } else {
-                                self.joining = false;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            self.last_transfer = transfer;
+    fn apply_transfer_response(&mut self, transfer: TransferStatus, cx: &mut Context<Self>) {
+        if self.apply_reviewed_transfer(&transfer, cx) {
+            return;
         }
-        true
+        let Some(session) = transfer.session else { return };
+        if self.pending_windows.contains_key(&session) {
+            // A direct preparation still owns this admission. An older opener
+            // result, including one for the same ID, cannot finish it.
+            return;
+        }
+        let target = self
+            .opening
+            .as_deref()
+            .or_else(|| self.invitation.as_ref().map(|preview| preview.session.as_str()));
+        if !self.joining || target != Some(session.as_str()) {
+            // Navigation can leave behind a launched preparation waiting on
+            // its transfer. Release its progress without surfacing its result.
+            if matches!(transfer.kind, TransferKind::Failed | TransferKind::Paused)
+                && self.launches.get(&session).is_some_and(|progress| {
+                    progress.instance.is_none()
+                        && progress.form.is_none()
+                        && progress.admission.is_none()
+                })
+            {
+                self.launches.remove(&session);
+            }
+            return;
+        }
+        match transfer.kind {
+            TransferKind::Complete => {
+                self.opening = Some(session.clone());
+                if let Err(error) = self.prepare_session(session.clone(), cx) {
+                    self.opening_error = Some((session, error.into()));
+                    self.joining = false;
+                }
+            }
+            TransferKind::Failed | TransferKind::Paused => {
+                if self.launches.get(&session).is_some_and(|progress| progress.instance.is_none()) {
+                    self.launches.remove(&session);
+                }
+                self.joining = false;
+                if transfer.kind == TransferKind::Failed {
+                    self.opening_error = Some((
+                        session,
+                        transfer.message.unwrap_or_else(|| "Transfer failed".into()),
+                    ));
+                } else if self.opening.as_deref() == Some(&session) {
+                    self.opening = None;
+                } else {
+                    self.dismiss_invitation(cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn apply_account_response(
@@ -537,6 +543,7 @@ impl Shell {
         &mut self,
         status_volumes: Option<Vec<crate::store::Volume>>,
         scoped_volumes: Vec<crate::store::Volume>,
+        trashed_volumes: Vec<crate::store::Volume>,
         invitations: Vec<crate::store::Id>,
         invitation_owners: BTreeMap<crate::store::Id, String>,
         cx: &mut Context<Self>,
@@ -547,10 +554,12 @@ impl Shell {
             let invited: Vec<_> =
                 volumes.extract_if(.., |volume| invitations.contains(&volume.id)).collect();
             let volumes_changed = volumes != self.volumes
+                || trashed_volumes != self.trashed_volumes
                 || invited != self.invited_volumes
                 || scoped_volumes != self.scoped_volumes
                 || invitation_owners != self.volume_invitation_owners;
             self.volumes = volumes;
+            self.trashed_volumes = trashed_volumes;
             self.invited_volumes = invited;
             self.volume_invitation_owners = invitation_owners;
             self.scoped_volumes = scoped_volumes;
@@ -559,17 +568,33 @@ impl Shell {
             }) {
                 self.volume_rename = None;
             }
-            if self
-                .browser
-                .as_ref()
-                .is_some_and(|browser| self.catalog_volume(browser.read(cx).volume.id).is_none())
-            {
-                self.browser = None;
+            if let Some(browser) = &self.browser {
+                let id = browser.read(cx).volume.id;
+                if self.browsed_volume(id).is_none() {
+                    let moved = if self.trash_open {
+                        self.catalog_volume(id).is_some()
+                    } else {
+                        self.trashed_volumes.iter().any(|volume| volume.id == id)
+                    };
+                    if moved
+                        && !browser.update(cx, |browser, cx| {
+                            browser.can_retire_moved_volume(self.account.id, cx)
+                        })
+                    {
+                        // The same volume remains accessible in its new list. Keep its
+                        // editor alive when a draft or operation still needs it.
+                        self.trash_open = !self.trash_open;
+                        self.sidebar_volumes = true;
+                        browser.update(cx, |browser, _| browser.trash = None);
+                    } else {
+                        self.browser = None;
+                    }
+                }
             }
             if let Some(browser) = &self.browser {
                 browser.update(cx, |browser, cx| {
-                    self.set_browser_volumes(browser);
-                    if let Some(volume) = self.catalog_volume(browser.volume.id) {
+                    self.set_browser_invitation(browser);
+                    if let Some(volume) = self.browsed_volume(browser.volume.id) {
                         browser.volume = volume.clone();
                     }
                     browser.refresh();
@@ -616,6 +641,13 @@ impl Shell {
         response: &mut WorkerResponse,
         cx: &mut Context<Self>,
     ) -> RowsChanged {
+        let mut transfer_changed = false;
+        if let Some(transfer) = response.account_transfer.take()
+            && transfer != self.last_transfer
+        {
+            self.last_transfer = transfer;
+            transfer_changed = true;
+        }
         let session_rows = response.session_rows.take();
         let status_account_profile = response.status_account_profile.take();
         let status_account = response.status_account.take();
@@ -625,23 +657,34 @@ impl Shell {
             self.account_key_backup = status;
         }
         let saved_invitations = response.saved_invitations.take();
-        let sessions_changed =
+        let mut sessions_changed =
             session_rows.as_ref().is_some_and(|sessions| sessions != &self.sessions);
         if let Some(sessions) = session_rows {
-            if self.selected.as_ref().is_some_and(|prepared| {
-                self.sessions.iter().any(|row| row.id == prepared.session.id)
-                    && !sessions.iter().any(|row| row.id == prepared.session.id)
-            }) {
+            let retained = self.retained_before_snapshot.take();
+            let removed = |id: &str| {
+                (retained.as_deref() == Some(id) || self.sessions.iter().any(|row| row.id == id))
+                    && !sessions.iter().any(|row| row.id == id)
+            };
+            sessions_changed |= retained.as_deref().is_some_and(removed);
+            // Retire the removed session's opening page. Launch receipts and
+            // admissions still belong to their owners. A fresh link can open
+            // before it ever appears in either snapshot.
+            if self.opening_error.as_ref().is_some_and(|(id, _)| removed(id)) {
+                self.opening_error = None;
+            }
+            if self.opening.as_deref().is_some_and(removed) {
+                self.opening = None;
+                if self.invitation.is_none() {
+                    self.joining = false;
+                }
+            }
+            if self.selected.as_ref().is_some_and(|prepared| removed(&prepared.session.id)) {
                 self.selected = None;
             }
-            self.sessions = sessions;
-            if self
-                .sidebar_session
-                .as_ref()
-                .is_some_and(|id| !self.sessions.iter().any(|row| &row.id == id))
-            {
+            if self.sidebar_session.as_deref().is_some_and(removed) {
                 self.sidebar_session = None;
             }
+            self.sessions = sessions;
             if self.selected_session_id().is_none() && self.log_session.is_some() {
                 self.refresh_logs(cx);
             }
@@ -676,6 +719,7 @@ impl Shell {
         let volumes_changed = self.apply_status_volumes(
             response.status_volumes.take(),
             std::mem::take(&mut response.status_scoped_volumes),
+            std::mem::take(&mut response.trashed_volumes),
             std::mem::take(&mut response.volume_invitations),
             std::mem::take(&mut response.volume_invitation_owners),
             cx,
@@ -744,6 +788,7 @@ impl Shell {
             self.apply_invitation_status(response.invitation_status.take(), cx);
         RowsChanged {
             sessions: sessions_changed,
+            transfer: transfer_changed,
             profile: profile_changed || backup_changed,
             account: account_changed,
             volumes: volumes_changed,
@@ -846,7 +891,7 @@ impl Shell {
             && !changed.sessions
             && status_recovery.as_ref().is_none_or(|state| self.recovery.as_ref() == Some(state))
         {
-            return false;
+            return changed.transfer;
         }
         self.enrolled = status_enrolled;
         if let Some(state) = status_recovery {
@@ -890,8 +935,13 @@ impl Shell {
             Err(error) => {
                 if let Some(id) = &session {
                     self.pending_windows.remove(id);
+                    if self.opening.as_deref() == Some(id) || self.selected_session_id() == Some(id)
+                    {
+                        self.opening_error = Some((id.clone(), error));
+                    }
+                } else {
+                    self.error = error;
                 }
-                self.error = error;
                 let reviewed_transfer = self
                     .new_session
                     .as_ref()
@@ -939,12 +989,18 @@ impl Shell {
             return;
         }
         self.finish_pending_volume(&response, cx);
-        if response.transfer_status.is_some()
-            && let (Some(session), Some(_)) = (&response.session, &response.credit)
+        if let (Some(transfer), Some(session), Some(_)) =
+            (&response.transfer_status, &response.session, &response.credit)
         {
             // Preparation handed off to a transfer. Its completed admission
             // must not block preparation when that transfer finishes.
             self.pending_windows.remove(session);
+            if self.opening.as_ref() == Some(session) && transfer.session.as_ref() == Some(session)
+            {
+                // The launcher's PrepareSession retained this session before its
+                // transfer reply, even if no catalog snapshot listed it yet.
+                self.retained_before_snapshot = Some(session.clone());
+            }
             if let Some(progress) = self.launches.get_mut(session) {
                 progress.admission = None;
             }
@@ -983,9 +1039,6 @@ impl Shell {
         if let Some(snapshot) = response.personal_snapshot.take() {
             self.open_personal(snapshot);
         }
-        if !self.apply_transfer_response(response.transfer_status.take(), cx) {
-            return;
-        }
         self.apply_account_response(response.account_response.take(), cx);
         if let Some(scale) = response.status_ui_zoom.take() {
             crate::ui::desktop::zoom::configure_engine(
@@ -1014,6 +1067,14 @@ impl Shell {
         }
         let viewing_app_volume = self.applications.root_open;
         let mut changed = self.apply_status_rows(&mut response, cx);
+        if let Some(transfer) = response.transfer_status.take() {
+            changed.transfer |= self.joining
+                || transfer.session.as_ref().is_some_and(|id| self.launches.contains_key(id));
+            self.apply_transfer_response(transfer, cx);
+        }
+        if let Some((message, icon)) = response.volume_feedback {
+            self.show_visual_bell(message, icon, cx);
+        }
         if let Some(activity) = response.session_activity.take() {
             self.applications.set_activity(
                 activity,
@@ -1151,7 +1212,7 @@ impl Shell {
             account_name_focus: false,
             visual_bell: None,
             update_notice: None,
-            delete_volume_prompt: false,
+            trash_volume_prompt: false,
             volume_rename: None,
             pending_volume: None,
             signing_out: false,
@@ -1166,13 +1227,13 @@ impl Shell {
             volume_decision: None,
             volume_page: 0,
             scoped_volumes: Vec::new(),
+            trashed_volumes: Vec::new(),
+            trash_open: false,
             sessions: Vec::new(),
             first_account_update: false,
             account: crate::store::Account { id: crate::client::Id([0u8; 16]), public_key: String::from("") },
             sign_in: None,
             sign_in_opening: false,
-            channel_switching: false,
-            show_environment_selector: crate::engine::profile::testing_profile_directory_exists(),
             channel: crate::release_channel::ReleaseChannel::Public,
             account_key_backup: Default::default(),
             account_profile: AccountProfile { agreement_required: false, replacement_required: false, display_name: None, unlocked: false, initialized: false },
@@ -1181,6 +1242,7 @@ impl Shell {
             restore_pending_invitation: true,
             joining: false,
             opening: None,
+            retained_before_snapshot: None,
             name_editor: None,
             recovery: None,
             recovery_busy: None,
@@ -1191,6 +1253,7 @@ impl Shell {
             personal_controls: BTreeMap::new(),
             personal_save: None,
             last_transfer: TransferStatus::default(),
+            opening_error: None,
             ap_status: cx.new(ap_status::Indicator::new),
             navigation_controls: BTreeMap::new(),
             browser: None,
@@ -1318,6 +1381,61 @@ mod status_bar_tests {
     }
 
     #[gpui::test]
+    fn catalog_removal_retires_the_opening_page_and_preserves_a_new_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (host, _, requests, _responses) = test_support::host_with_responses(cx);
+        let session = crate::identifier::encode(&[2; 32]);
+        let failed = TransferStatus {
+            kind: TransferKind::Failed,
+            session: Some(session.clone()),
+            message: Some("World index access denied".into()),
+            ..Default::default()
+        };
+        host.update(cx, |host, cx| {
+            let mut listed = WorkerResponse::new(Ok(()));
+            listed.session_rows = Some(vec![SessionRow {
+                id: session.clone(),
+                reference: String::new(),
+                resolved_build_id: String::new(),
+                app_name: None,
+                build_state: crate::engine::builds::BuildState::Ready,
+            }]);
+            host.receive_response(listed, cx);
+            host.open_retained(session.clone(), cx).expect("admit the retained session");
+            let empty_catalog = || {
+                let mut response = WorkerResponse::new(Ok(()));
+                response.session_rows = Some(Vec::new());
+                response
+            };
+            host.receive_response(empty_catalog(), cx);
+            assert!(host.opening.is_none());
+            assert!(host.pending_windows.contains_key(&session));
+            assert!(host.launches.contains_key(&session));
+
+            // The raw opener result can arrive again after the account forgets the session.
+            let Message::Request(prepare) = requests.try_recv().expect("queued prepare request") else { panic!("prepare") };
+            assert!(matches!(&prepare.request, Request::PrepareSession { session: id } if id == &session));
+            let mut terminal =
+                WorkerResponse::from_reply(Ok(Reply::Transfer { transfer: failed.clone() }));
+            terminal.session = Some(session.clone());
+            terminal.credit = prepare.credit;
+            host.receive_response(terminal, cx);
+            assert!(!host.pending_windows.contains_key(&session));
+            assert!(!host.launches.contains_key(&session));
+            assert!(host.opening_error.is_none());
+            assert_eq!(host.last_transfer.kind, TransferKind::Idle);
+
+            // A fresh open for the same ID precedes catalog insertion.
+            host.open_retained(session.clone(), cx).expect("admit the retained session");
+            host.receive_response(empty_catalog(), cx);
+            assert_eq!(host.opening.as_deref(), Some(session.as_str()));
+            assert!(host.joining && host.pending_windows.contains_key(&session));
+            assert!(host.visible_opening_error().is_none());
+        });
+    }
+
+    #[gpui::test]
     fn return_submits_name_once_and_restores_focus_after_save(cx: &mut gpui::TestAppContext) {
         cx.update(text_editor::install_keybindings);
         let (host, window, requests) = test_support::host(cx);
@@ -1417,11 +1535,11 @@ mod status_bar_tests {
                     });
                     host.joining = true;
                     host.apply_transfer_response(
-                        Some(TransferStatus {
+                        TransferStatus {
                             kind: TransferKind::Complete,
                             session: Some(id.clone()),
                             ..Default::default()
-                        }),
+                        },
                         cx,
                     );
                 }
@@ -1470,33 +1588,6 @@ mod status_bar_tests {
                 assert_eq!(host.error, "Late native rejection");
             });
         }
-    }
-
-    #[gpui::test]
-    fn native_launch_failure_does_not_offer_transfer_resume(cx: &mut gpui::TestAppContext) {
-        // A prepared local session cannot progress by repeating PrepareSession.
-        // Keep its concrete guidance, release admission, and remove Resume.
-        let (host, window, requests) = super::super::test_support::host(cx);
-        host.update(cx, |host, cx| {
-            host.opening = Some("saved-session".into());
-            host.joining = true;
-            host.pending_windows.insert("saved-session".into(), None);
-            let mut response = WorkerResponse::new(Err("Move the generated bundle aside".into()));
-            response.session = Some("saved-session".into());
-            response.launch_failed = true;
-            host.receive_response(response, cx);
-            assert!(host.opening.is_none());
-            assert!(!host.joining);
-            assert!(!host.pending_windows.contains_key("saved-session"));
-            assert_eq!(host.error, "Move the generated bundle aside");
-        });
-        cx.run_until_parked();
-        host.read_with(cx, |host, _| {
-            assert!(!host.host_controls.contains_key("resume-opening"));
-        });
-        // Enter cannot replay the launch through a stale Resume control.
-        super::super::test_support::press(window, "enter", cx);
-        assert!(requests.try_recv().is_err());
     }
 
     #[gpui::test]

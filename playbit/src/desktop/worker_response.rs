@@ -61,12 +61,15 @@ pub(super) struct WorkerResponse {
     pub(super) personal_snapshot: Option<personal::Snapshot>,
     pub(super) personal_selected: bool,
     pub(super) transfer_status: Option<TransferStatus>,
+    pub(super) account_transfer: Option<TransferStatus>,
     pub(super) status_recovery: Option<RecoveryStatus>,
     pub(super) account_response: Option<AccountResponse>,
     pub(super) invitation_preview: Option<crate::store::InvitationPreview>,
     pub(super) desktop_invitation: Option<String>,
     pub(super) saved_invitations: Option<Vec<crate::store::InvitationPreview>>,
     pub(super) status_volumes: Option<Vec<crate::store::Volume>>,
+    pub(super) trashed_volumes: Vec<crate::store::Volume>,
+    pub(super) volume_feedback: Option<(&'static str, &'static str)>,
     pub(super) status_scoped_volumes: Vec<crate::store::Volume>,
     pub(super) volume_invitations: Vec<crate::store::Id>,
     pub(super) volume_invitation_owners: BTreeMap<crate::store::Id, String>,
@@ -110,7 +113,10 @@ impl WorkerResponse {
         use crate::engine::reply::ArchivedReply as R;
         let result = result.and_then(|archive| {
             match archive.archived() {
-                R::VolumeDeleted { .. } => Ok(Self::new(Ok(()))),
+                R::VolumeTrashed { .. } => Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string()))),
+                R::Diagnostic(reply) if matches!(reply.as_ref(), crate::engine::reply::ArchivedDiagnosticReply::VolumeRestored { .. }) => {
+                    Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string())))
+                }
                 R::Volume(volume) if volume.name.len() <= VOLUME_NAME_BYTES_MAX => {
                     Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string())))
                 }
@@ -195,13 +201,6 @@ impl WorkerResponse {
                 R::EntryRevisions { .. } => {
                     Err("History page exceeds its 64-revision limit".into())
                 }
-                R::ObjectCreated(_)
-                | R::Object(_)
-                | R::Objects(_)
-                | R::ObjectRemoved { .. }
-                | R::Schema { .. } => {
-                    Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string())))
-                }
                 R::Diagnostic(reply)
                     if matches!(
                         reply.as_ref(),
@@ -227,6 +226,7 @@ impl WorkerResponse {
     fn set_status_volumes(
         &mut self,
         mut volumes: Vec<crate::store::Volume>,
+        mut trash: Vec<crate::store::Volume>,
         automatic_volume_ids: &[crate::store::Id],
     ) {
         self.status_scoped_volumes = volumes
@@ -238,6 +238,8 @@ impl WorkerResponse {
             volumes.sort_unstable_by(super::sidebar_view::compare_volumes);
         }
         self.status_volumes = Some(volumes);
+        trash.sort_unstable_by(super::sidebar_view::compare_volumes);
+        self.trashed_volumes = trash;
     }
 
     fn from_status_archive(
@@ -304,6 +306,7 @@ impl WorkerResponse {
         ));
         response.recent_sessions = Some(deserialize::<_, Error>(&status.recent_sessions)?);
         response.status_enrolled = Some(status.enrolled);
+        response.account_transfer = Some(deserialize::<_, Error>(&status.transfer)?);
         response.status_ui_zoom = Some(status.ui_zoom.to_native());
         response.status_recovery = deserialize::<_, Error>(&status.recovery)?;
         response.invitation_status = Some(deserialize::<_, Error>(&status.invitation_status)?);
@@ -334,6 +337,7 @@ impl WorkerResponse {
         );
         response.set_status_volumes(
             deserialize::<_, Error>(&status.volumes)?,
+            deserialize::<_, Error>(&status.trashed_volumes)?,
             &deserialize::<Vec<crate::store::Id>, Error>(&status.automatic_volume_ids)?,
         );
         response.volume_invitations = deserialize::<_, Error>(&status.volume_invitations)?;
@@ -384,6 +388,12 @@ impl WorkerResponse {
         let mut response = Self::new(Ok(()));
         match reply {
             Reply::Volume(volume) => response.volume_created = Some(volume),
+            Reply::VolumeTrashed { .. } => {
+                response.volume_feedback = Some(("Volume moved to trash", "volume-trash"));
+            }
+            Reply::Diagnostic(crate::engine::reply::DiagnosticReply::VolumeRestored { .. }) => {
+                response.volume_feedback = Some(("Volume restored", "menu-check"));
+            }
             Reply::Diagnostic(crate::engine::reply::DiagnosticReply::VolumeDuplicated {
                 volume,
                 ..
@@ -396,11 +406,6 @@ impl WorkerResponse {
             | Reply::EntryRevisions { .. }
             | Reply::EntryChanged { .. }
             | Reply::EntryPermissions { .. }
-            | Reply::ObjectCreated(_)
-            | Reply::Object(_)
-            | Reply::Objects(_)
-            | Reply::ObjectRemoved { .. }
-            | Reply::Schema { .. }
             | Reply::Diagnostic(_)
             | Reply::VolumeEntry { .. }) => response.browser_reply = Some(reply),
             Reply::AppRemovalImpact { impact } => response.app_removal_impact = Some(impact),
@@ -538,6 +543,7 @@ impl WorkerResponse {
             Some((status.account.id.to_string(), status.email.clone().unwrap_or_default()));
         self.recent_sessions = Some(status.recent_sessions);
         self.status_enrolled = Some(status.enrolled);
+        self.account_transfer = Some(status.transfer);
         self.status_ui_zoom = Some(status.ui_zoom);
         self.status_recovery = status.recovery;
         self.invitation_status = Some(status.invitation_status);
@@ -553,7 +559,11 @@ impl WorkerResponse {
         status.invitations.retain(|preview| preview.retained || preview.received.is_some());
         status.invitations.truncate(application_browser::MAX_SESSIONS + 1);
         self.saved_invitations = Some(status.invitations);
-        self.set_status_volumes(status.volumes, &status.automatic_volume_ids);
+        self.set_status_volumes(
+            status.volumes,
+            status.trashed_volumes,
+            &status.automatic_volume_ids,
+        );
         self.volume_invitations = status.volume_invitations;
         self.volume_invitation_owners = status.volume_invitation_owners;
         self.session_activity = Some(status.session_activity);
@@ -606,12 +616,15 @@ impl WorkerResponse {
             personal_snapshot: None,
             personal_selected: false,
             transfer_status: None,
+            account_transfer: None,
             status_recovery: None,
             account_response: None,
             invitation_preview: None,
             desktop_invitation: None,
             saved_invitations: None,
             status_volumes: None,
+            trashed_volumes: Vec::new(),
+            volume_feedback: None,
             status_scoped_volumes: Vec::new(),
             volume_invitations: Vec::new(),
             volume_invitation_owners: BTreeMap::new(),
@@ -693,6 +706,7 @@ mod tests {
                     permissions: Default::default(),
                     created_clock: 5,
                     name_clock: 6,
+                    trash_since_ms: None,
                 },
             },
         ]
@@ -879,6 +893,12 @@ mod tests {
             id: Id::from_bytes([4; 16]),
             operation: PendingKind::RegisterSession { session, envelope: vec![7; 256 * 1024] },
         }];
+        let transfer = TransferStatus {
+            kind: TransferKind::Failed,
+            message: Some("Account synchronization failed".into()),
+            ..Default::default()
+        };
+        status.transfer = transfer.clone();
         status.enrolled = true;
         status.ap_connection = crate::engine::reply::ApConnectionStatus {
             state: crate::engine::reply::ApConnectionState::Live,
@@ -897,15 +917,20 @@ mod tests {
             ..ordinary.clone()
         };
         status.volumes = vec![ordinary.clone(), scoped.clone()];
+        let trashed = engine.services.store.create_volume("Still recoverable", false).unwrap();
+        status.trashed_volumes = vec![trashed.clone()];
         status.automatic_volume_ids = vec![scoped.id];
         status.volume_invitations = vec![ordinary.id];
         status.volume_invitation_owners.insert(ordinary.owner, "Frank".into());
         let response = WorkerResponse::from_archive(Ok(status_archive(status)));
+        assert_eq!(response.account_transfer, Some(transfer));
+        assert!(response.transfer_status.is_none());
         assert!(response.result.is_ok());
         assert_eq!(response.volume_invitations, [ordinary.id]);
         assert_eq!(response.volume_invitation_owners[&ordinary.owner], "Frank");
         assert_eq!(response.status_volumes.unwrap(), [ordinary]);
         assert_eq!(response.status_scoped_volumes, [scoped]);
+        assert_eq!(response.trashed_volumes, [trashed]);
         assert_eq!(response.status_enrolled, Some(true));
         assert_eq!(
             response.status_ap_connection.unwrap(),

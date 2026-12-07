@@ -3,7 +3,7 @@
 set -euo pipefail
 
 # Check first-party Rust formatting.
-cargo fmt -p playbit -p playbit-api -p playbit-trace -p kvdb -p todo -p shared-note -p ui-gallery -p micro-kart --check
+cargo fmt -p playbit -p playbit-api -p playbit-trace -p kvdb -p shared-note -p ui-gallery -p micro-kart --check
 
 # Check component fuzz target formatting.
 cargo fmt --manifest-path playbit/fuzz/Cargo.toml -p playbit-fuzz --check

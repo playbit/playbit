@@ -36,6 +36,30 @@ function page() {
         request: () => request, authenticate: () => authentication() };
 }
 
+test("reconnect keeps the profile and expired saved credentials require explicit cleanup", async () => {
+    const ui = page();
+    vm.runInContext(source.slice(source.indexOf("async function useWeb()"), source.indexOf("const waiting =")), ui.context);
+    const failure = Object.assign(Error("Connection lost"), { code: 'ap-transport' });
+    let attempts = 0, account = 'saved', confirmations = 0;
+    ui.context.apClient.connect = async () => { attempts++; throw failure; };
+    ui.context.apClient.status = async () => ({ account });
+    ui.context.window.confirm = () => { confirmations++; return false; };
+    await ui.context.useWeb();
+    assert.equal(ui.onboarding.children[0].textContent, "Try again");
+    failure.code = 'authentication-required';
+    await ui.onboarding.children[0].onclick();
+    assert.equal(attempts, 2);
+    const clear = ui.onboarding.children.at(-1);
+    assert.equal(clear.textContent, "Clear local account data and sign in");
+    await clear.onclick();
+    assert.equal(confirmations, 1);
+    assert.equal(ui.request(), undefined);
+
+    account = null;
+    await ui.context.useWeb();
+    assert.ok(ui.onboarding.children[0].children.some(child => child.type === "submit"));
+});
+
 test("sending a code immediately clears the prior error and retains invitation through retry", async () => {
     const ui = page(); ui.context.emailForm();
     const form = ui.onboarding.children[0], button = form.children.find(child => child.type === "submit");

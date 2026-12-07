@@ -8,7 +8,7 @@ use crate::store::{
 impl LocalStore {
     /// Authorize against the current index under the volume operation boundary.
     /// Empty cache reads are resolved by the online operation owner.
-    fn with_bloblog<T>(
+    pub(super) fn with_bloblog<T>(
         &self,
         access: &Access,
         volume: Id,
@@ -32,7 +32,7 @@ impl LocalStore {
         snapshot.authorize(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), entry, permission)?,
             entry,
             permission,
         )?;
@@ -72,6 +72,61 @@ impl LocalStore {
         })
     }
 
+    /// The temporary database is the authority for this run. Reserve the append
+    /// identity before applying it so a partial local failure is safely retryable.
+    #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+    pub(crate) fn incognito_bloblog_append(
+        &self,
+        access: &Access,
+        volume: Id,
+        log: EntryId,
+        append_id: Id,
+        blobs: &[Vec<u8>],
+    ) -> Result<Cursor> {
+        if !self.is_incognito() {
+            return Err(Error::Unsupported("local append requires an incognito run"));
+        }
+        let entries = bloblog::append_entries(access.account, volume, log, append_id, blobs)?;
+        let identity = bloblog::append_identity(&entries)?;
+        self.with_bloblog(access, volume, log, Permission::Write, true, |store, index| {
+            let key = format!("incognito-append/{}/{append_id}", access.account);
+            let mut tx = store.database.begin_write(now_unix_secs())?;
+            let prior = tx.local_get(key.as_bytes())?.map(|bytes| bytes.as_ref() == identity);
+            match prior {
+                Some(false) => {
+                    return Err(Error::AlreadyExists("append identity with a different payload"));
+                }
+                Some(true) => drop(tx),
+                None => {
+                    store.check_captured_append(&tx, access.account, append_id, &entries)?;
+                    tx.local_indexes().put(key.as_bytes(), &identity)?;
+                    tx.commit()?;
+                }
+            }
+            if store.apply(&entries, false)? {
+                self.changes
+                    .observed_database_changed(volume, crate::store::DatabaseId::Entry(log));
+            }
+            let mut tx = index.begin_write(now_unix_secs())?;
+            volume_index::mark_backing_ready(&mut tx, log)?;
+            tx.commit()?;
+            Ok(store.start_cursor())
+        })
+    }
+
+    #[cfg(all(
+        feature = "connected-engine",
+        any(feature = "wasm-runtime", feature = "native-runtime")
+    ))]
+    pub(crate) fn bloblog_authorize_append(
+        &self,
+        access: &Access,
+        volume: Id,
+        log: EntryId,
+    ) -> Result<()> {
+        self.with_bloblog(access, volume, log, Permission::Write, true, |_, _| Ok(()))
+    }
+
     #[cfg(test)]
     pub(crate) fn bloblog_put(
         &self,
@@ -82,7 +137,7 @@ impl LocalStore {
     ) -> Result<Cursor> {
         let cursor = self.bloblog_prepare(access, volume, log, blobs)?;
         let entries = bloblog::append_entries(access.account, volume, log, Id::generate()?, blobs)?;
-        self.bloblog_receive(access, volume, log, &entries)?;
+        self.bloblog_receive_ap(access, volume, log, &entries, bloblog::ApReceipt::Batch)?;
         Ok(cursor)
     }
 
@@ -128,8 +183,30 @@ impl LocalStore {
         log: EntryId,
         entries: &[Entry],
     ) -> Result<bool> {
+        self.receive_bloblog(access, volume, log, |store| store.apply(entries, false))
+    }
+
+    #[cfg(any(test, feature = "connected-engine"))]
+    pub(crate) fn bloblog_receive_ap(
+        &self,
+        access: &Access,
+        volume: Id,
+        log: EntryId,
+        entries: &[Entry],
+        receipt: bloblog::ApReceipt<'_>,
+    ) -> Result<bool> {
+        self.receive_bloblog(access, volume, log, |store| store.apply_ap(entries, receipt))
+    }
+
+    fn receive_bloblog(
+        &self,
+        access: &Access,
+        volume: Id,
+        log: EntryId,
+        apply: impl FnOnce(&Log<'_, kvdb::redb::RedbStorage>) -> Result<bool>,
+    ) -> Result<bool> {
         self.with_bloblog(access, volume, log, Permission::Read, true, |store, index| {
-            let changed = store.apply(entries, false)?;
+            let changed = apply(&store)?;
             if changed {
                 // Record the durable content commit even if readiness bookkeeping
                 // fails below. Receipt metadata alone must not invalidate guests.
@@ -199,6 +276,115 @@ mod tests {
         let owner = Access::owner(store.account.id);
         let volume = store.create_volume("Root", share_key_with_service).unwrap();
         (dir, store, volume, owner)
+    }
+
+    #[cfg(all(
+        feature = "connected-engine",
+        any(feature = "native-runtime", feature = "wasm-runtime")
+    ))]
+    #[test]
+    fn durable_outbox_reopens_with_the_original_ids_bytes_and_order() {
+        use crate::store::bloblog_outbox::Append;
+        let (dir, store, volume, owner) = setup(true);
+        let log = store.create_bloblog(&owner, volume.id, "Journal").unwrap().id;
+        let history = bloblog::append_entries(
+            owner.account,
+            volume.id,
+            log,
+            Id::generate().unwrap(),
+            &[vec![0, 193], vec![]],
+        )
+        .unwrap();
+        store.bloblog_receive(&owner, volume.id, log, &history).unwrap();
+        let cursor = store.bloblog_get(&owner, volume.id, log, None).unwrap().cursor;
+        store.bloblog_set_checkpoint(&owner, volume.id, log, &cursor).unwrap();
+
+        let first = Append {
+            access: owner.clone(),
+            volume: volume.id,
+            log,
+            append: Id::generate().unwrap(),
+        };
+        let second = Append { append: Id::generate().unwrap(), ..first.clone() };
+        let data = [vec![0, 255, 7]];
+        let (_, seq) = store.enqueue_bloblog(first.clone(), &data).unwrap();
+        let (_, next) = store.enqueue_bloblog(second.clone(), &data).unwrap();
+        assert!(next > seq && seq > 0);
+        assert_eq!(store.enqueue_bloblog(first.clone(), &data).unwrap().1, seq);
+        assert!(matches!(
+            store.enqueue_bloblog(first.clone(), &[vec![8]]),
+            Err(Error::AlreadyExists(_))
+        ));
+        assert_eq!(store.bloblog_get(&owner, volume.id, log, None).unwrap().entries, history);
+        drop(store);
+
+        let reopened = LocalStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.bloblog_get(&owner, volume.id, log, None).unwrap().entries, history);
+        assert_eq!(reopened.bloblog_checkpoint(&owner, volume.id, log).unwrap(), Some(cursor));
+        let rows = reopened.bloblog_uploads(|_, _, _| true, 2).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.intent.append).collect::<Vec<_>>(),
+            [first.append, second.append]
+        );
+        assert_eq!(bloblog::decode(&rows[0].bytes).unwrap()[0].data, data[0]);
+        reopened.record_bloblog_result(&rows[0], None).unwrap();
+        reopened.record_bloblog_result(&rows[0], None).unwrap();
+        assert!(
+            reopened.bloblog_confirmed(volume.id, log, first.append, seq).unwrap()
+                && !reopened.bloblog_confirmed(volume.id, log, second.append, next).unwrap()
+        );
+        assert_eq!(reopened.enqueue_bloblog(first, &data).unwrap().1, 0);
+        assert_eq!(
+            reopened.bloblog_uploads(|_, _, _| true, 2).unwrap()[0].intent.append,
+            second.append
+        );
+        use crate::store::bloblog_outbox::Refusal;
+        reopened.record_bloblog_result(&rows[1], Some(Refusal::AccessDenied)).unwrap();
+        drop(reopened);
+        let reopened = LocalStore::open(dir.path()).unwrap();
+        assert!(matches!(
+            reopened.bloblog_confirmed(volume.id, log, second.append, next),
+            Err(Error::AccessDenied(_))
+        ));
+        assert_eq!(reopened.bloblog_uploads(|_, _, _| true, 1).unwrap()[0].sequence, next);
+        reopened.record_bloblog_result(&rows[1], None).unwrap();
+        assert!(matches!(
+            reopened.bloblog_confirmed(volume.id, log, second.append, next),
+            Err(Error::AccessDenied(_))
+        ));
+        assert_eq!(reopened.enqueue_bloblog(second.clone(), &data).unwrap().1, 0);
+        let conflicting = Append { append: Id::generate().unwrap(), ..second };
+        reopened.enqueue_bloblog(conflicting.clone(), &data).unwrap();
+        let row = reopened.bloblog_uploads(|_, _, _| true, 1).unwrap().pop().unwrap();
+        let recovery = format!(
+            "bloblog-conflict/{}/{}/{}/{}",
+            owner.account, volume.id, log, conflicting.append
+        );
+        let mut tx = reopened.metadata.begin_write(1).unwrap();
+        tx.put(recovery.as_bytes(), b"prior recovery bytes").unwrap();
+        tx.commit().unwrap();
+        assert!(reopened.record_bloblog_result(&row, Some(Refusal::Conflict)).is_err());
+        assert_eq!(reopened.bloblog_uploads(|_, _, _| true, 1).unwrap()[0].bytes, row.bytes);
+        let mut tx = reopened.metadata.begin_write(1).unwrap();
+        assert_eq!(tx.get(recovery.as_bytes()).unwrap().unwrap().as_ref(), b"prior recovery bytes");
+        assert!(tx.del(recovery.as_bytes()).unwrap());
+        tx.commit().unwrap();
+
+        reopened.record_bloblog_result(&row, Some(Refusal::Conflict)).unwrap();
+        drop(reopened);
+
+        let reopened = LocalStore::open(dir.path()).unwrap();
+        reopened.record_bloblog_result(&row, None).unwrap();
+        let read = reopened.metadata.begin_read().unwrap();
+        assert_eq!(
+            read.get(recovery.as_bytes()).unwrap().expect("missing conflicting bytes").as_ref(),
+            row.bytes.as_slice(),
+        );
+        assert!(matches!(
+            reopened.enqueue_bloblog(conflicting, &data),
+            Err(Error::AlreadyExists(_))
+        ));
+        assert!(reopened.bloblog_uploads(|_, _, _| true, 1).unwrap().is_empty());
     }
 
     #[test]

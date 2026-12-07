@@ -19,16 +19,12 @@ pub mod bloblog;
 pub mod data;
 pub mod kv;
 
-pub mod schema;
-
 pub mod environment;
 
 pub mod files;
 
 pub mod pending;
 pub mod session;
-
-pub mod authenticated;
 
 pub(crate) mod invocation;
 

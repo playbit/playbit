@@ -1,11 +1,12 @@
 //! Cut-fenced Finder columns and one selected entry, refreshed by committed changes.
 use super::*;
-use crate::store::object_contract::{Acl, EntryAcl, Grant, Permission, Principal, Schema, Subject};
+use crate::store::object_contract::{Acl, EntryAcl, Grant, Permission, Principal, Subject};
 use crate::store::volume_index::{DatabaseProtocol, EntryDetails, EntryKind, EntryPage};
 use crate::store::{EntryId, Id, Volume};
 use playbit_api::ui::{ButtonStyle, CheckState, ThemeColor as Role};
 mod columns;
 mod creation;
+mod docdb;
 mod drafts;
 mod entry_menu;
 mod failure;
@@ -20,15 +21,13 @@ mod panes;
 mod payload_size;
 mod permissions;
 mod preview;
-mod records;
-mod schema;
+mod read;
 mod scrolling;
-mod values;
 mod volume_invitation;
 pub(super) use failure::Failure;
 pub(super) use files::format_byte_size;
 pub(super) use navigation::ListNavigation;
-pub(super) use records::settle_record_publication;
+pub(super) use panes::upper_height;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +49,7 @@ impl gpui::EventEmitter<Notice> for Browser {}
 
 pub struct Browser {
     pub volume: Volume,
+    pub(super) trash: Option<super::application_browser::trash::Column>,
     pub(super) interaction_revision: u64,
     pub(super) volume_invitation: Option<super::volume_invitations::Review>,
     pub(super) owner_name: Option<String>,
@@ -58,19 +58,18 @@ pub struct Browser {
     permission_refresh: failure::PermissionRefresh,
     payload_size: payload_size::PayloadSize,
     volume_permissions_admission: Option<u64>,
-    available_volumes: Vec<Volume>,
     shared_volume_owners: BTreeMap<Id, Id>,
     finder_volume: bool,
     signed_in_account: Option<Id>,
     signed_in_name: Option<String>,
     permission_names: permissions::Names,
-    open_target: Option<values::Target>,
     send: RequestSender,
     catalog: namespace::Catalog,
     preview: preview::Preview,
+    docdb: docdb::Inspector,
+    pub(super) docdb_app: Option<crate::package::AppIdentity>,
     selected: Option<EntryId>,
     database_open: bool,
-    creating_entry: Option<creation::PendingCreate>,
     creating_name: Option<String>,
     creating_parent: Option<EntryId>,
     renaming: Option<creation::Rename>,
@@ -99,21 +98,12 @@ pub struct Browser {
     announced_hint: String,
     draft_focus: Option<Id>,
     alerted_error: String,
-    records: records::Records,
-    retired_records: Option<records::Retired>,
     kv: key_value::KeyValues,
-    schema_name: Entity<text_editor::TextEditor>,
-    field_name: Entity<text_editor::TextEditor>,
-    field_kind: crate::store::object_contract::ValueType,
-    field_repeated: bool,
     overview: bool,
-    schema_offset: usize,
     permission_offset: usize,
     adding_grant: bool,
     editing_grant: Option<Subject>,
     grant_service: bool,
-    adding_type: bool,
-    adding_field: bool,
     files: files::Files,
     history: history::History,
     scrolling: scrolling::Scrolling,
@@ -145,13 +135,12 @@ impl Browser {
             owner_name: None,
             invitation_link_focus: cx.focus_handle().tab_stop(true),
             finder_volume: volume.personal,
-            available_volumes: vec![volume.clone()],
             shared_volume_owners: BTreeMap::new(),
             signed_in_account: None,
             signed_in_name: None,
             permission_names: Default::default(),
-            open_target: None,
             volume,
+            trash: None,
             volume_details: None,
             payload_size: Default::default(),
             volume_permissions_admission: None,
@@ -159,9 +148,10 @@ impl Browser {
             send,
             catalog: namespace::Catalog::default(),
             preview: preview::Preview::new(cx),
+            docdb: docdb::Inspector::new(cx),
+            docdb_app: None,
             selected: None,
             database_open: false,
-            creating_entry: None,
             creating_name: None,
             creating_parent: None,
             renaming: None,
@@ -202,33 +192,12 @@ impl Browser {
             announced_hint: String::new(),
             draft_focus: None,
             alerted_error: String::new(),
-            records: Default::default(),
-            retired_records: None,
             kv: key_value::KeyValues::new(cx),
-            schema_name: cx.new(|cx| {
-                text_editor::TextEditor::new("", cx)
-                    .literal()
-                    .placeholder("New type name")
-                    .bound_edits(255)
-                    .on_change(changed.clone())
-            }),
-            field_name: cx.new(|cx| {
-                text_editor::TextEditor::new("", cx)
-                    .literal()
-                    .placeholder("New field name")
-                    .bound_edits(255)
-                    .on_change(changed)
-            }),
-            field_kind: crate::store::object_contract::ValueType::Text,
-            field_repeated: false,
             overview: true,
-            schema_offset: 0,
             permission_offset: 0,
             adding_grant: false,
             editing_grant: None,
             grant_service: false,
-            adding_type: false,
-            adding_field: false,
             files: Default::default(),
             history: Default::default(),
             scrolling: scrolling::Scrolling::new(cx),
@@ -279,7 +248,6 @@ impl Browser {
             });
         }
         self.refresh_history();
-        self.refresh_picker();
     }
 
     fn submit(&mut self, request: Request) -> bool {
@@ -296,7 +264,6 @@ impl Browser {
             return;
         }
         if self.selected == Some(entry)
-            && self.records.type_id.is_none()
             && !self
                 .catalog_entry(entry)
                 .is_some_and(|row| row.kind == crate::store::EntryType::Directory)
@@ -311,10 +278,10 @@ impl Browser {
             return;
         }
         self.clear_blob_preview(cx);
+        self.clear_docdb(cx);
         self.database_open = false;
         self.show_entry_details = false;
         self.hint.clear();
-        self.open_target = None;
         self.name.update(cx, |editor, cx| editor.clear(cx));
         if self.selected != Some(entry) {
             self.did_interact();
@@ -334,18 +301,14 @@ impl Browser {
         self.permission_draft_id = None;
         self.draft_open = None;
         self.changed_during_edit = false;
-        self.records = Default::default();
         self.kv = key_value::KeyValues::new(cx);
         self.reset_history();
         self.retained_permissions = None;
         self.permissions_pending = None;
         self.permissions_admission = None;
         self.overview = true;
-        self.schema_offset = 0;
         self.permission_offset = 0;
         self.close_grant_editor(cx);
-        self.adding_type = false;
-        self.adding_field = false;
         self.submit(Request::EntryDetails {
             session: self.request_session(),
             volume: self.volume.id,
@@ -366,10 +329,6 @@ impl Browser {
             return false;
         }
         self.kv_is_loading()
-            || (self.database_address().is_some()
-                && self.records.type_id.is_some()
-                && (self.records.page.is_none()
-                    || (self.records.selected.is_some() && self.records.object.is_none())))
     }
 
     fn start_detail_loading(&mut self, cx: &mut Context<Self>) {
@@ -416,7 +375,7 @@ impl Browser {
     }
 
     pub(in crate::desktop) fn has_pending_entry_operation(&self) -> bool {
-        self.creating_entry.is_some() || self.files.busy() || self.renaming.is_some()
+        self.creating_name.is_some() || self.files.busy() || self.renaming.is_some()
     }
 
     pub(in crate::desktop) fn show_volume(&mut self, cx: &mut Context<Self>) -> bool {
@@ -438,7 +397,7 @@ impl Browser {
     }
 
     fn clear_entry_view(&mut self, cx: &mut Context<Self>) {
-        if self.retired_kv_draft_pending() || self.retired_record_draft_pending() {
+        if self.retired_kv_draft_pending() {
             self.overview = true;
             cx.notify();
             return;
@@ -446,6 +405,7 @@ impl Browser {
         self.scrolling.reveal_entry = None;
         self.catalog_navigation_changed();
         self.clear_blob_preview(cx);
+        self.clear_docdb(cx);
         self.selected = None;
         self.permission_refresh.entry = false;
         self.dirty = false;
@@ -460,10 +420,8 @@ impl Browser {
         self.cancel_detail_loading();
         self.details = None;
         self.database_open = false;
-        self.open_target = None;
         self.show_entry_details = false;
         self.overview = true;
-        self.records = Default::default();
         self.kv = key_value::KeyValues::new(cx);
         self.reset_history();
         self.retained_permissions = None;
@@ -478,23 +436,15 @@ impl Browser {
     fn has_entry_draft(&self, cx: &App) -> bool {
         self.dirty
             || self.adding_grant
-            || self.retired_record_draft_pending()
-            || self.records.drafts.values().any(|draft| draft.editor.read(cx).is_composing())
-            || self
-                .records
-                .values
-                .as_ref()
-                .is_some_and(|values| values.input.read(cx).is_composing())
             || self.permissions_pending.is_some()
             || self.renaming.is_some()
-            || self.has_record_draft()
             || self.has_kv_draft()
             || self.kv_is_composing(cx)
     }
 
     #[cfg(test)]
     pub(super) fn has_unsaved_changes(&self, cx: &App) -> bool {
-        self.has_entry_draft(cx) || self.creating_entry.is_some() || self.files.busy()
+        self.has_entry_draft(cx) || self.creating_name.is_some() || self.files.busy()
     }
 
     pub(super) fn open_database(&mut self, entry: EntryId, cx: &mut Context<Self>) {
@@ -506,7 +456,6 @@ impl Browser {
     }
 
     pub fn receive(&mut self, reply: Reply, cx: &mut Context<Self>) {
-        let picker_received = self.receive_picker(&reply, cx);
         self.receive_entry_action(&reply, cx);
         match reply {
             Reply::VolumeDetails { details } if details.volume.id == self.volume.id => {
@@ -542,14 +491,13 @@ impl Browser {
                 self.volume_permissions_saved(cx);
             }
             Reply::VolumeEntry { volume, entry } if volume == self.volume.id => {
-                let created =
-                    self.creating_entry.as_ref().is_some_and(|pending| pending.matches(&entry))
-                        && self.creating_name.as_deref() == Some(entry.info.name.as_str())
-                        && entry.info.namespace.parent == self.creating_parent;
+                let created = matches!(entry.info.kind, EntryKind::KvDb {})
+                    && entry.info.protocol == Some(DatabaseProtocol::Kvdb)
+                    && self.creating_name.as_deref() == Some(entry.info.name.as_str())
+                    && entry.info.namespace.parent == self.creating_parent;
                 if !created {
                     return;
                 }
-                self.creating_entry = None;
                 self.creating_name = None;
                 self.finish_created_entry(entry, cx);
             }
@@ -562,7 +510,7 @@ impl Browser {
                 if volume == self.volume.id && Some(details.entry.id) == self.selected =>
             {
                 let refreshed = std::mem::take(&mut self.permission_refresh.entry);
-                if !self.receive_details(details, cx) && !picker_received && !refreshed {
+                if !self.receive_details(details, cx) && !refreshed {
                     return;
                 }
             }
@@ -595,11 +543,7 @@ impl Browser {
                 }
             }
             reply => {
-                let Some(reply) = self.receive_history(reply) else {
-                    cx.notify();
-                    return;
-                };
-                if !self.receive_record(reply, cx) && !picker_received {
+                if self.receive_history(reply).is_some() {
                     return;
                 }
             }
@@ -649,6 +593,7 @@ impl Browser {
     fn receive_details(&mut self, details: EntryDetails, cx: &mut Context<Self>) -> bool {
         if details.entry.deleted || !details.readable || self.entry_is_hidden(details.entry.id) {
             self.clear_blob_preview(cx);
+            self.clear_docdb(cx);
         }
         let Some(mut details) = self.project_deleted_details(details, cx) else { return true };
         // Availability observations belong to the selected preview. Advancing
@@ -658,10 +603,7 @@ impl Browser {
             self.database_open = false;
             if details.entry.deleted
                 || !details.readable
-                || !matches!(
-                    details.entry.info.kind,
-                    EntryKind::KvDb {} | EntryKind::ObjectDb { .. }
-                )
+                || !matches!(details.entry.info.kind, EntryKind::KvDb {})
             {
                 self.error = "The reference does not identify an accessible database.".into();
                 self.details = None;
@@ -673,7 +615,6 @@ impl Browser {
         if self.details.is_none() && matches!(details.entry.info.kind, EntryKind::KvDb {}) {
             self.overview = false;
         }
-        let opening = self.open_target.is_some();
         if self.dirty {
             self.changed_during_edit |= self.details.as_ref().is_some_and(|previous| {
                 previous.permissions != details.permissions
@@ -698,9 +639,7 @@ impl Browser {
             self.reset_history();
         }
         let history_changed = self.refresh_history();
-        self.update_record_selection(cx);
         let kv_changed = self.update_kv_selection(cx);
-        self.finish_open_target(cx);
         self.restore_permission_draft(cx);
         self.finish_local_draft_open(cx);
         if self.details.as_ref().is_some_and(|details| details.entry.deleted)
@@ -710,7 +649,7 @@ impl Browser {
             return true;
         }
         let preview_changed = self.refresh_blob_preview(availability, cx);
-        changed || opening || history_changed || kv_changed || preview_changed
+        changed || history_changed || kv_changed || preview_changed
     }
 
     fn deleted_name_discard(
@@ -870,8 +809,6 @@ impl Render for Browser {
             .or({
                 if self.changed_during_edit {
                     Some("Permissions changed on another device. Review before saving.")
-                } else if self.records.changed_during_edit {
-                    Some("This record changed on another device. Review your draft before saving.")
                 } else {
                     None
                 }
@@ -893,22 +830,6 @@ impl Render for Browser {
                         self.draft_focus = None;
                     } else if let Some(control) = self.controls.get("save-permissions").cloned() {
                         control.update(cx, |control, cx| control.focus_without_ring(window, cx));
-                        self.draft_focus = None;
-                    }
-                }
-                Some(crate::store::browser_drafts::BrowserDraftTarget::Record { .. }) => {
-                    let editor =
-                        self.records.values.as_ref().map(|values| values.input.clone()).or_else(
-                            || {
-                                self.records
-                                    .drafts
-                                    .values()
-                                    .find(|draft| draft.dirty)
-                                    .map(|draft| draft.editor.clone())
-                            },
-                        );
-                    if let Some(editor) = editor {
-                        editor.update(cx, |editor, cx| editor.focus_from_tab(window, cx));
                         self.draft_focus = None;
                     }
                 }

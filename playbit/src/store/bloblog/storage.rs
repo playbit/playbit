@@ -8,6 +8,16 @@ pub(super) fn entry_key(entry: &Entry) -> String {
 fn pending_key(entry: &Entry) -> String {
     format!("p/{}/{}", entry.log, entry.id)
 }
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(test, feature = "native-runtime", feature = "wasm-runtime")
+))]
+fn captured_nonce_key(nonce: Id) -> [u8; 32] {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(b"incognito-nonce/");
+    key[16..].copy_from_slice(nonce.as_bytes());
+    key
+}
 fn cursor(db: &Db<impl Storage>, volume: Id, log: EntryId, clock: u64, id: Id) -> Cursor {
     Cursor(format!(
         "1/{volume}/{log}/{}/{clock}/{id}",
@@ -46,6 +56,102 @@ pub struct Log<'a, S: Storage> {
     pub now: u64,
 }
 impl<S: Storage> Log<'_, S> {
+    /// AP keeps append receipts. A local committed entry retains the scoped nonce
+    /// for its position and its payload-bound entry ID. Index these on the
+    /// detached copy before the guest can see it, including data from older clients.
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(test, all(not(target_os = "ios"), feature = "process"))
+    ))]
+    pub(crate) fn index_captured_appends(
+        &self,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let read = self.database.begin_read()?;
+        let prefix = format!("e/{}/", self.entry);
+        let mut rows = read.iter_from(prefix.as_bytes());
+        loop {
+            checkpoint()?;
+            let mut write = self.database.begin_write(self.now)?;
+            let mut count = 0;
+            for row in rows.by_ref().take(64) {
+                let (key, bytes) = row?;
+                if !key.starts_with(prefix.as_bytes()) {
+                    break;
+                }
+                count += 1;
+                let key = std::str::from_utf8(&key)
+                    .map_err(|_| Error::corrupt("invalid captured bloblog entry key"))?;
+                let entry = self.open(key, &bytes)?;
+                if entry.clock != 1 || read.get(pending_key(&entry).as_bytes())?.is_some() {
+                    continue;
+                }
+                let key = captured_nonce_key(entry.nonce);
+                let ambiguous =
+                    write.local_get(&key)?.is_some_and(|id| id.as_ref() != entry.id.as_bytes());
+                // A legacy log may contain an ambiguous nonce. Preserve the log
+                // and refuse that identity if a caller later tries to use it.
+                write
+                    .local_indexes()
+                    .put(&key, if ambiguous { &[] } else { entry.id.as_bytes() })?;
+            }
+            write.commit()?;
+            if count < 64 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Compare all possible positions so shortening, extending or reordering
+    /// an already captured batch cannot turn it into a new append.
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(feature = "native-runtime", feature = "wasm-runtime")
+    ))]
+    pub(crate) fn check_captured_append(
+        &self,
+        tx: &kvdb::WriteTxn<'_, S>,
+        account: Id,
+        append_id: Id,
+        entries: &[Entry],
+    ) -> Result<()> {
+        let mut matched = 0;
+        let mut complete = false;
+        let mut nonces =
+            append_nonces(account, self.volume, self.entry, append_id).enumerate().peekable();
+        while let Some((i, nonce)) = nonces.next() {
+            let Some(id) = tx.local_get(&captured_nonce_key(nonce))? else { continue };
+            if id.is_empty() {
+                return Err(Error::Unavailable("captured bloblog append has an ambiguous nonce"));
+            }
+            let Some(entry) = entries.get(i) else {
+                return Err(Error::AlreadyExists("append identity with a different payload"));
+            };
+            if id.as_ref() != entry.id.as_bytes() {
+                return Err(Error::AlreadyExists("append identity with a different payload"));
+            }
+            let successor = tx.local_get(&super::receipts::successor_key(entry.id))?;
+            if let Some(successor) = successor {
+                if !successor.is_empty() && successor.len() != 16 {
+                    return Err(Error::corrupt("invalid AP bloblog successor evidence"));
+                }
+                let end =
+                    nonces.peek().is_none_or(|(_, next)| successor.as_ref() != next.as_bytes());
+                if end != (i + 1 == entries.len()) {
+                    return Err(Error::AlreadyExists("append identity with a different payload"));
+                }
+                complete |= end;
+            }
+            matched += 1;
+        }
+        if matched != 0 && (matched != entries.len() || !(complete || matched == MAX_BLOBS)) {
+            return Err(Error::Unavailable(
+                "captured bloblog append has no verified batch boundary",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate_cursor(&self, after: &Cursor) -> Result<()> {
         cursor_position(self.database, self.volume, self.entry, Some(after))?;
         Ok(())
@@ -55,7 +161,11 @@ impl<S: Storage> Log<'_, S> {
     pub fn apply_page(&self, page: &Page) -> Result<()> {
         self.validate_cursor(&page.cursor)?;
         self.apply(&page.entries, false)?;
-        let encoded = crate::store::catalog::encode(&page.cursor)?;
+        self.save_cursor(&page.cursor)
+    }
+
+    pub(crate) fn save_cursor(&self, cursor: &Cursor) -> Result<()> {
+        let encoded = crate::store::catalog::encode(cursor)?;
         if self.database.begin_read()?.get(b"remote-cursor")?.as_deref() == Some(encoded.as_slice())
         {
             return Ok(());
@@ -267,6 +377,15 @@ impl<S: Storage> Log<'_, S> {
         Ok((cursor(self.database, self.volume, log, before, Id::from_bytes([255; 16])), entries))
     }
     pub fn apply(&self, entries: &[Entry], pending: bool) -> Result<bool> {
+        self.apply_with(entries, pending, |_| Ok(false))
+    }
+
+    pub(super) fn apply_with(
+        &self,
+        entries: &[Entry],
+        pending: bool,
+        evidence: impl FnOnce(&mut kvdb::WriteTxn<'_, S>) -> Result<bool>,
+    ) -> Result<bool> {
         encode(entries)?;
         let sealed = entries.iter().map(|e| self.seal(e)).collect::<Result<Vec<_>>>()?;
         let mut tx = self.database.begin_write(self.now)?;
@@ -291,7 +410,8 @@ impl<S: Storage> Log<'_, S> {
             }
             changed = true;
         }
-        if changed {
+        let evidence_changed = evidence(&mut tx)?;
+        if changed || evidence_changed {
             tx.commit()?;
         }
         Ok(changed)

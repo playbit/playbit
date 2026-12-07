@@ -8,6 +8,7 @@ pub enum Error {
     Store(kvdb::Error),
     NotFound(&'static str),
     AlreadyExists(&'static str),
+    Unavailable(&'static str),
     AccessDenied(&'static str),
     Unsupported(&'static str),
     ParticipantRevoked {
@@ -38,6 +39,7 @@ impl fmt::Display for Error {
             Error::Store(error) => write!(f, "store error: {error}"),
             Error::NotFound(kind) => write!(f, "{kind} not found"),
             Error::AlreadyExists(kind) => write!(f, "{kind} already exists"),
+            Error::Unavailable(reason) => f.write_str(reason),
             Error::AccessDenied(right) => write!(f, "access denied: {right}"),
             Error::Unsupported(message) => write!(f, "unsupported: {message}"),
             Error::ParticipantRevoked { .. } => {
@@ -56,10 +58,19 @@ impl fmt::Display for Error {
 }
 
 impl Error {
+    #[cfg(any(feature = "local-store", feature = "desktop-ui"))]
+    pub(crate) const STALE_WORLD_LINK: &'static str =
+        "This session’s link is out of date. Start a new session to share this World.";
+    #[cfg(any(feature = "local-store", feature = "desktop-ui"))]
+    pub(crate) const PENDING_WORLD_LINK: &'static str =
+        "Wait for this session to finish syncing before copying its link.";
     #[cfg(feature = "local-store")]
     pub(crate) const PRIVATE_FILE_OWNER_READ: &'static str = "private file owner lacks entry Read";
     #[cfg(feature = "connected-engine")]
     pub(crate) const OWNER_CAPTURE_CHANGED: &'static str = "owner volume changed during capture";
+    #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
+    pub(crate) const WORLD_RECOVERY_REQUIRED: &'static str =
+        "publisher World requires credential recovery";
     #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
     pub(crate) const PENDING_BACKING: &'static str = "accepted backing is pending";
 

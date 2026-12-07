@@ -208,12 +208,11 @@ impl BlobTransport {
                     if !store.volume(volume)?.share_key_with_service
                         && store.has_direct_volume_grant(volume)?
                     {
-                        let mut body = crate::engine::peer::pull_file(
-                            runtime,
+                        let mut body = runtime.block_on(crate::engine::peer::pull_file(
                             self.current_connection()?.as_ref(),
                             &store,
                             version,
-                        )?;
+                        ))?;
                         store.receive_peer_blob_version(&access, version, &mut body)?;
                         store.verify_blob_version(&access, version)?
                     } else {
@@ -249,15 +248,28 @@ impl BlobTransport {
         credit: TransferCredit,
     ) -> Result<VerifiedBlob> {
         let scope = shared_scope(&store, session.as_deref(), version.address.volume)?;
+        let build = build_scope(&store, &access, scope)?;
         let request = ServiceRequest::DownloadBlob {
             operation_id: Id::generate()?.to_string(),
             session_id: scope.map(str::to_owned),
-            build_id: build_scope(&store, &access, scope)?,
+            build_id: build.clone(),
             version: version.clone(),
         };
         let connection = self.current_connection()?;
         let mut received = None;
         let downloaded = tokio::time::timeout(TRANSFER_TIMEOUT, async {
+            // An account replica can deliver a session before this connection
+            // has opened its exact build. Admit the scope on the same transport
+            // that will fetch the missing file. Cached reads need no AP request.
+            if let (Some(session), Some(build)) = (scope, build) {
+                let admission = ServiceRequest::OpenSession {
+                    operation_id: Id::generate()?.to_string(),
+                    session_id: session.to_owned(),
+                    build_id: build,
+                    proof: store.session_proof(session, store.account().id)?,
+                };
+                wire::request(&connection, &admission).await?;
+            }
             let mut stream = wire::begin(&connection, &request).await?;
             stream.finish()?;
             accepted(

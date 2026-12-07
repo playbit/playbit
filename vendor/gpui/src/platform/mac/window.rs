@@ -33,7 +33,7 @@ use cocoa::{
     },
 };
 
-use core_graphics::display::{CGDirectDisplayID, CGPoint, CGRect};
+use core_graphics::display::{CGDirectDisplayID, CGPoint, CGRect, kCGNullDirectDisplayID};
 use ctor::ctor;
 use futures::channel::oneshot;
 use objc::{
@@ -619,7 +619,12 @@ impl MacWindowState {
                 }
             }
         }
-        let display_id = unsafe { display_id_for_screen(self.native_window.screen()) };
+        let Some(display_id) = (unsafe { display_id_for_screen(self.native_window.screen()) })
+        else {
+            // Keep frame_needed set. windowDidChangeScreen retries when AppKit attaches a screen.
+            self.stop_display_link();
+            return;
+        };
         if let Some(link) = self.display_link.as_mut() {
             if link.set_display(display_id).log_err().is_some() {
                 link.start().log_err();
@@ -646,9 +651,8 @@ impl MacWindowState {
 
     fn is_maximized(&self) -> bool {
         unsafe {
-            let bounds = self.bounds();
-            let screen_size = self.native_window.screen().visibleFrame().into();
-            bounds.size == screen_size
+            let screen = self.native_window.screen();
+            screen != nil && self.bounds().size == screen.visibleFrame().into()
         }
     }
 
@@ -810,10 +814,8 @@ impl MacWindow {
             let count: u64 = cocoa::foundation::NSArray::count(screens);
             for i in 0..count {
                 let screen = cocoa::foundation::NSArray::objectAtIndex(screens, i);
-                let frame = NSScreen::frame(screen);
-                let display_id = display_id_for_screen(screen);
-                if display_id == display.0 {
-                    screen_frame = Some(frame);
+                if display_id_for_screen(screen) == Some(display.0) {
+                    screen_frame = Some(NSScreen::frame(screen));
                     target_screen = screen;
                 }
             }
@@ -1295,18 +1297,7 @@ impl PlatformWindow for MacWindow {
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         unsafe {
             let screen = self.0.lock().native_window.screen();
-            if screen.is_null() {
-                return None;
-            }
-            let device_description: id = msg_send![screen, deviceDescription];
-            let screen_number: id = NSDictionary::valueForKey_(
-                device_description,
-                NSString::alloc(nil).init_str("NSScreenNumber"),
-            );
-
-            let screen_number: u32 = msg_send![screen_number, unsignedIntValue];
-
-            Some(Rc::new(MacDisplay(screen_number)))
+            Some(Rc::new(MacDisplay(display_id_for_screen(screen)?)))
         }
     }
 
@@ -2787,14 +2778,24 @@ where
     }
 }
 
-unsafe fn display_id_for_screen(screen: id) -> CGDirectDisplayID {
+unsafe fn display_id_for_screen(screen: id) -> Option<CGDirectDisplayID> {
     unsafe {
+        if screen == nil {
+            return None;
+        }
         let device_description = NSScreen::deviceDescription(screen);
-        let screen_number_key: id = NSString::alloc(nil).init_str("NSScreenNumber");
-        let screen_number = device_description.objectForKey_(screen_number_key);
-        let screen_number: NSUInteger = msg_send![screen_number, unsignedIntegerValue];
-        screen_number as CGDirectDisplayID
+        let screen_number = device_description.objectForKey_(ns_string("NSScreenNumber"));
+        if screen_number == nil {
+            return None;
+        }
+        let display_id: CGDirectDisplayID = msg_send![screen_number, unsignedIntValue];
+        (display_id != kCGNullDirectDisplayID).then_some(display_id)
     }
+}
+
+#[test]
+fn playbit_detached_window_has_no_display_id() {
+    assert_eq!(unsafe { display_id_for_screen(nil) }, None);
 }
 
 extern "C" fn blurred_view_init_with_frame(this: &Object, _: Sel, frame: NSRect) -> id {

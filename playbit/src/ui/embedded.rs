@@ -386,7 +386,7 @@ impl EmbeddedOwner {
         } else if engine.services.store.is_local_session(session)? {
             None
         } else {
-            Some(engine.invitation(session)?)
+            engine.services.store.retained_invitation(session, engine.channel())?
         };
         Ok(Reply::Frame(Frame {
             instance,
@@ -396,7 +396,7 @@ impl EmbeddedOwner {
             logs: self.apps.logs(instance)?.to_vec(),
             invitation,
             availability: engine.availability_cache.clone(),
-            update: engine.updates.get(session).cloned(),
+            update: engine.updates.get(session).map(|update| update.status().clone()),
         }))
     }
     fn draining(&self, engine: &Engine) -> bool {

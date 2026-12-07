@@ -40,6 +40,7 @@ export interface RuntimeMethods {
     retry_update: { args: undefined; result: Record<string, never> };
     close: { args: undefined; result: { closed: true } };
     reconnect: { args: undefined; result: Record<string, never> };
+    recovery_fences: { args: { account: string; secret: Uint8Array<ArrayBuffer> }; result: string[] };
     watch_recovery: { args: { account: string }; result: Record<string, never> };
     account_changed: { args: undefined; result: Record<string, never> };
     select_personal: { args: RuntimeSelectPersonalArgs; result: RuntimePersonalResult };

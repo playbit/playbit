@@ -81,7 +81,7 @@ impl LocalStore {
                 snapshot.authorize_namespace(
                     policy.volume(),
                     policy.default_permissions(),
-                    self.data_actor(access, policy.volume())?,
+                    self.entry_actor(access, policy.volume(), entry, Permission::Read)?,
                     entry,
                     Permission::Read,
                 )?;
@@ -153,7 +153,7 @@ impl LocalStore {
                     snapshot.authorize(
                         policy.volume(),
                         policy.default_permissions(),
-                        self.data_actor(access, policy.volume())?,
+                        self.entry_actor(access, policy.volume(), entry, Permission::Read)?,
                         entry,
                         Permission::Read,
                     )?;
@@ -192,7 +192,7 @@ impl LocalStore {
             snapshot.authorize_namespace(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), entry, Permission::Read)?,
                 entry,
                 Permission::Read,
             )?;
@@ -201,7 +201,7 @@ impl LocalStore {
         snapshot.authorize(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), entry, Permission::Read)?,
             entry,
             Permission::Read,
         )?;
@@ -210,7 +210,7 @@ impl LocalStore {
             // lazy body delivery. Content Read was checked above.
             return Ok(snapshot.blob_version(EntryAddress { volume, entry }, None)?.len_bytes);
         }
-        if !snapshot.backing_ready(entry)? || snapshot.schema_pending(entry)? {
+        if !snapshot.backing_ready(entry)? {
             return Err(Error::NotFound("entry content is pending"));
         }
         let database = self.entry_backing(volume, entry, false)?;
@@ -274,7 +274,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = LocalStore::open(directory.path()).unwrap();
         let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-            "../../../../guests/todo/playbit-volumes.json"
+            "../../../../guests/scorekeeper/playbit-volumes.json"
         ))
         .unwrap()
         .for_role(crate::package::AutomaticVolumeRole::Session);
@@ -311,10 +311,10 @@ mod tests {
                 })
                 .sum::<u64>()
         };
-        let objects = declaration.databases[0].id;
-        assert_eq!(size(Some(objects)), stored(objects));
+        let scores = declaration.databases[0].id;
+        assert_eq!(size(Some(scores)), stored(scores));
         assert_eq!(size(Some(log.id)), stored(log.id));
-        let total = 14 + stored(objects) + stored(log.id);
+        let total = 14 + stored(scores) + stored(log.id);
         assert_eq!(size(None), total);
         store.remove_entry(&access, volume.id, twin.id).unwrap();
         assert_eq!(size(None), total - 3);

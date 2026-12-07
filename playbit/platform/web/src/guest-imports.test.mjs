@@ -38,11 +38,7 @@ for (const deadline of [false, true]) test(`deadline scalar slots are checked be
 test("async data entries preserve full handle bits and reject noncanonical slots before callbacks", () => {
     const module = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
     const calls = [];
-    const names = ["pb_object_read_begin", "pb_object_read_take", "pb_object_edit_begin",
-        "pb_object_edit_take", "pb_object_query_begin", "pb_object_query_take",
-        "pb_schema_read_begin", "pb_schema_read_take", "pb_schema_establish_begin", "pb_schema_establish_take",
-        "pb_object_field_read_authenticated_begin", "pb_object_field_read_authenticated_take",
-        "pb_entry_resolve_begin", "pb_entry_resolve_take"];
+    const names = ["pb_entry_resolve_begin", "pb_entry_resolve_take"];
     const operations = Object.fromEntries(names.map(name => [name, (...args) => {
         calls.push([name, args]);
         return 0;
@@ -50,18 +46,6 @@ test("async data entries preserve full handle bits and reject noncanonical slots
     const imports = bindOperations(module, operations);
     const handle = 0x79abcdef_fedcba98n;
     const cases = [
-        [0x130, [128n, 256n, 384n, 4n, 0n, 0n], [128, 256, 384, 4]],
-        [0x131, [handle, 256n, 0n, 0n, 0n, 0n], [0x79abcdefn, 0xfedcba98, 256]],
-        [0x132, [128n, 256n, 384n, 4n, 40n, 0n], [128, 256, 384, 4, 40]],
-        [0x133, [handle, 0n, 0n, 0n, 0n, 0n], [0x79abcdefn, 0xfedcba98]],
-        [0x134, [128n, 256n, 0n, 0n, 0n, 0n], [128, 256]],
-        [0x135, [handle, 256n, 0n, 0n, 0n, 0n], [0x79abcdefn, 0xfedcba98, 256]],
-        [0x102, [128n, 0n, 0n, 0n, 0n, 0n], [128]],
-        [0x103, [handle, 256n, 0n, 0n, 0n, 0n], [0x79abcdefn, 0xfedcba98, 256]],
-        [0x104, [128n, 256n, 4n, 48n, 0n, 0n], [128, 256, 4, 48]],
-        [0x105, [handle, 0n, 0n, 0n, 0n, 0n], [0x79abcdefn, 0xfedcba98]],
-        [0x136, [128n, 256n, 384n, 0n, 0n, 0n], [128, 256, 384]],
-        [0x137, [handle, 512n, 0n, 0n, 0n, 0n], [0x79abcdefn, 0xfedcba98, 512]],
         [0x106, [handle, 128n, 2n, 0n, 0n, 0n], [0x79abcdefn, 0xfedcba98, 128, 2]],
         [0x107, [handle, 256n, 0n, 0n, 0n, 0n], [0x79abcdefn, 0xfedcba98, 256]],
     ];

@@ -1,8 +1,8 @@
 //! The engine's profile writer owns bounded, non-replicating editor recovery.
 use super::*;
 use crate::store::browser_drafts::{
-    BrowserDraft, BrowserDraftBody, BrowserDraftOperation, BrowserDraftResult, BrowserDraftSummary,
-    MAX_ACCOUNT_BYTES, MAX_DRAFTS, MAX_RECORD_BYTES,
+    BrowserDraft, BrowserDraftOperation, BrowserDraftResult, MAX_ACCOUNT_BYTES, MAX_DRAFTS,
+    MAX_RECORD_BYTES,
 };
 use kvdb::storage::ValueRead;
 
@@ -13,13 +13,34 @@ fn key(account: Id, id: Id) -> String {
     format!("{}{id}", prefix(account))
 }
 
-fn read(reader: &dyn ValueRead) -> Result<BrowserDraft> {
+#[derive(Default)]
+struct DraftQuota {
+    count: usize,
+    bytes: usize,
+}
+
+impl DraftQuota {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        if self.count >= MAX_DRAFTS || bytes > MAX_ACCOUNT_BYTES - self.bytes {
+            return Err(Error::LimitExceeded);
+        }
+        self.count += 1;
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+fn draft_bytes(reader: &dyn ValueRead) -> Result<Vec<u8>> {
     if reader.len() > MAX_RECORD_BYTES {
         return Err(Error::LimitExceeded);
     }
     let mut bytes = vec![0; reader.len()];
     reader.read_exact_at(0, &mut bytes)?;
-    let draft: BrowserDraft = record::decode(&bytes)?;
+    Ok(bytes)
+}
+
+fn decode(bytes: &[u8]) -> Result<BrowserDraft> {
+    let draft: BrowserDraft = record::decode(bytes)?;
     draft.validate()?;
     Ok(draft)
 }
@@ -31,7 +52,7 @@ fn read_for_update(
     let mut draft = None;
     tx.visit::<Error>(key, false, |stored_key, reader| {
         if stored_key == key {
-            draft = Some(read(reader)?);
+            draft = Some(decode(&draft_bytes(reader)?)?);
         }
         Ok(false)
     })?;
@@ -45,11 +66,6 @@ fn validate_target(old: &BrowserDraft, draft: &BrowserDraft) -> Result<()> {
         || std::mem::discriminant(&old.body) != std::mem::discriminant(&draft.body)
     {
         return Err(Error::InvalidInput("browser draft target cannot change"));
-    }
-    if let (BrowserDraftBody::Record(old), BrowserDraftBody::Record(new)) = (&old.body, &draft.body)
-        && (old.type_id != new.type_id || old.object != new.object)
-    {
-        return Err(Error::InvalidInput("record draft target cannot change"));
     }
     Ok(())
 }
@@ -65,13 +81,20 @@ impl LocalStore {
         }
         match operation {
             BrowserDraftOperation::List => {
-                Ok(BrowserDraftResult::List(self.list_browser_drafts(account)?))
+                let mut drafts = Vec::new();
+                self.visit_browser_drafts(account, |_, _, raw| {
+                    if let Some(raw) = raw {
+                        drafts.push(decode(raw)?.summary());
+                    }
+                    Ok(())
+                })?;
+                Ok(BrowserDraftResult::List(drafts))
             }
             BrowserDraftOperation::Get { id } => {
                 let tx = self.metadata.begin_read()?;
                 let draft = tx
                     .value_reader(key(account, id).as_bytes())?
-                    .map(|reader| read(&reader))
+                    .map(|reader| decode(&draft_bytes(&reader)?))
                     .transpose()?;
                 if draft.as_ref().is_some_and(|draft| draft.id != id) {
                     return Err(Error::corrupt("browser draft key mismatch"));
@@ -96,38 +119,49 @@ impl LocalStore {
         tx: &mut kvdb::WriteTxn<'_, RedbStorage>,
         volumes: &BTreeSet<Id>,
     ) -> Result<()> {
-        for draft in self.list_browser_drafts(self.account.id)? {
-            if volumes.contains(&draft.volume) {
-                tx.del(key(self.account.id, draft.id).as_bytes())?;
+        self.visit_browser_drafts(self.account.id, |id, volume, raw| {
+            if let Some(raw) = raw {
+                decode(raw)?;
             }
-        }
-        Ok(())
+            if volumes.contains(&volume) {
+                tx.del(key(self.account.id, id).as_bytes())?;
+            }
+            Ok(())
+        })
     }
 
-    fn list_browser_drafts(&self, account: Id) -> Result<Vec<BrowserDraftSummary>> {
+    fn visit_browser_drafts(
+        &self,
+        account: Id,
+        mut visit: impl FnMut(Id, Id, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
         let prefix = prefix(account);
         let tx = self.metadata.begin_read()?;
-        let mut summaries = Vec::with_capacity(MAX_DRAFTS);
-        let mut bytes = 0usize;
+        let mut active = DraftQuota::default();
+        let mut historical = DraftQuota::default();
         tx.visit::<Error>(prefix.as_bytes(), false, |stored_key, reader| {
             if !stored_key.starts_with(prefix.as_bytes()) {
                 return Ok(false);
             }
-            if summaries.len() == MAX_DRAFTS {
-                return Err(Error::LimitExceeded);
-            }
-            bytes = bytes
-                .checked_add(reader.len())
-                .filter(|bytes| *bytes <= MAX_ACCOUNT_BYTES)
-                .ok_or(Error::LimitExceeded)?;
-            let draft = read(reader)?;
-            if stored_key != key(account, draft.id).as_bytes() {
+            let raw = draft_bytes(reader)?;
+            let mode = record::Mode::Write;
+            let fields = record::View::record(&raw)?.fields(mode, &[1, 2, 3, 4, 5, 6])?;
+            let id = fields.required(1, mode)?;
+            if stored_key != key(account, id).as_bytes() {
                 return Err(Error::corrupt("browser draft key mismatch"));
             }
-            summaries.push(draft.summary());
+            // The retired editor could fill its account quota before upgrade.
+            // Keep its original rows bounded and available for volume erasure.
+            let volume = fields.required(3, mode)?;
+            if fields.get(6)?.variant()?.0 == 3 {
+                historical.charge(raw.len())?;
+                visit(id, volume, None)?;
+            } else {
+                active.charge(raw.len())?;
+                visit(id, volume, Some(&raw))?;
+            }
             Ok(true)
-        })?;
-        Ok(summaries)
+        })
     }
 
     fn upsert_browser_draft(
@@ -145,7 +179,6 @@ impl LocalStore {
             return Err(Error::LimitExceeded);
         }
         let draft_key = key(account, draft.id);
-        let prefix = prefix(account);
         let _profile = self.lock_profile()?;
         let mut tx = self.metadata.begin_write(now_unix_secs())?;
         if tx.has(app_removal::erased_local_volume(draft.volume).as_bytes())? {
@@ -170,30 +203,50 @@ impl LocalStore {
         if encoded.len() > MAX_RECORD_BYTES {
             return Err(Error::LimitExceeded);
         }
-        let mut count = 0usize;
-        let mut total = encoded.len();
+        self.check_draft_quota(&tx, draft.id, encoded.len())?;
+        tx.put(draft_key.as_bytes(), &encoded)?;
+        tx.commit()?;
+        Ok(BrowserDraftResult::Stored { id: draft.id, revision: draft.revision })
+    }
+
+    fn check_draft_quota(
+        &self,
+        tx: &kvdb::WriteTxn<'_, RedbStorage>,
+        draft_id: Id,
+        encoded_bytes: usize,
+    ) -> Result<()> {
+        let prefix = prefix(self.account.id);
+        let draft_key = format!("{prefix}{draft_id}");
+        // The usual save checks lengths alone. Only read the records when the
+        // combined size or count could include a separate historical quota.
+        let mut quota = DraftQuota::default();
+        quota.charge(encoded_bytes)?;
+        let mut fits = true;
         tx.visit::<Error>(prefix.as_bytes(), false, |stored_key, reader| {
             if !stored_key.starts_with(prefix.as_bytes()) {
                 return Ok(false);
             }
-            count += 1;
-            if count > MAX_DRAFTS || reader.len() > MAX_RECORD_BYTES {
+            if reader.len() > MAX_RECORD_BYTES {
                 return Err(Error::LimitExceeded);
             }
             if stored_key != draft_key.as_bytes() {
-                total = total
-                    .checked_add(reader.len())
-                    .filter(|total| *total <= MAX_ACCOUNT_BYTES)
-                    .ok_or(Error::LimitExceeded)?;
+                fits = quota.charge(reader.len()).is_ok();
             }
-            Ok(true)
+            Ok(fits)
         })?;
-        if old.is_none() && count == MAX_DRAFTS {
-            return Err(Error::LimitExceeded);
+        if !fits {
+            let mut active = DraftQuota::default();
+            active.charge(encoded_bytes)?;
+            self.visit_browser_drafts(self.account.id, |id, _, raw| {
+                if let Some(raw) = raw
+                    && id != draft_id
+                {
+                    active.charge(raw.len())?;
+                }
+                Ok(())
+            })?;
         }
-        tx.put(draft_key.as_bytes(), &encoded)?;
-        tx.commit()?;
-        Ok(BrowserDraftResult::Stored { id: draft.id, revision: draft.revision })
+        Ok(())
     }
 
     fn remove_browser_draft(
@@ -223,7 +276,6 @@ mod tests {
     use super::*;
     use crate::store::EntryId;
     use crate::store::browser_drafts::*;
-    use crate::store::object_contract::{Value, ValueType};
 
     fn draft(id: u8) -> BrowserDraft {
         BrowserDraft {
@@ -273,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_partial_input_modes_new_rows_and_record_values_survive_reopen_without_publication() {
+    fn binary_partial_input_modes_and_new_rows_survive_reopen_without_publication() {
         let directory = tempfile::tempdir().unwrap();
         let existing = draft(1);
         let mut creating = draft(2);
@@ -282,50 +334,12 @@ mod tests {
         value.original_key = None;
         value.key_text.clear();
         value.base = None;
-        let mut record_draft = draft(3);
-        record_draft.body = BrowserDraftBody::Record(RecordDraft {
-            type_id: Id::from_bytes([4; 16]),
-            object: Id::from_bytes([5; 16]),
-            fields: vec![RecordFieldDraft {
-                field: Id::from_bytes([6; 16]),
-                text: "unfinished scalar".into(),
-                base_values: Some(vec![Value::Text("x".repeat(MAX_FIELD_TEXT))]),
-            }],
-            values: vec![
-                RecordValuesDraft {
-                    field: Id::from_bytes([7; 16]),
-                    kind: ValueType::Bytes,
-                    repeated: true,
-                    base_values: None,
-                    values: Some(vec![Value::Bytes(vec![1, 2, 3])]),
-                    input: "ff0".into(),
-                    editing: Some(0),
-                    after: 0,
-                    input_dirty: true,
-                    dirty: true,
-                },
-                RecordValuesDraft {
-                    field: Id::from_bytes([8; 16]),
-                    kind: ValueType::Text,
-                    repeated: true,
-                    base_values: Some(vec![]),
-                    values: None,
-                    input: "second unfinished value".into(),
-                    editing: None,
-                    after: 0,
-                    input_dirty: true,
-                    dirty: true,
-                },
-            ],
-            active_values: Some(Id::from_bytes([8; 16])),
-            changed_during_edit: true,
-        });
         let account;
         {
             let store = LocalStore::open(directory.path()).unwrap();
             account = store.account.id;
             let pending = store.pending_change_count();
-            for draft in [existing.clone(), creating.clone(), record_draft.clone()] {
+            for draft in [existing.clone(), creating.clone()] {
                 put(&store, account, None, draft).unwrap();
             }
             assert_eq!(
@@ -335,7 +349,7 @@ mod tests {
             );
         }
         let store = LocalStore::open(directory.path()).unwrap();
-        for expected in [existing, creating, record_draft] {
+        for expected in [existing, creating] {
             assert_eq!(get(&store, account, expected.id), expected);
         }
         let BrowserDraftResult::List(summaries) =
@@ -343,7 +357,7 @@ mod tests {
         else {
             panic!("list")
         };
-        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].ancestors, vec![EntryId::from_bytes([44; 15]).unwrap()]);
     }
 
@@ -422,6 +436,73 @@ mod tests {
         );
         let tx = store.metadata.begin_read().unwrap();
         assert_eq!(tx.value_reader(stored_key.as_bytes()).unwrap().unwrap().len(), damaged.len());
+    }
+
+    #[test]
+    fn retained_editor_payloads_leave_the_full_quota_for_current_drafts() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(directory.path()).unwrap();
+        let account = store.account.id;
+        let size = MAX_ACCOUNT_BYTES / MAX_DRAFTS;
+        let mut original = Vec::new();
+        let mut tx = store.metadata.begin_write(now_unix_secs()).unwrap();
+        for index in 0..MAX_DRAFTS {
+            let draft = draft(100 + index as u8);
+            let mut raw = record::MAGIC.to_vec();
+            raw.push(record::STRUCT);
+            record::put(&mut raw, 1, &draft.id).unwrap();
+            record::put(&mut raw, 2, &draft.revision).unwrap();
+            record::put(&mut raw, 3, &draft.volume).unwrap();
+            record::put(&mut raw, 4, &draft.entry).unwrap();
+            record::put(&mut raw, 5, &draft.ancestors).unwrap();
+            let mut body = Vec::new();
+            record::variant(&mut body, 3);
+            // The retired body's payload is opaque. Include the two six-byte
+            // PBR field headers in the exact per-record size.
+            let mut payload = vec![index as u8; size - raw.len() - body.len() - 12];
+            payload[0] = record::BYTES;
+            record::put_raw(&mut body, 1, &payload).unwrap();
+            record::put_raw(&mut raw, 6, &body).unwrap();
+            assert_eq!(raw.len(), size);
+            let stored_key = key(account, draft.id);
+            tx.put(stored_key.as_bytes(), &raw).unwrap();
+            original.push((stored_key, raw));
+        }
+        tx.commit().unwrap();
+        for index in 0..MAX_DRAFTS {
+            let mut active = draft(index as u8 + 1);
+            if index == 0 {
+                active.body = BrowserDraftBody::Permissions(PermissionDraft {
+                    base_active: EntryAcl::Inherit,
+                    base_retained: None,
+                    active: EntryAcl::Inherit,
+                    retained: None,
+                    adding_grant: true,
+                    grant_input: "unsaved principal".into(),
+                    grant_target: None,
+                    grant_service: false,
+                });
+            }
+            put(&store, account, None, active.clone()).unwrap();
+            assert_eq!(get(&store, account, active.id), active);
+        }
+        assert!(matches!(put(&store, account, None, draft(90)), Err(Error::LimitExceeded)));
+        let mut latest = draft(2);
+        latest.revision = 2;
+        put(&store, account, Some(1), latest.clone()).unwrap();
+        drop(store);
+        let store = LocalStore::open(directory.path()).unwrap();
+        assert_eq!(get(&store, account, latest.id), latest);
+        let BrowserDraftResult::List(summaries) =
+            store.browser_drafts(account, BrowserDraftOperation::List).unwrap()
+        else {
+            panic!("list")
+        };
+        assert_eq!(summaries.len(), MAX_DRAFTS);
+        let tx = store.metadata.begin_read().unwrap();
+        for (stored_key, raw) in original {
+            assert_eq!(tx.get(stored_key.as_bytes()).unwrap().unwrap().as_ref(), raw.as_slice());
+        }
     }
 
     #[test]

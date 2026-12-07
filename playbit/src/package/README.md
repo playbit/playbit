@@ -66,11 +66,11 @@ cannot be disguised as descriptive data.
 `app/volumes.json` is a closed role map with keys `root`, `session`, `user`,
 `user-session`, `local`, and `local-session`. Source projects provide the same
 map in `playbit-volumes.json`. Each value uses the existing initialization schema
-(`permissions`, `databases`, `blobs`), with at most 64 KiB and 64 seed objects per
+(`permissions`, `databases`, `blobs`), with at most 64 KiB and 64 entries per
 role. Aggregate JSON limits also apply. Unknown roles, duplicate keys and unknown
 declaration properties fail. Package metadata uses the canonical JSON rules above.
 
-Missing roles declare no schemas or seed data. An omitted Root defaults to Public
+Missing roles declare no initial entries. An omitted Root defaults to Public
 Read only, with separate owner authority. An explicit publisher-controlled Root
 may customize its ACL. Every other role requires an empty declared grants list:
 the host supplies the scope's account/profile and session authority. The
@@ -78,8 +78,7 @@ package cannot select owners, identity, locality, service consent or other reade
 Forbidden grants reject the complete declaration before initialization.
 
 Resolving or listing declarations does not materialize volumes. First authorized
-use applies seeds once; reopen and code updates retain data and can establish
-only compatible additive schemas. [Volume initialization](../../../docs/root-initialization.md)
+use creates the declared entries once. Later opens and code updates retain their data. [Volume initialization](../../../docs/root-initialization.md)
 describes the transactional seed machinery.
 
 ## Authenticated publisher

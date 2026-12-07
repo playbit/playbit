@@ -24,7 +24,7 @@ sh playbit/platform/web/build.sh debug
 
 # Use the same public source workflow as a developer. Each temporary source has
 # a real isolated development volume; no fabricated root IDs or retired CLI.
-for guest in todo micro-kart ui-gallery; do
+for guest in shared-note micro-kart ui-gallery; do
     python3 playbit/platform/ios/prepare-fixture.py "$guest" "target/debug/$guest.pbapp" \
         --kit target/debug/Playbit.app --profile debug
 done
@@ -34,7 +34,7 @@ cat <<EOF
 Debug build ready:
   App:     ./target/debug/Playbit.app
   Tools:   ./target/debug/Playbit.app/Contents/MacOS/{pb,playbit-mcp}
-  Apps:    ./target/debug/{todo,micro-kart,ui-gallery}.pbapp
+  Apps:    ./target/debug/{shared-note,micro-kart,ui-gallery}.pbapp
   Web:     ./target/web
 
 See docs/developing-apps.md for app development and docs/building.md for tests.

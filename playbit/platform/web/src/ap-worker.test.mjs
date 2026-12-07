@@ -135,6 +135,10 @@ if (isMainThread) {
         });
     });
 } else {
+    // Each fixture ends when its simulated SharedWorker goes away.
+    globalThis.BroadcastChannel = class extends BroadcastChannel { constructor(name) { super(name); this.unref(); } };
+    const { BloblogPublisher } = await import('./bloblog-upload.ts');
+    BloblogPublisher.prototype.wake = () => {};
     await cases[workerData].run();
     parentPort.close();
 }

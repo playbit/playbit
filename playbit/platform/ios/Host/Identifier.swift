@@ -9,6 +9,14 @@ enum Identifier {
         for (index, letter) in alphabet.enumerated() { values[Int(letter)] = Int16(index) }
         return values
     }()
+    // Session invitation codes encode a 128-bit integer padded to 22 base58 digits.
+    // Equal-width strings use the alphabet's ASCII order for the overflow check.
+    private static let maximumSessionCode = encode([UInt8](repeating: .max, count: 16))
+    static func validSessionCode(_ text: String) -> Bool {
+        let code = text.utf8
+        return code.count == 22 && code.allSatisfy { $0 < 128 && digits[Int($0)] >= 0 }
+            && !maximumSessionCode.utf8.lexicographicallyPrecedes(code)
+    }
     static func encode(_ bytes: [UInt8]) -> String {
         precondition(!bytes.isEmpty && bytes.count <= 32)
         var digits: [Int] = []

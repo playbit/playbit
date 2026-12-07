@@ -7,7 +7,22 @@ publish = false
 
 [features]
 # Dev dependencies enable this; ordinary workspace builds need no Wasm fixtures.
-wasm = []
+wasm = ["playbit-api"]
+
+[[example]]
+name = "world_list"
+path = "list/world.rs"
+crate-type = ["cdylib"]
+required-features = ["playbit-api"]
+
+[[example]]
+name = "session_list"
+path = "list/session.rs"
+crate-type = ["cdylib"]
+required-features = ["playbit-api"]
+
+[dependencies]
+playbit-api = { path = "../../playbit-api", features = ["guest"], optional = true }
 
 [lints]
 workspace = true

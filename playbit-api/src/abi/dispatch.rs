@@ -48,15 +48,7 @@ pub const fn layout(opcode: Opcode) -> Layout {
         BloblogAppendBegin => (6, 0b100110, 0b000001, true),
         BloblogReadBegin => (4, 0b000110, 0b000001, true),
         BloblogAppendTake | BloblogReadTake => (4, 0b001010, 0b000001, true),
-        ObjectCreateBegin | ObjectEditBegin => (5, 0b000111, 0, false),
-        ObjectReadBegin => (4, 0b000111, 0, false),
-        ObjectCreatePoll | ObjectReadTake | ObjectQueryTake | SchemaReadTake | EntryResolveTake => {
-            (2, 0b000010, 0b000001, true)
-        }
-        SchemaReadBegin => (1, 0b000001, 0, false),
-        ObjectEditTake | SchemaEstablishTake => (1, 0, 0b000001, true),
-        SchemaEstablishBegin => (4, 0b000011, 0, false),
-        ObjectQueryBegin => (2, 0b000011, 0, false),
+        EntryResolveTake => (2, 0b000010, 0b000001, true),
         EntryResolveBegin => (3, 0b000010, 0b000001, true),
         FileCopyBegin => (2, 0b000011, 0b000000, false),
         FileCopyPoll => (2, 0b000010, 0b000001, true),
@@ -74,8 +66,6 @@ pub const fn layout(opcode: Opcode) -> Layout {
         FileListClose | OperationDispose | FileDispose => (1, 0, 0b000001, true),
         AvailableVolumes => (1, 0b000001, 0b000000, false),
         VolumesObserve => (1, 0, 1, false),
-        ObjectFieldReadAuthenticatedBegin => (3, 0b000111, 0, false),
-        ObjectFieldReadAuthenticatedTake => (2, 0b000010, 0b000001, true),
         HostPlatform => (0, 0b000000, 0b000000, false),
         TraceRecord => (4, 0b000001, 0b001100, false),
         ClockRead => (0, 0, 0, false),

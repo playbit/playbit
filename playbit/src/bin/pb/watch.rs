@@ -75,16 +75,16 @@ enum FileState {
 }
 
 fn file_state(path: &Path, remaining: &mut u64) -> Result<Option<FileState>> {
+    let inspection_error =
+        |error| format!("cannot inspect watched file {}: {error}", path.display());
     let file = match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some(FileState::Missing));
         }
-        Err(error) => {
-            return Err(format!("cannot inspect watched file {}: {error}", path.display()).into());
-        }
+        Err(error) => return Err(inspection_error(error).into()),
     };
-    let metadata = file.metadata()?;
+    let metadata = file.metadata().map_err(inspection_error)?;
     if metadata.is_dir() {
         return Ok(Some(FileState::Directory));
     }
@@ -96,7 +96,7 @@ fn file_state(path: &Path, remaining: &mut u64) -> Result<Option<FileState>> {
     let mut input = file.take(*remaining + 1);
     let mut buffer = [0; 65536];
     loop {
-        let size = input.read(&mut buffer)?;
+        let size = input.read(&mut buffer).map_err(inspection_error)?;
         if size == 0 {
             return Ok(Some(FileState::Contents(hash.finalize())));
         }
@@ -133,14 +133,14 @@ impl SourceState {
     }
 }
 
-pub(super) struct Change {
-    pub source: bool,
-    pub scheduling_us: u128,
+pub(super) enum Change {
+    Files { source: bool, scheduling_us: u128 },
+    OwnerReady,
+    SourceFailed(String),
 }
 
 pub(super) struct SourceWatch {
-    _watcher: notify::RecommendedWatcher,
-    _lease: Lease,
+    subscription: Option<(notify::RecommendedWatcher, Lease)>,
     pending: Arc<Pending>,
     source_state: SourceState,
     artifact: PathBuf,
@@ -268,8 +268,7 @@ impl SourceWatch {
             watcher.watch(&watch_target, RecursiveMode::Recursive)?;
         }
         let watch = Self {
-            _watcher: watcher,
-            _lease: lease,
+            subscription: Some((watcher, lease)),
             pending,
             source_state: SourceState::default(),
             artifact: watch_artifact,
@@ -293,35 +292,54 @@ impl SourceWatch {
         Ok(())
     }
 
+    #[cfg(feature = "desktop")]
+    pub fn watch_owner(&self, owner: &std::os::unix::net::UnixStream) -> Result<()> {
+        Ok(self.pending.wake.watch_owner(owner)?)
+    }
+
     pub fn next(&mut self) -> Result<Change> {
         loop {
             self.check_update()?;
             let work = self.pending.work.lock().expect("mutex is not poisoned").take();
-            let Some(Work { flags, received, paths }) = work else {
-                self.pending.wake.wait(None)?;
+            let Some(work) = work else {
+                if self.pending.wake.wait(None)? == Some(libc::EVFILT_READ) {
+                    return Ok(Change::OwnerReady);
+                }
                 continue;
             };
-            if flags & FAILED != 0 {
-                return Err("Source watching failed; the running app is retained. \
-                    Run pb run again to resume watching."
-                    .into());
+            if self.subscription.is_none() {
+                continue;
             }
-            let mut remaining = MAX_CHANGED_BYTES;
-            let source = flags & SOURCE != 0
-                && match paths {
-                    Some(paths) => self.source_state.changed(paths, &mut remaining)?,
-                    None => true,
-                };
-            let mut artifact = false;
-            if flags & ARTIFACT != 0 {
-                let state = file_state(&self.artifact, &mut remaining)?;
-                artifact = state.is_none() || state != self.artifact_state;
-                self.artifact_state = state;
-            }
-            if source || artifact {
-                return Ok(Change { source, scheduling_us: received.elapsed().as_micros() });
+            match self.inspect(work) {
+                Ok(Some(change)) => return Ok(change),
+                Ok(None) => continue,
+                Err(error) => {
+                    // The owner socket and installer wake stay registered independently.
+                    drop(self.subscription.take());
+                    return Ok(Change::SourceFailed(error.to_string()));
+                }
             }
         }
+    }
+
+    fn inspect(&mut self, work: Work) -> Result<Option<Change>> {
+        if work.flags & FAILED != 0 {
+            return Err("the filesystem notification service failed".into());
+        }
+        let mut remaining = MAX_CHANGED_BYTES;
+        let source = work.flags & SOURCE != 0
+            && match work.paths {
+                Some(paths) => self.source_state.changed(paths, &mut remaining)?,
+                None => true,
+            };
+        let mut artifact = false;
+        if work.flags & ARTIFACT != 0 {
+            let state = file_state(&self.artifact, &mut remaining)?;
+            artifact = state.is_none() || state != self.artifact_state;
+            self.artifact_state = state;
+        }
+        Ok((source || artifact)
+            .then(|| Change::Files { source, scheduling_us: work.received.elapsed().as_micros() }))
     }
 }
 
@@ -329,6 +347,35 @@ impl SourceWatch {
 #[allow(clippy::unwrap_used, reason = "Tests assert successful fixture operations.")]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn failed_source_subscription_still_observes_the_incognito_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().canonicalize().unwrap().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let former_directory = source.join("output");
+        std::fs::write(&former_directory, b"now a regular file").unwrap();
+        let path = former_directory.join("app.wasm");
+        for flags in [FAILED, SOURCE, ARTIFACT] {
+            let mut watch =
+                SourceWatch::start(&source, &path, &source, &dir.path().join("profile"), None)
+                    .unwrap();
+            let (owner, engine) = std::os::unix::net::UnixStream::pair().unwrap();
+            watch.watch_owner(&owner).unwrap();
+            watch.pending.signal(flags, Some(Paths::from([(path.clone(), false)])));
+            let Change::SourceFailed(reason) = watch.next().unwrap() else {
+                panic!("watching should stop when notifications or file inspection fail");
+            };
+            if flags != FAILED {
+                assert!(reason.contains(path.to_str().unwrap()), "{reason}");
+            }
+            // A queued callback from the failed subscription must not start another build.
+            watch.pending.signal(SOURCE, None);
+            drop(engine);
+            assert!(matches!(watch.next().unwrap(), Change::OwnerReady));
+        }
+    }
 
     #[test]
     fn duplicate_notifications_preserve_real_edits_and_atomic_saves() {

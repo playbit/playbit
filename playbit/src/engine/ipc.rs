@@ -14,6 +14,13 @@ use std::{
 /// Increment when local request/response semantics change incompatibly. This is
 /// independent of the AP protocol and stored data format; no version fallback.
 pub const LOCAL_PROTOCOL: u32 = codec::ABI;
+
+#[cfg(all(not(target_os = "ios"), feature = "process"))]
+#[repr(u8)]
+pub(super) enum AppendControl {
+    Drain = 1,
+}
+
 /// Includes the prefix; reserved independently of ordinary reply payloads.
 pub const CHANGE_REPLY_CREDIT: usize = 256;
 /// Includes the prefix and length field for the fixed change-wait request.
@@ -315,19 +322,34 @@ pub fn call_archive(profile: &Path, request: &Request) -> Result<Response> {
 /// Execute one request; a duplicated descriptor may cancel the wait. Never
 /// replay after sending, even if validation of the returned frame fails.
 pub fn call_stream_archive(stream: &mut UnixStream, request: &Request) -> Result<Response> {
+    call_stream_admitted(stream, request, |_| {})
+}
+
+pub(crate) fn call_stream_admitted(
+    stream: &mut UnixStream,
+    request: &Request,
+    admitted: impl FnOnce(&UnixStream),
+) -> Result<Response> {
     verify_peer(stream)?;
     // Preference saves drain during normal quit; a stalled local owner must not
     // retain that drain for the general long-running operation timeout.
     let preference = matches!(request, Request::UiZoom { .. } | Request::BrowserDrafts { .. });
     let receiving = matches!(request, Request::Syscall { call, .. }
-        if matches!(call.operation, crate::runtime::host::DataOperation::ChannelEvents { .. }));
+        if matches!(call.operation, crate::runtime::host::DataOperation::ChannelEvents { .. } | crate::runtime::host::DataOperation::BloblogAppend { .. }));
     stream.set_read_timeout(if receiving {
         None
     } else {
         Some(Duration::from_secs(if preference { 3 } else { 300 }))
     })?;
     stream.set_write_timeout(Some(Duration::from_secs(if preference { 3 } else { 30 })))?;
-    exchange_archive(stream, request)
+    let reply = exchange_archive(stream, request)?;
+    if matches!(request, Request::Syscall { call, .. } if call.operation.kind() == crate::runtime::host::DataKind::BloblogAppend)
+        && matches!(reply.archived(), ArchivedReply::Syscall(outcome) if outcome.status.to_native() == playbit_api::abi::syscall::Error::WouldBlock as i32)
+    {
+        admitted(stream);
+        return receive_reply(stream, request);
+    }
+    Ok(reply)
 }
 
 pub(super) fn exchange_archive(
@@ -342,6 +364,10 @@ pub(super) fn exchange_archive(
         let _timing = crate::trace::Span::new("ipc.request_write");
         codec::write(stream, &bytes)?;
     }
+    receive_reply(stream, request)
+}
+
+fn receive_reply(stream: &mut impl Read, request: &Request) -> Result<Response> {
     let bytes = {
         let _timing = crate::trace::Span::new("ipc.response_read");
         let limit = if matches!(request, Request::GetAccountDisplayNames { .. }) {

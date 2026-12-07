@@ -47,7 +47,7 @@ const webAccountClient = new ApClient(selectedChannel);
 const initialReset = await prepareWebAccount(webAccountClient);
 await holdWebAccount(message => reloadWebAccount(message, webTab));
 const parameters = new URLSearchParams(location.search);
-const app = parameters.get("app") === "note" ? "note" : parameters.get("app") === "kart" ? "kart" : "todo";
+const app = parameters.get("app") === "kart" ? "kart" : "note";
 const profile = parameters.get("profile") ?? `local-${app}`;
 let worker: Worker, recoveryListAccount: string | undefined;
 let apClient: ApClient, opened = false, joining = false, paused = false, invitation: ParsedInvitation, enrollment: Enrollment, attempt = 0;
@@ -68,6 +68,56 @@ const words = (...values: number[]): Uint8Array => {
     const bytes = new Uint8Array(values.length * 4), view = new DataView(bytes.buffer);
     values.forEach((value, index) => view.setUint32(index * 4, value, true)); return bytes;
 };
+async function replyWorkerAp(client: ApClient, target: Worker, request: NonNullable<RuntimeWorkerMessage['ap']>, handles: Set<number>, active: () => boolean): Promise<void> {
+    const { id, method, args } = request;
+    try {
+        // The worker names the AP method; dispatch is dynamic, so no static signature applies.
+        const methods = client as unknown as Record<string, ((...args: unknown[]) => Promise<unknown>) | undefined>;
+        if (!client || typeof methods[method] !== "function") throw new Error("Sign in to continue");
+        const result = await methods[method]!(...args);
+        const handle = method === "begin" || method === "beginChannel" ? result as number
+            : method === "subscribeReplica" ? (result as ApReplicaSubscription).handle : undefined;
+        if (!active()) {
+            if (handle !== undefined) await client.streamClose(handle);
+            return;
+        }
+        if (handle !== undefined) handles.add(handle);
+        if (method === "streamClose") handles.delete(args[0] as number);
+        if (method === 'streamRead' && result instanceof Uint8Array && result.buffer instanceof ArrayBuffer) {
+            target.postMessage({ apReply: { id, result } }, [result.buffer]);
+        } else target.postMessage({ apReply: { id, result } });
+    } catch (error) {
+        const cause = error as Error & { code?: string; serviceCode?: string };
+        target.postMessage({ apReply: { id, error: cause.message, code: cause.code, serviceCode: cause.serviceCode } });
+    }
+}
+
+// The recovery snapshot owns its scratch Wasm instance and AP streams. An open
+// guest and other tabs continue using their existing replicas during this pull.
+async function recoveredDeletions(account: string, secret: Uint8Array): Promise<string[]> {
+    const client = new ApClient(selectedChannel, account);
+    const reader = new Worker(workerURL('./runtime-worker.js', import.meta.url, selectedChannel), { type: "module" });
+    const handles = new Set<number>();
+    let active = true, timer: number | undefined;
+    try {
+        return await new Promise<string[]>((resolve, reject) => {
+            timer = window.setTimeout(() => reject(Error('Account recovery timed out')), 300000);
+            reader.onerror = event => reject(new Error(event.message));
+            reader.onmessage = ({ data }: MessageEvent<RuntimeWorkerMessage>) => {
+                if (data.ap) { void replyWorkerAp(client, reader, data.ap, handles, () => active); return; }
+                if (data.engineFailure || data.error) reject(new Error(data.engineFailure ?? data.error));
+                else if (data.id === 1) {
+                    if (Array.isArray(data.result)) resolve(data.result);
+                    else reject(Error('Invalid account recovery result'));
+                }
+            };
+            reader.postMessage({ id: 1, method: 'recovery_fences', args: { account, secret } });
+        });
+    } finally {
+        clearTimeout(timer); active = false; reader.terminate();
+        client.close();
+    }
+}
 function createWorker() {
     replicationState = undefined; recoveryListAccount = undefined;
     worker = new Worker(workerURL('./runtime-worker.js', import.meta.url, selectedChannel), { type: "module" });
@@ -88,27 +138,7 @@ function createWorker() {
         }
         if (engineFailure) return;
         if (data.ap) {
-            const { id, method, args } = data.ap;
-            try {
-                // The worker names the AP method; dispatch is dynamic, so no static signature applies.
-                const methods = apClient as unknown as Record<string, ((...args: unknown[]) => Promise<unknown>) | undefined>;
-                if (!apClient || typeof methods[method] !== "function") throw new Error("Sign in to continue");
-                const result = await methods[method]!(...args);
-                const handle = method === "begin" || method === "beginChannel" ? result as number
-                    : method === "subscribeReplica" ? (result as ApReplicaSubscription).handle : undefined;
-                if (current !== worker) {
-                    if (handle !== undefined) await apClient.streamClose(handle);
-                    return;
-                }
-                if (handle !== undefined) streams.add(handle);
-                if (method === "streamClose") streams.delete(args[0] as number);
-                if (method === 'streamRead' && result instanceof Uint8Array && result.buffer instanceof ArrayBuffer) {
-                    current.postMessage({ apReply: { id, result } }, [result.buffer]);
-                } else current.postMessage({ apReply: { id, result } });
-            } catch (error) {
-                const cause = error as Error & { code?: string; serviceCode?: string };
-                current.postMessage({ apReply: { id, error: cause.message, code: cause.code, serviceCode: cause.serviceCode } });
-            }
+            await replyWorkerAp(apClient, current, data.ap, streams, () => current === worker);
             return;
         }
         if (data.replication) {
@@ -931,7 +961,7 @@ async function showRecovery(known?: RecoveryStatus): Promise<void> {
     form.onsubmit = async event => {
         event.preventDefault(); submit.disabled = true; error.textContent = "";
         try {
-            await recoveryClient.recover(secret.value); canJoin = true;
+            await recoveryClient.recover(secret.value, recoveredDeletions); canJoin = true;
             if (opened) { recoveryAction(); status("Private credentials recovered"); }
             else if (invitation) showJoin(); else await showRecoveredApps();
         }
@@ -1012,7 +1042,8 @@ function showEmail(): void {
     const privacy = textElement("a", "Privacy policy");
     privacy.href = "https://playbit.app/help/privacy"; privacy.target = "_blank"; privacy.rel = "noopener";
     disclosure.append(privacy);
-    form.append(label, keyLabel, textElement("p", "Leave the account key blank to get a code by email."), disclosure, submit);
+    form.append(label, keyLabel, textElement("p", "Leave the account key blank to get a code by email."),
+        textElement("p", "Starting a new sign-in clears any previous Playbit account and unsynced edits saved in this browser."), disclosure, submit);
     form.onsubmit = async event => {
         event.preventDefault(); submit.disabled = true; error.textContent = "";
         status(accountKey.value.trim() ? "Signing in…" : "Sending code…");
@@ -1066,7 +1097,23 @@ async function useWeb(): Promise<boolean | undefined> {
             error.textContent = `${(failure as Error).message}. ${next}`;
             return;
         }
-        showEmail();
+        if ((failure as { code?: string }).code === 'authentication-required') {
+            const saved = await apClient?.status().catch(() => undefined);
+            if (saved) {
+                if (saved.account) {
+                    status("Your saved sign-in has expired");
+                    error.textContent = "";
+                    onboarding.replaceChildren(textElement("p", "A new sign-in clears this browser’s saved account data, including unsynced edits."),
+                        storageResetAction("Clear local account data and sign in", true));
+                } else {
+                    showEmail();
+                }
+                return false;
+            }
+        }
+        status("Couldn’t connect to Playbit");
+        error.textContent = (failure as Error).message;
+        onboarding.replaceChildren(action("Try again", useWeb));
         return false;
     }
     if (enrollment) {
@@ -1280,7 +1327,7 @@ async function start(): Promise<RuntimeOpenResult | undefined> {
             if (accountKey) {
                 status("Signing in…");
                 enrollment = await apClient.signInWithKey(email, accountKey) as Enrollment;
-                await new RecoveryClient(apClient, enrollment.account).recover(accountKey);
+                await new RecoveryClient(apClient, enrollment.account).recover(accountKey, recoveredDeletions);
                 await afterAuthentication();
             } else { await apClient.requestCode({ email }); showCode(email); }
         }

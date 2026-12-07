@@ -160,7 +160,7 @@ impl Frame {
     pub(super) fn decode(plain: &[u8]) -> Result<Decoded> {
         let frame = Self::parse(plain)?;
         let expected_authority = match frame.kind.as_str() {
-            "display_name" | "app_visibility" | "volume_visibility" => Some(false),
+            "display_name" | "app_visibility" | "volume_visibility" | "volume_trash" => Some(false),
             "volume" | "volume_deleted" | "invitation" | "personal_volumes" | "hosted_volume"
             | "hosted_invitation" => Some(true),
             _ => None,
@@ -239,6 +239,7 @@ impl Frame {
                 Record::DisplayName { .. }
                     | Record::AppVisibility { .. }
                     | Record::VolumeVisibility { .. }
+                    | Record::VolumeTrash { .. }
             ),
             required_read: requirements.clone(),
             required_write: requirements,

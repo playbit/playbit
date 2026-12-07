@@ -14,6 +14,7 @@ struct Failure {
     database: Option<DatabaseId>,
     volume_label: Option<String>,
     database_label: Option<String>,
+    catalog_sessions: Vec<(String, Id)>,
     cause: Cause,
 }
 
@@ -50,19 +51,63 @@ pub(crate) fn sync_failure_parts(message: &str) -> Option<(&str, &str)> {
 
 /// Apply textual service classifications to the original reason, never to a user-supplied label.
 pub(super) fn reason<'a>(error: &'a (dyn Error + 'static)) -> &'a (dyn Error + 'static) {
-    let error = error.downcast_ref::<Pending>().map_or(error, |pending| pending.0.as_ref());
+    let error = error.downcast_ref::<Pending>().map_or(error, Pending::reason);
     error.downcast_ref::<Failure>().map_or(error, |failure| failure.cause.as_ref())
 }
 
 pub(super) fn volume_id(error: &(dyn Error + 'static)) -> Option<Id> {
-    let error = error.downcast_ref::<Pending>().map_or(error, |pending| pending.0.as_ref());
+    let error = error.downcast_ref::<Pending>().map_or(error, Pending::reason);
     error.downcast_ref::<Failure>().map(|failure| failure.key.volume)
+}
+
+/// Bootstrap store callbacks preserve AP failures as text. Match the exact
+/// reserved-index scope and reason, never a formatted diagnostic or a volume name.
+pub(super) fn denied_catalog(error: &(dyn Error + 'static)) -> Option<Id> {
+    let failure = error.downcast_ref::<Failure>()?;
+    if failure.database != Some(DatabaseId::Index) {
+        return None;
+    }
+    match failure.cause.downcast_ref::<crate::store::Error>()? {
+        crate::store::Error::AccessDenied("volume permission") => Some(failure.key.volume),
+        crate::store::Error::System(message) if message == "access denied: volume permission" => {
+            Some(failure.key.volume)
+        }
+        _ => None,
+    }
+}
+
+fn catalog_denial(volume: Id, name: Option<&str>) -> Failure {
+    Failure {
+        key: volume.into(),
+        database: Some(DatabaseId::Index),
+        database_label: None,
+        volume_label: name.map(|name| label(volume, name)),
+        catalog_sessions: Vec::new(),
+        cause: crate::store::Error::AccessDenied("volume permission").into(),
+    }
+}
+
+pub(super) fn session_catalog_denial(store: &LocalStore, denied: Vec<(String, Id)>) -> Cause {
+    let volume = denied.first().expect("a catalog denial identifies a failed session").1;
+    let name = store.volume(volume).ok().map(|volume| volume.name);
+    Box::new(Failure { catalog_sessions: denied, ..catalog_denial(volume, name.as_deref()) })
+}
+
+pub(in crate::engine) fn denied_catalog_sessions<'a>(
+    error: &'a (dyn Error + 'static),
+) -> &'a [(String, Id)] {
+    error.downcast_ref::<Failure>().map_or(&[], |failure| failure.catalog_sessions.as_slice())
+}
+
+#[cfg(feature = "app-host")]
+pub(in crate::engine) fn catalog_denial_message(volume: Id, name: Option<&str>) -> String {
+    catalog_denial(volume, name).to_string()
 }
 
 /// Only an entry capture in this exact volume can defer World at room launch.
 #[cfg(feature = "app-host")]
 pub(super) fn missing_entry_backing(volume: Id, error: &(dyn Error + 'static)) -> bool {
-    let error = error.downcast_ref::<Pending>().map_or(error, |pending| pending.0.as_ref());
+    let error = error.downcast_ref::<Pending>().map_or(error, Pending::reason);
     error.downcast_ref::<Failure>().is_some_and(|failure| {
         failure.key == volume.into()
             && matches!(failure.database, Some(DatabaseId::Entry(_)))
@@ -135,7 +180,14 @@ fn scoped(key: PublishKey, database: Option<DatabaseId>, cause: Cause) -> Cause 
     if cause.is::<Failure>() || cause.is::<Pending>() || cause.is::<super::CanceledOperation>() {
         return cause;
     }
-    Box::new(Failure { key, database, cause, volume_label: None, database_label: None })
+    Box::new(Failure {
+        key,
+        database,
+        cause,
+        volume_label: None,
+        database_label: None,
+        catalog_sessions: Vec::new(),
+    })
 }
 
 /// Fence/receive tasks have an exact key but no caller's local name-read authority.

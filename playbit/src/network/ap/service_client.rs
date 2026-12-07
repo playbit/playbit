@@ -85,6 +85,10 @@ pub(crate) async fn request_response(
     // includes timing, the service envelope, app identity or page cursor, and JSON punctuation.
     const OVERHEAD: usize = super::timing::MAX_ENCODED_BYTES + 1024;
     let limit = match request {
+        // One current encrypted account envelope in unpadded base64url.
+        ServiceRequest::CompareAccountRecord { .. } => {
+            crate::store::account::MAX_ENVELOPE_BYTES.div_ceil(3) * 4 + OVERHEAD
+        }
         ServiceRequest::GetApp { .. } | ServiceRequest::SetAppBuildNotes { .. } => {
             MAX_APP_NOTES_BYTES + OVERHEAD
         }
@@ -270,18 +274,7 @@ async fn publish_payload(
         };
         send_data(&mut publication.stream, delta).await?;
         publication.stream.finish()?;
-        let response = {
-            let _timing = crate::trace::Interval::new("ap.response_wait");
-            // A receipt/error is bounded control data, not another delta. The
-            // enclosing deadline covers this read; reject size from the header.
-            let frame = publication.stream.receive_with_body_limit(4096).await?;
-            service::response(frame, request.operation_id())?
-        };
-        let ack: crate::network::ap::replication::PublicationAck = serde_json::from_value(
-            response.data.ok_or("missing durable publication acknowledgment")?,
-        )?;
-        ack.validate()?;
-        publication.complete = true;
+        let ack = publication.acknowledgment(request.operation_id()).await?;
         Ok(ack)
     })
     .await;
@@ -296,6 +289,78 @@ struct PublicationStream {
     stream: ApStream,
     complete: bool,
 }
+impl PublicationStream {
+    async fn acknowledgment(
+        &mut self,
+        operation_id: &str,
+    ) -> Result<crate::network::ap::replication::PublicationAck> {
+        let _timing = crate::trace::Interval::new("ap.response_wait");
+        let frame = self.stream.receive_with_body_limit(4096).await?;
+        let response = service::response(frame, operation_id)?;
+        let ack: crate::network::ap::replication::PublicationAck = serde_json::from_value(
+            response.data.ok_or("missing durable publication acknowledgment")?,
+        )?;
+        ack.validate()?;
+        self.complete = true;
+        Ok(ack)
+    }
+}
+
+/// AP cannot decode or commit the data frame until its final byte arrives.
+#[cfg(all(
+    feature = "connected-engine",
+    any(feature = "native-runtime", feature = "wasm-runtime")
+))]
+pub(crate) struct BloblogUpload {
+    publication: PublicationStream,
+    last: u8,
+}
+
+#[cfg(all(
+    feature = "connected-engine",
+    any(feature = "native-runtime", feature = "wasm-runtime")
+))]
+impl BloblogUpload {
+    pub(crate) async fn commit(
+        mut self,
+        operation_id: &str,
+    ) -> Result<crate::network::ap::replication::PublicationAck> {
+        let timeout = self.publication.stream.response_timeout();
+        tokio::time::timeout(timeout, async {
+            self.publication.stream.write_frame_bytes(&[self.last]).await?;
+            self.publication.stream.finish()?;
+            self.publication.acknowledgment(operation_id).await
+        })
+        .await?
+    }
+}
+
+#[cfg(all(
+    feature = "connected-engine",
+    any(feature = "native-runtime", feature = "wasm-runtime")
+))]
+pub(crate) async fn stage_bloblog(
+    connection: &ApConnection,
+    request: &ServiceRequest,
+    bytes: &[u8],
+) -> Result<BloblogUpload> {
+    if !matches!(request, ServiceRequest::PublishBloblog { .. })
+        || !(4..=crate::store::bloblog::MAX_BYTES).contains(&bytes.len())
+    {
+        return Err("invalid bloblog publication".into());
+    }
+    tokio::time::timeout(connection.response_timeout(), async {
+        let mut publication =
+            PublicationStream { stream: begin(connection, request).await?, complete: false };
+        let _transfer = crate::trace::Interval::new("ap.transfer_send");
+        let frame = Frame::new(frame_type::DIRECT, 0, [], SERVICE_DESTINATION, bytes)?.encode()?;
+        let (&last, prefix) = frame.split_last().expect("a frame contains its length prefix");
+        publication.stream.write_frame_bytes(prefix).await?;
+        Ok(BloblogUpload { publication, last })
+    })
+    .await?
+}
+
 impl Drop for PublicationStream {
     fn drop(&mut self) {
         if !self.complete {

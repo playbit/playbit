@@ -133,11 +133,24 @@ fn lookup_follows_navigation_and_uses_the_local_name_when_it_arrives(
         browser.permissions_panel(&second, true, cx);
         assert!(requests.try_recv().is_err());
         browser.set_permission_names_online(false, cx);
+        browser.permissions_panel(&second, true, cx);
+        assert_eq!(browser.permission_human_label(source.owner), "Owner Alice");
+        assert!(requests.try_recv().is_err());
         browser.set_permission_names_online(true, cx);
         browser.permissions_panel(&second, true, cx);
-        assert!(matches!(requests.try_recv().unwrap(), Message::Request(QueuedRequest {
-            request: Request::GetAccountDisplayNames { account_ids, .. }, ..
-        }) if account_ids == [current]));
+        let Message::Request(refresh) = requests.try_recv().unwrap() else {
+            panic!("reconnect name lookup");
+        };
+        assert!(matches!(refresh.request,
+            Request::GetAccountDisplayNames { account_ids, .. } if account_ids == [source.owner, current]));
+        browser.receive_permission_names(
+            refresh.credit.unwrap().admission(),
+            Some(vec![AccountDisplayName { account_id: source.owner, display_name: "Renamed Alice".into() }]),
+            cx,
+        );
+        browser.permissions_panel(&second, true, cx);
+        assert_eq!(browser.permission_human_label(source.owner), "Renamed Alice");
+        assert!(requests.try_recv().is_err());
         let known = Arc::new(BTreeMap::from([(current, "Session name".into())]));
         browser.set_permission_participant_names(&known, cx);
         assert_eq!(browser.permission_human_label(current), "Session name");
@@ -645,6 +658,7 @@ fn participants_picker_restores_shared_defaults_and_entry_overrides(cx: &mut gpu
                     },
                     created_clock: 1,
                     name_clock: 1,
+                    trash_since_ms: None,
                 },
             },
             cx,
@@ -734,6 +748,7 @@ fn volume_acl_drafts_use_shared_rows_and_correlated_save_baselines(cx: &mut gpui
         browser.set_account(volume.owner, Some("Alice"));
         browser.receive(Reply::VolumeDetails { details: crate::store::VolumeDetails {
             volume, permissions: configured(2), created_clock: 1, name_clock: 1,
+            trash_since_ms: None,
         }}, cx);
         browser.permissions = EntryAcl::Replace(configured(3));
         browser.update_permission_dirty();
@@ -863,6 +878,7 @@ fn volume_acl_drafts_use_shared_rows_and_correlated_save_baselines(cx: &mut gpui
                     permissions: configured(5),
                     created_clock: 1,
                     name_clock: 1,
+                    trash_since_ms: None,
                 },
             },
             cx,
@@ -875,6 +891,7 @@ fn volume_acl_drafts_use_shared_rows_and_correlated_save_baselines(cx: &mut gpui
                     permissions: configured(5),
                     created_clock: 1,
                     name_clock: 1,
+                    trash_since_ms: None,
                 },
             },
             cx,

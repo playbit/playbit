@@ -5,6 +5,7 @@ use crate::network::ap::{ApConnection, operation::ServiceRequest, service_client
 use crate::store::{
     Access, EntryId, Id, LocalStore, Session,
     bloblog::{self, ReplicaPage},
+    object_contract::Permission,
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -89,7 +90,7 @@ pub(crate) async fn catch_up_log(
             return Err("bloblog catch-up did not advance".into());
         }
         let more = page.more;
-        cursor = Some(page.cursor.clone());
+        let after = cursor.replace(page.cursor.clone());
         let permit = slots.clone().acquire_owned().await?;
         let store = store.clone();
         let access = access.clone();
@@ -97,7 +98,7 @@ pub(crate) async fn catch_up_log(
 
         changed |= tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            receive_page(&store, &access, volume, log, &page, &completion)
+            receive_page(&store, &access, volume, log, after.as_ref(), &page, &completion)
         })
         .await??;
         if !more {
@@ -113,9 +114,10 @@ pub(crate) fn receive_entries(
     volume: Id,
     log: EntryId,
     entries: &[bloblog::Entry],
+    receipt: bloblog::ApReceipt<'_>,
     completion: &Wake,
 ) -> crate::store::Result<bool> {
-    let result = store.bloblog_receive(access, volume, log, entries);
+    let result = store.bloblog_receive_ap(access, volume, log, entries, receipt);
     // An error can follow a committed backing update but failed readiness bookkeeping.
     if !matches!(result, Ok(false)) {
         completion.notify();
@@ -128,10 +130,13 @@ fn receive_page(
     access: &Access,
     volume: Id,
     log: EntryId,
+    after: Option<&bloblog::Cursor>,
     page: &bloblog::Page,
     completion: &Wake,
 ) -> crate::store::Result<bool> {
-    let data_changed = receive_entries(store, access, volume, log, &page.entries, completion)?;
+    let receipt = bloblog::ApReceipt::Page { after, cursor: &page.cursor, more: page.more };
+    let data_changed =
+        receive_entries(store, access, volume, log, &page.entries, receipt, completion)?;
     if store.bloblog_set_checkpoint_changed(access, volume, log, &page.cursor)? {
         // The admitted blocking owner outlives a canceled async waiter. Wake
         // after commit, before any later network page or aggregate can wait.
@@ -206,11 +211,13 @@ pub(crate) async fn catch_up(
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
 pub(crate) struct CallBoundary {
     pub connection: Option<Arc<ApConnection>>,
-    pub deadline: tokio::time::Instant,
+    pub lease: Arc<Lease>,
 }
 
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
-type LogLocks = std::collections::BTreeMap<(Id, [u8; 15]), std::sync::Weak<tokio::sync::Mutex<()>>>;
+mod order;
+#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+mod outbox;
 
 #[derive(Default)]
 pub(crate) struct Calls {
@@ -218,13 +225,19 @@ pub(crate) struct Calls {
     #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
     active: std::sync::atomic::AtomicUsize,
     #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
-    logs: std::sync::Mutex<LogLocks>,
+    order: order::Queue,
+    #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+    append_preparation: tokio::sync::Mutex<()>,
+    #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+    queued: tokio::sync::Notify,
+    #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+    receipts: std::sync::Mutex<std::collections::BTreeMap<u64, Arc<tokio::sync::Notify>>>,
     preparations: std::sync::Mutex<std::collections::VecDeque<Preparation>>,
     prepared: std::sync::Mutex<Vec<Prepared>>,
 }
 
 pub(crate) enum Limit {
-    Calls = 8,
+    Calls = bloblog::MAX_CONCURRENT_UPLOADS as isize,
     Prepared = 64,
 }
 
@@ -240,6 +253,7 @@ pub(crate) struct Preparation {
     pub connection: Arc<ApConnection>,
     pub volume: Id,
     pub session: Option<Session>,
+    permission: Permission,
     reply: tokio::sync::oneshot::Sender<crate::runtime::host::HostResult<()>>,
 }
 
@@ -251,11 +265,7 @@ impl Preparation {
     pub(crate) fn finish(self, calls: &Calls, result: Result<()>) {
         use playbit_api::abi::syscall::Error;
         let result = result
-            .map_err(|error| {
-                error
-                    .downcast_ref::<crate::store::Error>()
-                    .map_or(Error::Unavailable, crate::runtime::store_bridge::error_ref)
-            })
+            .map_err(|error| operation_error(error.as_ref(), self.permission))
             .and_then(|()| {
                 let mut prepared = calls.prepared.lock().map_err(|_| Error::Internal)?;
                 prepared.retain(|item| {
@@ -278,32 +288,22 @@ impl Preparation {
 }
 
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
-pub(crate) struct Credit {
-    calls: Arc<Calls>,
-    order: Option<Arc<tokio::sync::Mutex<()>>>,
-}
-
-#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
 pub(crate) struct Lease {
-    credit: Credit,
-    _order: Option<tokio::sync::OwnedMutexGuard<()>>,
+    pub(crate) draining: tokio::sync::watch::Sender<bool>,
+    calls: Arc<Calls>,
+    pub(crate) persisted: Arc<std::sync::atomic::AtomicBool>,
+    append: Option<u64>,
 }
 
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
-impl Drop for Credit {
+impl Drop for Lease {
     fn drop(&mut self) {
-        self.calls.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
-impl Credit {
-    pub(crate) async fn acquire(self) -> Arc<Lease> {
-        let order = match &self.order {
-            Some(order) => Some(order.clone().lock_owned().await),
-            None => None,
-        };
-        Arc::new(Lease { credit: self, _order: order })
+        if let Some(ticket) = self.append {
+            self.calls.order.remove(ticket);
+        }
+        if !self.persisted.load(std::sync::atomic::Ordering::Acquire) {
+            self.calls.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -322,6 +322,7 @@ impl Calls {
         connection: &Arc<ApConnection>,
         volume: Id,
         session: Option<&Session>,
+        permission: Permission,
         completion: &super::completion::Wake,
     ) -> crate::runtime::host::HostResult<()> {
         use playbit_api::abi::syscall::Error;
@@ -352,6 +353,7 @@ impl Calls {
                 connection: connection.clone(),
                 volume,
                 session: session.cloned(),
+                permission,
                 reply,
             });
         }
@@ -363,18 +365,43 @@ impl Calls {
     }
 
     #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+    async fn prepare_append(
+        &self,
+        connection: &Arc<ApConnection>,
+        volume: Id,
+        session: Option<&Session>,
+        completion: &Wake,
+    ) -> crate::runtime::host::HostResult<()> {
+        use playbit_api::abi::syscall::Error;
+        // The publisher owns one outstanding fence. Release it before payload transfer.
+        let _preparing = self.append_preparation.lock().await;
+        self.prepare(connection, volume, session, Permission::Write, completion).await?;
+        let publisher = self
+            .publisher
+            .lock()
+            .map_err(|_| Error::Internal)?
+            .upgrade()
+            .ok_or(Error::Unavailable)?;
+        let mut volumes = vec![volume];
+        if let Some(session) = session
+            && session.replica_volume() != volume
+        {
+            volumes.push(session.replica_volume());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), publisher.fence(&volumes))
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
     pub(crate) fn admit(
         self: &Arc<Self>,
         call: &crate::runtime::host::DataCall,
-    ) -> crate::runtime::host::HostResult<Credit> {
+    ) -> crate::runtime::host::HostResult<Arc<Lease>> {
         use crate::runtime::host::DataOperation;
         use playbit_api::abi::syscall::Error;
-        let (DataOperation::BloblogAppend { log, .. } | DataOperation::BloblogRead { log, .. }) =
-            &call.operation
-        else {
-            return Err(Error::Unsupported);
-        };
-        let mut logs = self.logs.lock().map_err(|_| Error::Internal)?;
         self.active
             .try_update(
                 std::sync::atomic::Ordering::AcqRel,
@@ -382,18 +409,20 @@ impl Calls {
                 |count| (count < Limit::Calls as usize).then_some(count + 1),
             )
             .map_err(|_| Error::LimitExceeded)?;
-        logs.retain(|_, log| log.strong_count() != 0);
-        let order = if matches!(call.operation, DataOperation::BloblogAppend { .. }) {
-            let order = logs.entry((Id::from_bytes(call.volume), *log)).or_default();
-            Some(order.upgrade().unwrap_or_else(|| {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                *order = Arc::downgrade(&lock);
-                lock
-            }))
-        } else {
-            None
+        let mut lease = Lease {
+            calls: self.clone(),
+            append: None,
+            persisted: Default::default(),
+            draining: tokio::sync::watch::channel(false).0,
         };
-        Ok(Credit { calls: self.clone(), order })
+        match &call.operation {
+            DataOperation::BloblogAppend { .. } => {
+                lease.append = Some(self.order.admit()?);
+            }
+            DataOperation::BloblogRead { .. } | DataOperation::InspectBloblog { .. } => {}
+            _ => return Err(Error::Unsupported),
+        }
+        Ok(Arc::new(lease))
     }
 }
 
@@ -409,72 +438,85 @@ pub(crate) async fn execute(
     use crate::runtime::host::{DataOperation, DataResult};
     use playbit_api::abi::syscall::Error;
     let volume = Id::from_bytes(call.volume);
+    let inspect = matches!(call.operation, DataOperation::InspectBloblog { .. });
     match call.operation {
         DataOperation::BloblogAppend { log, append_id, blobs } => {
             let completion = completion.ok_or(Error::Unavailable)?;
             let log = EntryId::from_bytes(log).map_err(crate::runtime::store_bridge::error)?;
             let append_id = Id::from_bytes(append_id);
-            let prepared = store.clone();
-            let retained = lease.clone();
-            let authority = access.clone();
-            let (cursor, entries, session) = tokio::task::spawn_blocking(move || {
-                let _lease = retained;
-                let cursor = prepared.bloblog_prepare(&authority, volume, log, &blobs)?;
-                let session = remote_session(&prepared, &authority, volume)?;
-                let entries =
-                    bloblog::append_entries(prepared.account().id, volume, log, append_id, &blobs)?;
-                Ok::<_, crate::store::Error>((cursor, entries, session))
+            let ticket = lease.append.ok_or(Error::Internal)?;
+            lease.calls.order.turn(ticket).await;
+            let local = store.clone();
+            let admission = lease.clone();
+            let (cursor, sequence) = tokio::task::spawn_blocking(move || {
+                let mut access = access;
+                remote_session(&local, &access, volume)?;
+                if access.build_id().is_none()
+                    && let Some(id) = access.session_id()
+                {
+                    access.pin_bloblog_build(&local.session(id)?.resolved_build_id);
+                }
+                let intent =
+                    crate::store::bloblog_outbox::Append { access, volume, log, append: append_id };
+                let queued = local.enqueue_bloblog(intent, &blobs)?;
+                // Receipt waiters keep a handle but release the local admission slot.
+                admission.calls.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                admission.persisted.store(true, std::sync::atomic::Ordering::Release);
+                admission.calls.order.remove(ticket);
+                admission.calls.queued.notify_one();
+                completion.notify();
+                Ok::<_, crate::store::Error>(queued)
             })
             .await
             .map_err(|_| Error::Internal)?
             .map_err(crate::runtime::store_bridge::error)?;
-            let connection = connection.ok_or(Error::Unavailable)?;
-            lease.credit.calls.prepare(&connection, volume, session.as_ref(), &completion).await?;
-            let publisher = lease
-                .credit
-                .calls
-                .publisher
-                .lock()
-                .map_err(|_| Error::Internal)?
-                .upgrade()
-                .ok_or(Error::Unavailable)?;
-            let mut volumes = vec![volume];
-            if let Some(session) = &session
-                && session.replica_volume() != volume
-            {
-                volumes.push(session.replica_volume());
+            if sequence != 0 {
+                let receipt = lease
+                    .calls
+                    .receipts
+                    .lock()
+                    .map_err(|_| Error::Internal)?
+                    .entry(sequence)
+                    .or_default()
+                    .clone();
+                let mut draining = lease.draining.subscribe();
+                loop {
+                    let changed = receipt.notified();
+                    let local = store.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        local.bloblog_confirmed(volume, log, append_id, sequence)
+                    })
+                    .await
+                    .map_err(|_| Error::Internal)?;
+                    if !matches!(outcome, Ok(false)) {
+                        lease.calls.notify_receipt(sequence);
+                        outcome.map_err(crate::runtime::store_bridge::error)?;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = changed => {},
+                        _ = draining.wait_for(|closing| *closing) => return Err(Error::Closed),
+                    }
+                }
             }
-            tokio::time::timeout(std::time::Duration::from_secs(30), publisher.fence(&volumes))
-                .await
-                .map_err(|_| Error::Unavailable)?
-                .map_err(|_| Error::Unavailable)?;
-            if connection.is_closed() {
-                return Err(Error::Unavailable);
-            }
-            let request = publish_request(volume, log, append_id, session.as_ref())
-                .map_err(|_| Error::Internal)?;
-            let bytes = bloblog::encode(&entries).map_err(crate::runtime::store_bridge::error)?;
-            wire::publish_bloblog(&connection, &request, &bytes).await.map_err(append_error)?;
-            // Confirmed remote success survives failure to populate this disposable cache.
-            let _cache = tokio::task::spawn_blocking(move || {
-                let _lease = lease;
-                receive_entries(&store, &access, volume, log, &entries, &completion)
-            });
             Ok(DataResult::BloblogAppended(cursor))
         }
-        DataOperation::BloblogRead { log, cursor } => {
+        DataOperation::BloblogRead { log, cursor }
+        | DataOperation::InspectBloblog { log, cursor } => {
             let log = EntryId::from_bytes(log).map_err(crate::runtime::store_bridge::error)?;
             read(
                 connection,
                 store,
                 access,
-                crate::store::volume_index::EntryAddress { volume, entry: log },
-                cursor,
+                Read {
+                    address: crate::store::volume_index::EntryAddress { volume, entry: log },
+                    cursor,
+                    allow_cached_end: inspect,
+                },
                 lease,
                 completion,
             )
             .await
-            .map(DataResult::BloblogPage)
         }
         _ => Err(Error::Unsupported),
     }
@@ -486,6 +528,12 @@ fn remote_session(
     volume: Id,
 ) -> crate::store::Result<Option<Session>> {
     store.require_replication_supported(volume)?;
+    if access.session_id().is_some() {
+        let target = store.volume(volume)?;
+        if target.personal && target.owner == store.account().id {
+            return Ok(None);
+        }
+    }
     if let Some(id) = access.session_id()
         && store.is_local_session(id)?
         && store.session(id)?.shared_volume.is_none()
@@ -513,28 +561,31 @@ fn remote_session(
     Ok(session)
 }
 
-#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
-fn append_error(
-    error: Box<dyn std::error::Error + Send + Sync>,
+fn operation_error(
+    error: &(dyn std::error::Error + 'static),
+    permission: Permission,
 ) -> playbit_api::abi::syscall::Error {
     use playbit_api::abi::syscall::Error;
-    if error.is::<wire::PublicationNotSent>() {
-        return Error::Unavailable;
+    if let Some(error) = error.downcast_ref::<crate::store::Error>() {
+        return crate::runtime::store_bridge::error_ref(error);
     }
-    if error
-        .downcast_ref::<crate::network::ap::service::ServiceFailure>()
-        .is_some_and(|failure| failure.denial().is_some())
-    {
-        return Error::AccessDenied;
+    // Session preparation turns a verified write revocation into a store error above.
+    match error.downcast_ref::<crate::network::ap::service::ServiceFailure>() {
+        Some(failure)
+            if permission == Permission::Read
+                && (failure.denial().is_some() || failure.code() == "access_denied") =>
+        {
+            Error::AccessDenied
+        }
+        _ => Error::Unavailable,
     }
-    match error
-        .downcast_ref::<crate::network::ap::service::ServiceFailure>()
-        .map(|failure| failure.code())
-    {
-        Some("operation_conflict") => Error::Conflict,
-        Some("operation_uncertain") | None => Error::Uncertain,
-        Some(_) => Error::Unavailable,
-    }
+}
+
+#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+struct Read {
+    address: crate::store::volume_index::EntryAddress,
+    cursor: Option<bloblog::Cursor>,
+    allow_cached_end: bool,
 }
 
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
@@ -542,12 +593,13 @@ async fn read(
     connection: Option<Arc<ApConnection>>,
     store: Arc<LocalStore>,
     access: Access,
-    address: crate::store::volume_index::EntryAddress,
-    cursor: Option<bloblog::Cursor>,
+    read: Read,
     lease: Arc<Lease>,
     completion: Option<Arc<super::completion::Wake>>,
-) -> crate::runtime::host::HostResult<bloblog::Page> {
+) -> crate::runtime::host::HostResult<crate::runtime::host::DataResult> {
+    use crate::runtime::host::DataResult;
     use playbit_api::abi::syscall::Error;
+    let Read { address, cursor, allow_cached_end } = read;
     let crate::store::volume_index::EntryAddress { volume, entry: log } = address;
     loop {
         let local = store.clone();
@@ -571,16 +623,21 @@ async fn read(
         .map_err(|_| Error::Internal)?
         .map_err(crate::runtime::store_bridge::error)?;
         if !page.entries.is_empty() {
-            return Ok(page);
+            return Ok(DataResult::BloblogPage(page));
+        }
+        // The local cursor and current read authority were checked above. Only
+        // the inspector can accept this tail without confirmation from the AP.
+        if allow_cached_end && connection.is_none() {
+            return Ok(DataResult::BloblogCachedEnd);
         }
         let connection = connection.as_ref().ok_or(Error::Unavailable)?;
         lease
-            .credit
             .calls
             .prepare(
                 connection,
                 volume,
                 session.as_ref(),
+                Permission::Read,
                 completion.as_deref().ok_or(Error::Unavailable)?,
             )
             .await?;
@@ -592,7 +649,9 @@ async fn read(
             build_id: session.as_ref().map(|s| s.resolved_build_id.clone()),
             cursor: checkpoint.as_ref().map(ToString::to_string),
         };
-        let response = wire::request(connection, &request).await.map_err(|_| Error::Unavailable)?;
+        let response = wire::request(connection, &request)
+            .await
+            .map_err(|error| operation_error(error.as_ref(), Permission::Read))?;
         let receipt: ReplicaPage = serde_json::from_value(response.data.ok_or(Error::Internal)?)
             .map_err(|_| Error::Internal)?;
         receipt.cut().map_err(crate::runtime::store_bridge::error)?;
@@ -610,14 +669,22 @@ async fn read(
         let completion = completion.as_ref().ok_or(Error::Unavailable)?.clone();
         let page = tokio::task::spawn_blocking(move || {
             let _lease = retained;
-            receive_page(&local, &authority, volume, log, &receipt.page, &completion)?;
+            receive_page(
+                &local,
+                &authority,
+                volume,
+                log,
+                checkpoint.as_ref(),
+                &receipt.page,
+                &completion,
+            )?;
             local.bloblog_get(&authority, volume, log, after.as_ref())
         })
         .await
         .map_err(|_| Error::Internal)?
         .map_err(crate::runtime::store_bridge::error)?;
         if !page.entries.is_empty() || !more {
-            return Ok(page);
+            return Ok(DataResult::BloblogPage(page));
         }
     }
 }
@@ -626,6 +693,39 @@ async fn read(
 #[allow(clippy::unwrap_used, reason = "Tests assert successful fixture operations.")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_refusals_cannot_settle_an_append_during_preparation() {
+        use crate::network::ap::{
+            operation::{ServiceDenial, ServiceResponse},
+            service,
+        };
+        use playbit_api::abi::syscall::Error;
+
+        let operation = Id::generate().unwrap().to_string();
+        let denial = ServiceDenial::ParticipantRevoked {
+            account_id: Id::generate().unwrap(),
+            volume_id: Id::generate().unwrap(),
+            session_id: None,
+            build_id: None,
+        };
+        for (code, denial) in [("access_denied", None), ("operation_failed", Some(denial))] {
+            let response = ServiceResponse {
+                timing: Default::default(),
+                ok: false,
+                operation_id: operation.clone(),
+                code: Some(code.into()),
+                error: Some("access denied".into()),
+                denial,
+                data: None,
+            };
+            let error = service::validated_response(response, &operation).unwrap_err();
+            assert_eq!(operation_error(error.as_ref(), Permission::Read), Error::AccessDenied);
+            assert_eq!(operation_error(error.as_ref(), Permission::Write), Error::Unavailable);
+        }
+        let verified = crate::store::Error::AccessDenied("session participant revoked");
+        assert_eq!(operation_error(&verified, Permission::Write), Error::AccessDenied);
+    }
 
     #[test]
     fn paged_data_commit_wakes_even_when_checkpoint_bookkeeping_fails() {
@@ -649,14 +749,18 @@ mod tests {
         let page = bloblog::Page { entries, cursor, more: false };
         let completion = super::super::completion::Completion::unix().unwrap();
         let before = store.delivery_revision();
-        assert!(receive_page(&store, &access, volume, log, &page, &completion.wake).is_err());
+        assert!(receive_page(&store, &access, volume, log, None, &page, &completion.wake).is_err());
         assert!(completion.drain().unwrap());
         assert!(store.delivery_scope_revision(before, &[volume]).1.is_some());
         assert_eq!(store.bloblog_get(&access, volume, log, None).unwrap().entries, page.entries);
         let page = store.bloblog_get(&access, volume, log, None).unwrap();
-        assert!(!receive_page(&store, &access, volume, log, &page, &completion.wake).unwrap());
+        assert!(
+            !receive_page(&store, &access, volume, log, None, &page, &completion.wake).unwrap()
+        );
         assert!(completion.drain().unwrap(), "the new checkpoint still wakes its consumer");
-        assert!(!receive_page(&store, &access, volume, log, &page, &completion.wake).unwrap());
+        assert!(
+            !receive_page(&store, &access, volume, log, None, &page, &completion.wake).unwrap()
+        );
         assert!(!completion.drain().unwrap(), "identical data and receipt stay idle");
     }
 
@@ -689,7 +793,15 @@ mod tests {
         let task = runtime.spawn_blocking(move || {
             started.send(()).unwrap();
             released.recv_timeout(deadline).unwrap();
-            let result = receive_entries(&worker_store, &access, volume, log, &entries, &wake);
+            let result = receive_entries(
+                &worker_store,
+                &access,
+                volume,
+                log,
+                &entries,
+                bloblog::ApReceipt::Batch,
+                &wake,
+            );
             finished.send(result).unwrap();
         });
         start.recv_timeout(deadline).unwrap();
@@ -732,6 +844,7 @@ mod tests {
                 &worker_access,
                 volume,
                 log,
+                None,
                 &worker_page,
                 &worker_completion,
             );
@@ -753,7 +866,8 @@ mod tests {
         assert_ne!(engine.change_token(), before, "blocking receipt owner must wake after commit");
         assert!(engine.network.received.drain().is_empty());
         assert!(
-            !receive_page(&store, &access, volume, log, &page, &engine.completion.wake).unwrap()
+            !receive_page(&store, &access, volume, log, None, &page, &engine.completion.wake)
+                .unwrap()
         );
         assert!(!engine.completion.drain().unwrap(), "identical page must not wake again");
     }
@@ -775,7 +889,9 @@ mod tests {
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let before = store.payload_size(&access, volume, Some(log), &cancelled).unwrap();
         let completion = super::super::completion::Completion::unix().unwrap();
-        assert!(!receive_page(&store, &access, volume, log, &page, &completion.wake).unwrap());
+        assert!(
+            !receive_page(&store, &access, volume, log, None, &page, &completion.wake).unwrap()
+        );
         assert!(completion.drain().unwrap());
         assert!(store.payload_size(&access, volume, Some(log), &cancelled).unwrap() > before);
         assert_eq!(store.delivery_revision(), delivery);
@@ -784,7 +900,9 @@ mod tests {
         assert_eq!(store.delivery_provider_revision(receipt, Some(&[volume])).1, None);
         assert_eq!(store.bloblog_get(&access, volume, log, None).unwrap().entries, page.entries);
         let receipt = store.delivery_provider_revision(None, None).0;
-        assert!(!receive_page(&store, &access, volume, log, &page, &completion.wake).unwrap());
+        assert!(
+            !receive_page(&store, &access, volume, log, None, &page, &completion.wake).unwrap()
+        );
         assert!(!completion.drain().unwrap());
         assert_eq!(store.delivery_provider_revision(None, None).0, receipt);
     }

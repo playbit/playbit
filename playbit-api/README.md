@@ -21,6 +21,30 @@ use playbit_api::docdb::{Doc, RNG, SyncHelper};
 
 ABI-only consumers can use `default-features = false` to omit the document model.
 
+## Sharing a DocDB document
+
+Use `playbit_api::shared_doc::SharedDoc` for a document that guests can edit
+offline and share with participants in the same session. Declare the bloblog
+under `session` in `playbit-volumes.json` and include `automatic-volumes.v1`
+and `session-volume.v1` in `required_host_features` in `playbit.toml`. Store one helper per
+document in your app state. Choose a distinct snapshot file in Local-session
+for each shared document.
+
+```rust
+use playbit_api::shared_doc::SharedDoc;
+
+let document = SharedDoc::session("notes", b"notes.snapshot");
+```
+
+Call `document.update(context)` once at the start of each turn. Render from
+`document.doc()`. When `document.can_edit()` is true, apply local changes with
+`document.edit(context, |doc| { /* edit through your schema */ })`.
+The helper restores the local document on open, saves pending packets with
+their append IDs, and catches up on change notifications. Each transaction,
+including its DocDB metadata, must fit in one 32 KiB log packet. Report
+`read_error()`, `append_error()`, and `snapshot_error()` to distinguish shared
+log failures from device-local storage failures.
+
 ## App registration and lifecycle
 
 With the `guest` feature, export one Rust registration:
@@ -82,10 +106,12 @@ Append-only logs use the same lifecycle. Resolve a provisioned log with
 `take_bloblog_read`. The returned page borrows your byte buffer and contains
 entries, an opaque cursor and `more`. Keep the cursor, drain additional pages
 while `more`, and resume after `DataChanged` when caught up. Reuse a buffer sized
-to `abi::bloblog::MAX_PAGE_BYTES`; entry IDs allow deduplication after replica
-replacement. Retain the 16-byte append ID and payload to resolve uncertain results
-by an explicit repeat; the runtime never resubmits. Cached pages work offline,
-but an exhausted cache requires AP. See the [bloblog syscall contract](syscalls.md#append-only-blob-logs).
+to `abi::bloblog::MAX_PAGE_BYTES`. Entry IDs allow deduplication after replica
+replacement. Give each new append its own 16-byte ID. The client durably queues
+appends offline and retries them in order for each log, including after the
+guest exits. The receipt stays pending through network failures and reports an
+explicit AP refusal as an error. Cached pages
+work offline until a read needs more data from AP. See the [bloblog syscall contract](syscalls.md#append-only-blob-logs).
 
 Local scene submission, logs, cached metadata and last-window intent perform no
 storage or network I/O. Submit complete semantic scenes using `ui::ViewEncoder`;

@@ -107,13 +107,8 @@ impl WasmOwner {
     fn settle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            for (generation, token, creation) in self.inbox.ready() {
-                if creation {
-                    self.guest.notify_creation(generation, token)
-                } else {
-                    self.guest.notify_data(generation, token)
-                }
-                .unwrap();
+            for (generation, token) in self.inbox.ready() {
+                self.guest.notify_data(generation, token).unwrap();
             }
             if self.guest.has_ready_work(Instant::now()) {
                 let frame = self.guest.pump().unwrap();
@@ -138,7 +133,7 @@ impl WasmOwner {
         self.settle();
         Ok(())
     }
-    #[allow(dead_code, reason = "Only TODO fixtures signal their explicit external commits.")]
+    #[allow(dead_code, reason = "Only fixtures with external commits use this hook.")]
     pub fn data_changed(&mut self) {
         self.guest
             .queue_event(

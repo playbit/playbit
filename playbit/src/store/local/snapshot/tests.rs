@@ -341,7 +341,7 @@ fn current_revocation_and_profile_denial_fence_final_snapshot_publication() {
 #[test]
 fn incomplete_manifest_is_unreadable_and_restart_removes_interrupted_capture_files() {
     let (directory, store, volume, access) = setup();
-    let capture = store.begin_capture(&access, volume.id).unwrap();
+    let capture = store.begin_capture(&access, volume.id, None).unwrap();
     store.capture_database(&capture, DatabaseId::Index).unwrap();
     let Capture { snapshot, manifest, cut } = capture;
     drop(manifest);
@@ -420,40 +420,13 @@ fn backend_epoch_pins_prevent_registry_eviction_and_fence_reuse() {
 }
 
 #[test]
-fn retired_object_schema_and_content_survive_but_denied_retained_content_is_omitted() {
-    // Preserve a schema-owning backing and refuse another retired ID's content
+fn retired_kv_content_survives_but_denied_retained_content_is_omitted() {
+    // Preserve the KV backing and refuse another retired ID's content
     // under current ACLs, without resurrecting either catalog name.
     let (_directory, store, volume, access) = setup();
-    let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
-        "../../../../../guests/todo/playbit-volumes.json"
-    ))
-    .unwrap()
-    .for_role(crate::package::AutomaticVolumeRole::Session);
-    let crate::store::initialization::InitialDatabaseKind::ObjectDb { schema, .. } =
-        declaration.databases[0].kind.clone()
-    else {
-        panic!()
-    };
-    let entry = store
-        .create_database(
-            &access,
-            volume.id,
-            "objects",
-            EntryKind::ObjectDb { schema: schema.clone() },
-        )
-        .unwrap();
+    let entry = store.create_database(&access, volume.id, "settings", EntryKind::KvDb {}).unwrap();
     let address = EntryAddress { volume: volume.id, entry: entry.id };
-    let record = store
-        .create_object_with_fields(
-            &access,
-            address,
-            Id::from_bytes([1; 16]),
-            &BTreeMap::from([(
-                Id::from_bytes([2; 16]),
-                Some(vec![Value::Text("retained".into())]),
-            )]),
-        )
-        .unwrap();
+    store.kv_put(&access, address, b"key", b"retained").unwrap();
     let denied = store.create_blob(&access, volume.id, "denied", b"private").unwrap();
     let denied_version = store
         .blob_version(&access, EntryAddress { volume: volume.id, entry: denied.id }, None)
@@ -469,23 +442,20 @@ fn retired_object_schema_and_content_survive_but_denied_retained_content_is_omit
             let index = IndexSnapshot::new(tx);
             let retained = index.entry(entry.id)?;
             assert!(retained.deleted);
-            assert_eq!(retained.info.kind, EntryKind::ObjectDb { schema: schema.clone() });
+            assert_eq!(retained.info.kind, EntryKind::KvDb {});
             assert!(index.entry(denied.id)?.deleted);
-            assert!(matches!(index.lookup("objects"), Err(Error::NotFound(_))));
+            assert!(matches!(index.lookup("settings"), Err(Error::NotFound(_))));
             Ok(())
         })
         .unwrap();
     snapshot
         .with_database(DatabaseId::Entry(entry.id), |tx| {
-            assert_eq!(
-                crate::store::object_database::Snapshot::new(tx).read(record.object_id, None)?,
-                record
-            );
+            assert_eq!(tx.get(b"key")?.unwrap().as_ref(), b"retained");
             Ok(())
         })
         .unwrap();
     assert!(matches!(
-        store.read_object(&access, address, record.object_id),
+        store.kv_read(&access, address, b"key", 0, 64, None),
         Err(Error::NotFound("retired entry"))
     ));
     assert!(snapshot.open_blob(&denied_version).is_err());

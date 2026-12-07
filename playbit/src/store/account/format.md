@@ -47,11 +47,28 @@ algorithms and host syscall capabilities.
 | `app_visibility` | `optional/app_visibility/{publisher ID}/{app ID}` | Independent presentation, variant 8. Field 1 is the app identity and field 2 is the boolean `removed`. Both fields are required. |
 | `volume_visibility` | `optional/volume_visibility/{volume ID}` | Independent presentation, variant 9. Field 1 contains the volume ID and field 2 is an optional string containing the reason for hiding the volume. Both fields are required. |
 | `volume` | `volume/{volume ID}` | Mandatory account authority; variant 2, fields 1 volume, 2 credentials. |
+| `volume_trash` | `optional/volume_trash/{volume ID}` | Independent listing state; variant 10, required field 1 volume ID, required field 2 nullable unsigned 64-bit Unix milliseconds. A timestamp marks entry into trash. Null or no record lists the volume subject to ordinary visibility rules. |
 | `volume_deleted` | `deleted-volume/{volume ID}` | Mandatory account authority. Variant 3 stores the volume ID in field 1. Optional field 2 identifies the owner account whose direct grants must be withdrawn after deletion. A reader always applies the account deletion. When field 2 is absent, a native owner with retained grant evidence can republish that evidence with the tombstone. |
 | `invitation` | `session/{session ID}` | Mandatory account authority; variant 4, fields 1 invitation, 2 app name. |
 | `personal_volumes` | `session-mounts/{session ID}` | Mandatory account authority; variant 5, fields 1 session ID, 2 selected grants. |
 | `hosted_volume` | `volume/{volume ID}` | Mandatory account authority; variant 6, fields 1 volume, 2 credentials, 3 World scope. Scope variant 1 has fields 1 app identity, 2 original build, 3 initialization fingerprint. |
 | `hosted_invitation` | `session/{session ID}` | Mandatory account authority; variant 7, fields 1 invitation, 2 optional app name, 3 session scope. Scope variant 2 has fields 1 session ID, 2 creation build, 3 optional User override. Private scope data and credentials are excluded. |
+
+Trash preserves capabilities and contents. Running sessions can continue using a
+trashed volume until collection. Older clients can retain this optional record
+without interpreting it. They continue to enforce every `volume_deleted` as a
+permanent account fence, independent of both trash and capability records.
+An ordinary trash publication can be staged offline. Restore and collection on
+a synchronized volume compare its exact encrypted trash record and require an
+absent deletion record under the [AP account writer](../../network/ap/protocol.md).
+Only the accepted restore or permanent deletion is staged locally. Replaying the
+original encrypted trash mark cannot roll back its restore. A separate trash
+command made by a disconnected writer can start another episode if its record
+wins the normal clock and ciphertext ordering. A collector compares the exact
+episode it observed. Each receiving device waits at least 30 days from both
+the origin timestamp and its own first observation before originating collection.
+A permanent deletion wins across every episode, including a delayed deletion
+issued by an older client.
 
 An absent app visibility record lists the app when the device has an import
 or retained session. A removal hides both sources independently of their

@@ -21,6 +21,7 @@ const MAX_CALLS: usize = 1024;
 const MAX_CONTEXT_CALLS: usize = 64;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
+const STORAGE_CALL_SCRATCH: usize = 16 * 1024 * 1024;
 const MAX_STORAGE_SCRATCH: usize = 128 * 1024 * 1024;
 const MAX_BULK_SCRATCH: usize = 256 * 1024 * 1024;
 
@@ -42,6 +43,8 @@ struct Completion {
     result: HostResult<DataResult>,
 }
 pub(crate) struct Ticket {
+    append_persisted: Option<Arc<AtomicBool>>,
+    pub(crate) append_drain: Option<tokio::sync::watch::Sender<bool>>,
     pub context: Context,
     volume: Id,
     pub operation: u64,
@@ -50,12 +53,34 @@ pub(crate) struct Ticket {
     mailbox: Arc<Mailbox>,
 }
 impl Ticket {
+    pub(crate) fn persisted(&self) -> bool {
+        self.append_persisted.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+    pub(crate) fn take_append_admission(&mut self) -> Option<super::Outcome> {
+        if !self.persisted() {
+            return None;
+        }
+        self.append_persisted.take();
+        Some(super::Outcome {
+            context: self.context,
+            volume: self.volume,
+            operation: self.operation,
+            mutation: self.mutation,
+            kind: self.kind,
+            revision: None,
+            status: HostError::WouldBlock as i32,
+            result: None,
+        })
+    }
     pub fn ready(&self) -> bool {
         self.mailbox.ready.load(Ordering::Acquire)
     }
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
+        if let Some(drain) = &self.append_drain {
+            drain.send_replace(true);
+        }
         self.mailbox.abandoned.store(true, Ordering::Release);
         self.mailbox.cancel.notify_one();
         self.mailbox.wake.notify();
@@ -117,7 +142,7 @@ impl Work {
     pub(crate) fn run(mut self) {
         let _span = crate::trace::Span::new("engine.service.execute");
 
-        if self.call.operation.kind().bloblog() {
+        if self.bloblog.is_some() {
             self.run_bloblog();
             return;
         }
@@ -209,7 +234,9 @@ impl Work {
         };
         let _ = transport.spawn_channel(async move {
             let publish = self._publish;
-            let result = if self.mailbox.abandoned.load(Ordering::Acquire) {
+            let result = if delivery.kind == DataKind::BloblogAppend {
+                future.await
+            } else if self.mailbox.abandoned.load(Ordering::Acquire) {
                 Err(HostError::Closed)
             } else {
                 tokio::select! {
@@ -365,13 +392,13 @@ fn admits_credit(
         && context_bytes.checked_add(charge).is_some_and(|sum| sum <= MAX_CONTEXT_BYTES)
 }
 struct Accepted {
-    log: Option<(Id, [u8; 15])>,
     context: Key,
     mailbox: Arc<Mailbox>,
     bytes: usize,
     scratch: usize,
     bulk: bool,
     kind: DataKind,
+    ap_bloblog: bool,
     mutation: bool,
     started: bool,
     finished: bool,
@@ -379,7 +406,11 @@ struct Accepted {
 }
 impl Accepted {
     fn uses_network_worker(&self) -> bool {
-        self.kind.network() || self.kind.bloblog()
+        self.kind.network() || self.ap_bloblog
+    }
+    fn orders_mutations(&self) -> bool {
+        // The durable queue orders AP appends. Incognito appends use the storage worker.
+        self.mutation && !(self.ap_bloblog && self.kind == DataKind::BloblogAppend)
     }
 }
 pub(crate) struct Executor {
@@ -472,10 +503,7 @@ impl Executor {
         let context = context.into();
         let binding = binding.into();
         let Order { operation, mutation } = order;
-        call.operation.validate(Default::default())?;
-        if call.operation.kind() == DataKind::AuthenticatedField {
-            return Err(HostError::Unsupported);
-        }
+        call.operation.validate()?;
         let result_bytes = call.completion_bytes();
         let bytes = call
             .retained_bytes()
@@ -487,8 +515,9 @@ impl Executor {
         if !admits_credit(self.accepted.len(), self.bytes, held.len(), context_bytes, bytes) {
             return Err(HostError::LimitExceeded);
         }
-        let bloblog =
-            call.operation.kind().bloblog().then(|| host.blobs.bloblog_boundary()).transpose()?;
+        let bloblog = (call.operation.kind().bloblog() && !host.data.store.is_incognito())
+            .then(|| host.blobs.bloblog_boundary(&call))
+            .transpose()?;
         let id = self.next;
         self.next = id.checked_add(1).ok_or(HostError::LimitExceeded)?;
         let bulk = matches!(
@@ -502,7 +531,7 @@ impl Executor {
         let scratch = if bulk {
             3 * crate::engine::blob::MAX_FILE_BYTES as usize
         } else {
-            playbit_api::abi::syscall::MAX_QUERY_SCRATCH_BYTES
+            STORAGE_CALL_SCRATCH
         };
         let mailbox = Arc::new(Mailbox {
             cancel: Default::default(),
@@ -512,6 +541,14 @@ impl Executor {
             wake,
         });
         let ticket = Ticket {
+            append_persisted: bloblog
+                .as_ref()
+                .filter(|_| call.operation.kind() == DataKind::BloblogAppend)
+                .map(|b| b.lease.persisted.clone()),
+            append_drain: bloblog
+                .as_ref()
+                .filter(|_| call.operation.kind() == DataKind::BloblogAppend)
+                .map(|boundary| boundary.lease.draining.clone()),
             context,
             volume: Id::from_bytes(call.volume),
             operation,
@@ -524,15 +561,13 @@ impl Executor {
         self.accepted.insert(
             id,
             Accepted {
-                log: (call.operation.kind() == DataKind::BloblogAppend).then(|| {
-                    (Id::from_bytes(call.volume), call.operation.entry_id().expect("log address"))
-                }),
                 context: context.key(),
                 mailbox: mailbox.clone(),
                 bytes,
                 scratch,
                 bulk,
                 kind: call.operation.kind(),
+                ap_bloblog: bloblog.is_some(),
                 mutation: mutating,
                 started: false,
                 finished: false,
@@ -632,15 +667,10 @@ impl Executor {
     }
     fn blocked(&self, id: u64) -> bool {
         let work = &self.accepted[&id];
-        (work.mutation || work.log.is_some())
+        work.orders_mutations()
             && self.order.iter().take_while(|earlier| **earlier != id).any(|earlier| {
                 let earlier = &self.accepted[earlier];
-                !earlier.finished
-                    && match (work.log, earlier.log) {
-                        (Some(log), Some(previous)) => log == previous,
-                        (None, None) => earlier.context == work.context && earlier.mutation,
-                        _ => false,
-                    }
+                !earlier.finished && earlier.context == work.context && earlier.orders_mutations()
             })
     }
     fn remove(&mut self, id: u64) {
@@ -706,7 +736,7 @@ mod tests {
         let mut engine = Engine::open(directory.path()).unwrap();
         let store = engine.services.store.clone();
         let owner = Access::owner(store.account().id);
-        let root = crate::engine::tests::object_volume(&store, "KV delivery", false);
+        let root = crate::engine::tests::kv_volume(&store, "KV delivery", false);
         let address = EntryAddress {
             volume: root.id,
             entry: store
@@ -818,7 +848,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(directory.path()).unwrap();
         let root =
-            crate::engine::tests::object_volume(&engine.services.store, "Receipt fixture", false);
+            crate::engine::tests::kv_volume(&engine.services.store, "Receipt fixture", false);
         let session =
             engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
         let (_client, peer) = UnixStream::pair().unwrap();
@@ -837,46 +867,48 @@ mod tests {
             session: session.id.clone(),
         };
         let binding = Binding::Tool(binding);
-        binding.check(&host, root.id, crate::runtime::host::VolumeRights::SCHEMA).unwrap();
+        binding.check(&host, root.id, crate::runtime::host::VolumeRights::KV_WRITE).unwrap();
         let mut revision = host.data.store.delivery_revision();
         let call = DataCall {
             volume: *root.id.as_bytes(),
-            operation: DataOperation::SchemaEstablish {
+            operation: DataOperation::KvPut {
                 entry_id: [5; 15],
-                schema: Default::default(),
+                key: b"key".to_vec(),
+                value: vec![1],
             },
         };
         let result_bytes = call.completion_bytes();
         let result = call.execute(&mut host).unwrap();
         host.data.store.record_session_denial(&session, "Removed after commit").unwrap();
         assert_eq!(
-            binding.check(&host, root.id, crate::runtime::host::VolumeRights::SCHEMA),
+            binding.check(&host, root.id, crate::runtime::host::VolumeRights::KV_WRITE),
             Err(HostError::AccessDenied)
         );
-        let delivery = Delivery {
-            volume: root.id,
-            kind: DataKind::SchemaEstablish,
-            entry: Some([5; 15]),
-            result_bytes,
-        };
+        let delivery =
+            Delivery { volume: root.id, kind: DataKind::KvPut, entry: Some([5; 15]), result_bytes };
         assert_eq!(
             delivery.finish(&binding, &host, &mut revision, result),
-            Ok(DataResult::SchemaEstablished)
+            Ok(DataResult::KvWritten)
         );
-        let read = Delivery { kind: DataKind::SchemaRead, ..delivery };
+        let read = Delivery { kind: DataKind::ResolveEntry, ..delivery };
         assert_eq!(
-            read.finish(&binding, &host, &mut revision, DataResult::Schema(Default::default())),
+            read.finish(&binding, &host, &mut revision, DataResult::EntryResolved([5; 15])),
             Err(HostError::AccessDenied)
         );
         assert_eq!(
             host.data
                 .store
-                .schema(
+                .kv_read(
                     &crate::store::Access::owner(host.data.store.account().id),
-                    crate::engine::tests::object_address(root.id)
+                    crate::engine::tests::kv_address(root.id),
+                    b"key",
+                    0,
+                    8,
+                    None
                 )
-                .unwrap(),
-            Default::default()
+                .unwrap()
+                .bytes,
+            vec![1]
         );
     }
     #[test]
@@ -886,7 +918,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(directory.path()).unwrap();
         let root =
-            crate::engine::tests::object_volume(&engine.services.store, "Receipt fixture", false);
+            crate::engine::tests::kv_volume(&engine.services.store, "Receipt fixture", false);
         let session =
             engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
         let (_client, peer) = UnixStream::pair().unwrap();
@@ -905,32 +937,27 @@ mod tests {
             session: session.id.clone(),
         };
         let binding = Binding::Tool(binding);
-        use crate::runtime::host::{Schema, TypeDeclaration};
         let read = || DataCall {
             volume: *root.id.as_bytes(),
-            operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+            operation: DataOperation::ResolveEntry { name: "data".into() },
         };
         let delivery = Delivery {
             volume: root.id,
-            kind: DataKind::SchemaRead,
+            kind: DataKind::ResolveEntry,
             entry: Some([5; 15]),
             result_bytes: read().completion_bytes(),
         };
         let mut revision = host.data.store.delivery_revision();
         let stale = read().execute(&mut host).unwrap();
-        assert_eq!(stale, DataResult::Schema(Schema::default()));
+        assert_eq!(stale, DataResult::EntryResolved([5; 15]));
         // A second worker commits after the read but before its terminal check.
-        let schema = Schema {
-            types: vec![TypeDeclaration {
-                id: [1; 16],
-                name: "Item".into(),
-                deprecated: false,
-                fields: vec![],
-            }],
-        };
         DataCall {
             volume: *root.id.as_bytes(),
-            operation: DataOperation::SchemaEstablish { entry_id: [5; 15], schema: schema.clone() },
+            operation: DataOperation::KvPut {
+                entry_id: [5; 15],
+                key: b"key".to_vec(),
+                value: vec![1],
+            },
         }
         .execute(&mut host)
         .unwrap();
@@ -944,7 +971,7 @@ mod tests {
         let current = read().execute(&mut host).unwrap();
         assert_eq!(
             delivery.finish(&binding, &host, &mut revision, current),
-            Ok(DataResult::Schema(schema))
+            Ok(DataResult::EntryResolved([5; 15]))
         );
     }
     fn context(handle: Id) -> crate::engine::session_instance::Context {
@@ -966,7 +993,7 @@ mod tests {
         };
         let read = DataCall {
             volume: [3; 16],
-            operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+            operation: DataOperation::ResolveEntry { name: "data".into() },
         };
         let command = DataCall {
             volume: [0; 16],
@@ -1016,7 +1043,7 @@ mod tests {
         let mut executor = Executor::default();
         let call = DataCall {
             volume: [3; 16],
-            operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+            operation: DataOperation::ResolveEntry { name: "data".into() },
         };
         for index in 1..=MAX_CALLS + 1 {
             let current = context(Id::from_bytes((index as u128).to_be_bytes()));
@@ -1031,7 +1058,7 @@ mod tests {
         let mut executor = Executor::default();
         let call = DataCall {
             volume: [3; 16],
-            operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+            operation: DataOperation::ResolveEntry { name: "data".into() },
         };
         let first = context(Id::from_bytes([1; 16]));
         let next = context(Id::from_bytes([2; 16]));
@@ -1054,7 +1081,7 @@ mod tests {
         let tool = Context::Tool { handle, incarnation: handle };
         let call = DataCall {
             volume: [3; 16],
-            operation: DataOperation::SchemaRead { entry_id: [5; 15] },
+            operation: DataOperation::ResolveEntry { name: "data".into() },
         };
         executor.record_request(guest, 1, 0, &call, |_| true).unwrap();
         executor.record_request(tool, 1, 0, &call, |_| true).unwrap();

@@ -17,7 +17,11 @@ impl DataCall {
             {
                 Ok(())
             }
-            (DataOperation::BloblogRead { .. }, DataResult::BloblogPage(page)) => {
+            (DataOperation::InspectBloblog { .. }, DataResult::BloblogCachedEnd) => Ok(()),
+            (
+                DataOperation::BloblogRead { .. } | DataOperation::InspectBloblog { .. },
+                DataResult::BloblogPage(page),
+            ) => {
                 if page.entries.iter().any(|value| value.log != entry)
                     || (page.more && page.entries.is_empty())
                     || !page.cursor.matches_log(volume, entry)

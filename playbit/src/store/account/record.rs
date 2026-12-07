@@ -38,6 +38,10 @@ pub const DECLINE_INVITATION: &str = "decline_invitation";
     reason = "Account records keep bounded decoded values inline without a second allocation."
 )]
 pub enum Record {
+    VolumeTrash {
+        volume: Id,
+        entered_ms: Option<u64>,
+    },
     VolumeVisibility {
         volume: Id,
         hidden_reason: Option<String>,
@@ -135,7 +139,7 @@ impl Record {
                     return Err(Error::InvalidInput("invalid hidden volume reason"));
                 }
             }
-            Self::VolumeDeleted { .. } => {}
+            Self::VolumeDeleted { .. } | Self::VolumeTrash { .. } => {}
         }
         self.validate_hosted_scope()
     }
@@ -172,6 +176,7 @@ impl Record {
 
     pub(crate) fn logical_key(&self) -> Result<String> {
         Ok(match self {
+            Self::VolumeTrash { volume, .. } => format!("optional/volume_trash/{volume}"),
             Self::VolumeVisibility { volume, .. } => format!("optional/volume_visibility/{volume}"),
             Self::AppVisibility { app, .. } => {
                 format!("optional/app_visibility/{}/{}", app.publisher, app.app_id)
@@ -193,6 +198,7 @@ impl Record {
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::VolumeVisibility { .. } => "volume_visibility",
+            Self::VolumeTrash { .. } => "volume_trash",
             Self::AppVisibility { .. } => "app_visibility",
             Self::DisplayName { .. } => "display_name",
             Self::HostedVolume { .. } => "hosted_volume",

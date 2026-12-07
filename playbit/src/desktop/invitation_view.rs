@@ -300,17 +300,10 @@ impl Shell {
         session: String,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let status = if self.joining {
+        let status: String = if self.joining {
             "Downloading the app and restoring shared data…".into()
-        } else if self.last_transfer.kind == TransferKind::Failed
-            && self.last_transfer.session.as_deref() == Some(session.as_str())
-        {
-            self.last_transfer
-                .message
-                .as_deref()
-                .filter(|message| !message.is_empty())
-                .map(|message| message.chars().take(512).collect::<String>())
-                .unwrap_or_else(|| "Couldn’t open your app. Try again when connected.".into())
+        } else if let Some(message) = self.visible_opening_error() {
+            message.chars().take(512).collect()
         } else {
             "Opening paused. Your app and saved data are retained.".into()
         };

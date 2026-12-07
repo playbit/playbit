@@ -72,7 +72,7 @@ pub(crate) fn validate(
         let revision = index::revision(bytes)?;
         !matches!(
             revision.change,
-            index::EntryChange::Created { .. } | index::EntryChange::Schema { .. }
+            index::EntryChange::Created { .. } | index::EntryChange::LegacySchema {}
         ) && revision.revision == source.revision
             && revision.origin_clock == source.clock
             && blake3::hash(bytes).as_bytes() == &source.source_digest
@@ -438,7 +438,7 @@ fn read_reference(
         || record.revision != revision
         || matches!(
             record.change,
-            index::EntryChange::Created { .. } | index::EntryChange::Schema { .. }
+            index::EntryChange::Created { .. } | index::EntryChange::LegacySchema {}
         )
         || super::event_id(entry, revision, *blake3::hash(&bytes).as_bytes())? != event
     {

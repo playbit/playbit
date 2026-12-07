@@ -90,6 +90,7 @@ struct Updates {
     reopen: bool,
     quitting: bool,
     dialog: Option<Dialog>,
+    notice_visible: bool,
     choices: async_channel::Sender<Choice>,
 }
 impl Global for Updates {}
@@ -112,7 +113,15 @@ enum Response {
 gpui::actions!(playbit_shell, [CheckForUpdates, Upgrade]);
 
 pub(super) fn setup(host: gpui::WeakEntity<super::Shell>, cx: &mut App) {
-    setup_for(host, crate::engine::profile::current().1, cx);
+    let channel = crate::engine::profile::current().1;
+    setup_for(host, channel, cx);
+    cx.on_quit_requested(move |cx| {
+        let finish = if channel.is_personal() { finish_personal_quit } else { quit_requested };
+        if !super::schema_editor::defer_quit(cx, finish, cancel_quit) {
+            finish(cx);
+        }
+    })
+    .expect("macOS deferred termination");
 }
 
 fn setup_for(host: gpui::WeakEntity<super::Shell>, channel: ReleaseChannel, cx: &mut App) {
@@ -133,6 +142,7 @@ fn setup_for(host: gpui::WeakEntity<super::Shell>, channel: ReleaseChannel, cx: 
         reopen: false,
         quitting: false,
         dialog: None,
+        notice_visible: false,
         choices,
     });
     cx.on_action(|_: &CheckForUpdates, cx| check(true, cx));
@@ -154,7 +164,6 @@ fn setup_for(host: gpui::WeakEntity<super::Shell>, channel: ReleaseChannel, cx: 
         cx.global_mut::<Updates>().reopen = true;
         cx.quit();
     });
-    cx.on_quit_requested(quit_requested).expect("macOS deferred termination");
     cx.observe_global::<Updates>(move |cx| {
         let _ = host.update(cx, |_, cx| cx.notify());
     })
@@ -225,20 +234,14 @@ fn check(explicit: bool, cx: &mut App) {
     start(Operation::Check, cx);
 }
 
-pub(super) fn channel_switch_ready(cx: &App) -> std::result::Result<(), String> {
-    if cx
-        .try_global::<Updates>()
-        .is_some_and(|updates| updates.busy || updates.quitting || updates.prepared.is_some())
-    {
-        return Err("Finish the current update before switching channels".into());
-    }
-    Ok(())
-}
-
 fn choose(choice: Choice, cx: &mut App) {
     let updates = cx.global_mut::<Updates>();
+    if updates.notice_visible && choice != Choice::Dismiss {
+        return;
+    }
     updates.dialog.take();
     if choice == Choice::Dismiss {
+        updates.notice_visible = false;
         updates.explicit = false;
         return;
     }
@@ -256,9 +259,24 @@ fn choose(choice: Choice, cx: &mut App) {
     }
 }
 
+fn present_notice(message: &str, cx: &mut App) {
+    let updates = cx.global_mut::<Updates>();
+    updates.explicit = true;
+    updates.notice_visible = true;
+    updates.dialog.take();
+    updates.dialog = Some(Dialog::new(
+        "Playbit update",
+        message,
+        &[("Dismiss", Choice::Dismiss)],
+        false,
+        0.,
+        updates.choices.clone(),
+    ));
+}
+
 fn present(cx: &mut App) {
     let updates = cx.global_mut::<Updates>();
-    if !updates.explicit {
+    if !updates.explicit || updates.notice_visible {
         return;
     }
     let (title, message, progress, available) = match &updates.state {
@@ -436,7 +454,7 @@ fn complete(result: std::result::Result<Response, String>, cx: &mut App) {
             events::prepared();
             updates.prepared = Some(version.clone());
             updates.state = State::Ready(version);
-            if updates.reopen {
+            if updates.reopen && !updates.notice_visible {
                 updates.dialog.take();
                 cx.quit();
                 return;
@@ -477,9 +495,18 @@ fn failed(error: String, cx: &mut App) {
         .detach();
 }
 
+fn finish_personal_quit(cx: &mut App) {
+    cx.reply_to_quit(true).expect("pending AppKit quit request");
+}
+
+fn cancel_quit(cx: &mut App) {
+    cx.global_mut::<Updates>().reopen = false;
+    cx.reply_to_quit(false).expect("pending AppKit quit request");
+}
+
 fn quit_requested(cx: &mut App) {
     if !crate::desktop::draft_lifecycle::retain_window_drafts(cx) {
-        cx.reply_to_quit(false).expect("pending AppKit quit request");
+        cancel_quit(cx);
         return;
     }
     if crate::desktop::drafts::defer_quit(cx) {
@@ -498,22 +525,33 @@ fn quit_requested(cx: &mut App) {
     }
     updates.quitting = true;
     let installation = updates.installation.clone().expect("prepared update has an installation");
-    let reopen = updates.reopen;
+    let reopen = std::mem::take(&mut updates.reopen);
     let handoff = cx.background_executor().spawn(async move {
         install::handoff(&installation, reopen).map_err(|error| error.to_string())
     });
     cx.spawn(async move |cx| {
         let result = handoff.await;
         let _ = cx.update(|cx| {
-            let allowed = result.is_ok();
-            if let Err(error) = result {
-                let updates = cx.global_mut::<Updates>();
-                updates.quitting = false;
-                updates.state = State::Ready(
-                    updates.prepared.clone().expect("handoff requires a prepared update"),
-                );
-                failed(error, cx);
-                present(cx);
+            let allowed = matches!(result, Ok(install::Handoff::Accepted));
+            match result {
+                Ok(install::Handoff::Accepted) => (),
+                Ok(install::Handoff::ReopenReserved) => {
+                    cx.global_mut::<Updates>().quitting = false;
+                    present_notice(
+                        "Another Playbit window has already requested reopening after this update. \
+                         This window will stay open. Quit it normally to let that window reopen.",
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    let updates = cx.global_mut::<Updates>();
+                    updates.quitting = false;
+                    updates.state = State::Ready(
+                        updates.prepared.clone().expect("handoff requires a prepared update"),
+                    );
+                    failed(error, cx);
+                    present(cx);
+                }
             }
             cx.reply_to_quit(allowed).expect("pending AppKit quit request");
         });
@@ -562,9 +600,7 @@ fn initialized(
     updates.prepared = ready.clone();
     updates.state = ready.clone().map(State::Ready).unwrap_or(State::Idle);
     if let Some(error) = error {
-        updates.explicit = true;
-        updates.state = State::Failed(error);
-        present(cx);
+        present_notice(&error, cx);
     } else {
         check(updates.explicit, cx);
     }

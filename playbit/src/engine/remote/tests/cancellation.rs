@@ -4,6 +4,65 @@ use crate::{
     network::ap::{Frame, frame_type, operation::SERVICE_DESTINATION, service, testing},
 };
 
+#[cfg(all(feature = "process", not(target_os = "ios")))]
+#[test]
+fn incognito_waits_for_sync_agreement_and_can_cancel_before_confirmation() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(directory.path()).unwrap();
+    let store = engine.services.store.clone();
+    let remote = engine.remote.as_mut().unwrap();
+    let _closed = connect_to_fake_ap(remote, &store);
+    assert!(remote.sync_connection.lock().unwrap().is_none());
+    let runtime = remote.runtime.clone();
+    let status = remote.connection_status.clone();
+    let blobs = remote.blob_transport();
+    let canceled = Canceled::default();
+    let active = Canceled::default();
+    let mut first = Box::pin(blobs.incognito_connection(&status, &canceled));
+    let mut second = Box::pin(blobs.incognito_connection(&status, &active));
+    runtime.block_on(async {
+        // Both preparations reach the live, authenticated transport before the AP receipt.
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("admitted before agreement"),
+            _ = &mut second => panic!("admitted before agreement"),
+            () = std::future::ready(()) => {}
+        }
+        canceled.raise();
+        assert!(first.await.err().unwrap().to_string().contains("canceled"));
+    });
+    remote.confirm_sync_agreement(&store).unwrap();
+    let connection = runtime.block_on(second).unwrap();
+    assert!(Arc::ptr_eq(&connection, remote.sync_connection.lock().unwrap().as_ref().unwrap()));
+}
+
+#[test]
+fn removing_a_watched_invitation_preserves_the_independent_sync_reply() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(directory.path()).unwrap();
+    let store = engine.services.store.clone();
+    let root = store.create_volume("World", true).unwrap();
+    let session = engine.create_session(crate::engine::tests::button_package(), root.id).unwrap();
+    let link = engine.invitation(&session.id).unwrap();
+    store.preview_invitation(&link, engine.channel()).unwrap();
+
+    let (sender, mut remote) = crate::engine::background::tests::transfer(&mut engine);
+    let _closed = connect_to_fake_ap(&mut remote, &store);
+    remote.connection = remote.authenticated_transport();
+    let ticket = crate::engine::background::tests::diagnostic_ticket(&mut engine);
+    engine.watch_invitation(session.id.clone(), false).unwrap();
+    store.remove_app(&session.app, true, false).unwrap();
+    sender.send((remote, Err("independent sync failed".into()), BTreeMap::new())).unwrap();
+    crate::engine::background::tests::notify(&engine);
+    engine.complete_background().unwrap();
+
+    assert!(engine.invitation_status().is_none());
+    assert_eq!(
+        engine.take_network_request(ticket).unwrap_err().to_string(),
+        "independent sync failed"
+    );
+}
+
 #[test]
 fn interrupted_agreement_preserves_bootstrap_and_reconnect_without_admitting_data() {
     use crate::network::ap::{APPLICATION_ERROR_RESTART, registration};
@@ -70,8 +129,8 @@ fn interrupted_agreement_preserves_bootstrap_and_reconnect_without_admitting_dat
             store.accept_agreement(store.account().id, registration::terms_digest()).unwrap();
         }
         let started = Instant::now();
-        let error =
-            if bootstrap { remote.sync(&store) } else { remote.reconnect(&store) }.unwrap_err();
+        let error = if bootstrap { remote.sync(&store) } else { remote.reconnect(&store, &[]) }
+            .unwrap_err();
         done.send(()).unwrap();
         server.join().unwrap();
         let retry =

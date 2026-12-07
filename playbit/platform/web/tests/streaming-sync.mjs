@@ -5,13 +5,12 @@ import assert from "node:assert/strict";
 import { bootstrap, createHost, entryId } from "./host-fixture.mjs";
 import { OpfsStore } from "../src/opfs-store.ts";
 import { fixture } from "./opfs-fixture.mjs";
-import { ABI as L } from "../src/guest-layout.ts";
 // Exceed two output chunks so cancellation interrupts the snapshot body.
 const title = "streamed ".repeat(80000), encoder = new TextEncoder();
 async function makeHost(seed, replica) {
     const files = fixture(), stores = new Map(Array.from({ length: 4 }, (_, i) => [i + 1, OpfsStore.empty(files.file(), files.resources)]));
     const profile = bootstrap(encodeId(new Uint8Array(16).fill(0x09)));
-    profile.root.share_key_with_service = profile.root.share_key_with_service = true;
+    profile.root.share_key_with_service = true;
     profile.replica_ids = [replica, replica + 1];
     if (seed) stores.set(65, OpfsStore.empty(files.file(), files.resources)); else profile.local = null;
     const runtime = await createHost(profile, stores, () => 1000);
@@ -25,17 +24,18 @@ async function makeHost(seed, replica) {
     return { ...runtime, e, input, output, files, errors: runtime.storageErrors, close() { e.pb_sync_finish(0); for (const store of stores.values()) store.close(); assert.equal(files.resources.bytes, 0); files.cleanup(); } };
 }
 const source = await makeHost(true, 1), target = await makeHost(false, 11);
-function editTitle() {
-    const object = 8 + L.entryHandle.size, field = object + 16;
-    const value = field + L.fieldInput.size, payload = value + L.valueInput.size;
-    const text = encoder.encode(title), input = new Uint8Array(payload + text.length), view = new DataView(input.buffer);
-    input.set(source.handle(), 8); input.fill(1, object, object + 16);
-    view.setUint32(field, L.fieldInput.size, true); input.fill(2, field + L.fieldInput.offsets.id, field + L.fieldInput.offsets.id + 16);
-    view.setUint32(field + L.fieldInput.offsets.values, value, true); view.setUint32(field + L.fieldInput.offsets.count, 1, true);
-    view.setUint32(field + L.fieldInput.offsets.stride, L.valueInput.size, true); view.setUint32(field + L.fieldInput.offsets.present, 1, true);
-    view.setUint32(value, L.valueInput.size, true); view.setUint32(value + L.valueInput.offsets.kind, 1, true);
-    view.setUint32(value + L.valueInput.offsets.length, text.length, true); view.setUint32(value + L.valueInput.offsets.data, payload, true); input.set(text, payload);
-    source.input(input); source.output(source.e.pb_web_object_edit(8, object, field, 1, L.fieldInput.size));
+function populate() {
+    const payload = encoder.encode(title);
+    for (let at = 0; at < payload.length; at += 60 * 1024) {
+        const value = payload.subarray(at, at + 60 * 1024);
+        const key = encoder.encode(`sample-${at}`);
+        const input = new Uint8Array(40 + key.length + value.length);
+        input.set(source.handle(), 8);
+        input.set(key, 40);
+        input.set(value, 40 + key.length);
+        source.input(input);
+        source.output(source.e.pb_web_kv_put(8, 40, key.length, 40 + key.length, value.length));
+    }
 }
 function transfer(slot, cancel = false) {
     let request = target.output(target.e.pb_sync_begin(slot, 0)); source.output(source.e.pb_sync_begin(slot, 1));
@@ -69,7 +69,7 @@ try {
     transfer(1); transfer(2);
     target.stores.set(65, OpfsStore.empty(target.files.file(), target.files.resources)); target.register(entryId);
     assert.equal(target.read(), -6, "index arrival cannot expose an empty backing");
-    editTitle();
+    populate();
     const initialEnd = target.stores.get(65).end;
     assert(transfer(65, true).cancelled); assert.equal(target.stores.get(65).end, initialEnd);
     assert(target.files.resources.staging.every(value => !value.busy)); assert.equal(target.files.resources.transactions, 0); assert.equal(target.files.resources.pins, 0);

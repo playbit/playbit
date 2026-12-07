@@ -563,6 +563,8 @@ impl Output {
     }
 }
 struct Slot {
+    #[cfg(feature = "connected-engine")]
+    _session_owner: Option<Arc<str>>,
     handle: Handle,
     inputs: async_channel::Receiver<Message>,
     ready_output: std::cell::RefCell<Option<ready_output::Pending>>,
@@ -586,6 +588,7 @@ impl Worker {
         profile: PathBuf,
         engine: PathBuf,
         fuel_limit: Option<std::num::NonZeroU64>,
+        private_path: Option<PathBuf>,
         resolve: impl FnOnce()
             -> Result<Option<crate::engine::session_instance::SessionInstance>, String>
         + Send
@@ -598,21 +601,40 @@ impl Worker {
         let worker_stop = stop.clone();
         let worker_wake = wake.clone();
         let thread = std::thread::Builder::new().name("guest-owner".into()).spawn(move || {
-            let result = initialize_guest_engine(
-                &profile,
-                &engine,
-                &worker_wake,
-                &receive,
-                &send,
-                &worker_stop,
-            )
-            .and_then(|started| {
+            let started = if private_path.is_some() {
+                // The CLI's reservation owns the running engine incarnation.
+                Ok(GuestEngine::Ready(None))
+            } else {
+                initialize_guest_engine(
+                    &profile,
+                    &engine,
+                    &worker_wake,
+                    &receive,
+                    &send,
+                    &worker_stop,
+                )
+            };
+            let result = started.and_then(|started| {
                 let GuestEngine::Ready(child) = started else {
                     let _ = send.send_blocking(Output::Closed(0));
                     return Ok(());
                 };
+                let _recorder = private_path.as_ref().and_then(|path| {
+                    match crate::trace::Recorder::private(path, &path.join(crate::paths::TRACE)) {
+                        Ok(recorder) => Some(recorder),
+                        Err(error) => {
+                            crate::diagnostic!("Private trace recording unavailable: {error}");
+                            None
+                        }
+                    }
+                });
                 let prepared = resolve().map_err(Failure::from).and_then(|instance| {
                     let Some(instance) = instance else { return Ok(None) };
+                    if private_path.is_some() {
+                        // Guest zoom stays in this process. The temporary recorder owns its
+                        // local source, including app scopes registered during VM startup.
+                        return Ok(Some(instance));
+                    }
                     let root = Some(instance.root);
                     let crate::engine::reply::Reply::UiZoom { scale, .. } =
                         crate::engine::ipc::call_archive(
@@ -648,7 +670,7 @@ impl Worker {
                     Ok(Some(instance)) => own_guest(
                         profile,
                         (engine, child),
-                        GuestLaunch { instance, fuel_limit },
+                        GuestLaunch { instance, fuel_limit, private_path },
                         worker_wake,
                         receive,
                         &send,
@@ -659,7 +681,13 @@ impl Worker {
                         Ok(())
                     }
                     Err(error) if engine_endpoint_absent(&profile) => {
-                        close_disconnected_guest(&profile, None, &error.details, 0, &send);
+                        close_disconnected_guest(
+                            private_path.as_deref().unwrap_or(&profile),
+                            None,
+                            &error.details,
+                            0,
+                            &send,
+                        );
                         Ok(())
                     }
                     Err(error) => Err(error),
@@ -689,8 +717,17 @@ impl Worker {
         profile: PathBuf,
         prepare: impl FnOnce(&Services) -> Result<Vec<Launch>, String> + Send + 'static,
     ) -> std::io::Result<Self> {
+        // SAFETY: start forwards the caller's callback lifetime contract.
+        unsafe { Self::start_with_capacity(profile, prepare, OUTPUT_CAPACITY) }
+    }
+    #[allow(unsafe_code, reason = "The native host retains callback code through worker join.")]
+    unsafe fn start_with_capacity(
+        profile: PathBuf,
+        prepare: impl FnOnce(&Services) -> Result<Vec<Launch>, String> + Send + 'static,
+        output_capacity: usize,
+    ) -> std::io::Result<Self> {
         let (wake, receive) = mpsc::sync_channel(1);
-        let (send, output) = async_channel::bounded(OUTPUT_CAPACITY);
+        let (send, output) = async_channel::bounded(output_capacity);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_wake = wake.clone();
@@ -844,6 +881,7 @@ impl Drop for Worker {
 struct GuestLaunch {
     instance: crate::engine::session_instance::SessionInstance,
     fuel_limit: Option<std::num::NonZeroU64>,
+    private_path: Option<PathBuf>,
 }
 
 #[cfg(feature = "process")]
@@ -900,12 +938,26 @@ fn own_guest(
 ) -> Result<(), Failure> {
     use crate::engine::guest_host::EventEnd;
     use crate::engine::gui_guest::Guest;
-    let GuestLaunch { instance, fuel_limit } = launch;
+    let GuestLaunch { instance, fuel_limit, private_path } = launch;
+    let diagnostics = private_path.as_deref().unwrap_or(&profile);
     let (engine, child) = engine;
     // Bind before claim becomes visible, so a tool observing the verified
     // owner can wait for initial logs without racing endpoint installation.
-    let controls = super::control::Server::start(&profile, instance.id, output.clone())
-        .map_err(|error| error.to_string())?;
+    let controls = match super::control::Server::start(
+        &profile,
+        instance.id,
+        output.clone(),
+        private_path.is_some(),
+    ) {
+        Ok(controls) => controls,
+        Err(error) if private_path.is_some() => {
+            // With no lifetime observer there is no owner to dismiss a startup alert.
+            crate::diagnostic!("Incognito GUI could not start: {error}");
+            let _ = output.send_blocking(Output::Closed(0));
+            return Ok(());
+        }
+        Err(error) => return Err(error.to_string().into()),
+    };
     let publisher = controls.publisher();
     let host_wake = wake.clone();
     let mut guest = match Guest::open(
@@ -916,12 +968,16 @@ fn own_guest(
         Arc::new(move || {
             let _ = host_wake.try_send(());
         }),
-        crate::engine::gui_guest::GuestOptions { fuel_limit, renderer: GuestRenderer::AppKit },
+        crate::engine::gui_guest::GuestOptions {
+            fuel_limit,
+            renderer: GuestRenderer::AppKit,
+            private_path: private_path.clone(),
+        },
     ) {
         Ok(guest) => guest,
         Err(error) => {
             if let Some(reason) = disconnected_engine(&profile, error.downcast_ref(), true) {
-                close_disconnected_guest(&profile, Some(instance.id), &reason, 0, output);
+                close_disconnected_guest(diagnostics, Some(instance.id), &reason, 0, output);
                 return Ok(());
             }
             return Err(error.to_string().into());
@@ -938,6 +994,7 @@ fn own_guest(
         stop: &stop,
         backoff: Default::default(),
         fuel_limit,
+        private_path: private_path.as_deref(),
     };
     loop {
         let prior = guest.admission().clone();
@@ -975,7 +1032,7 @@ fn own_guest(
         let window_generation = presented.unwrap_or(0);
         if let Some(reason) = disconnect {
             close_disconnected_guest(
-                &profile,
+                diagnostics,
                 Some(prior.context.instance),
                 &reason,
                 window_generation,
@@ -992,8 +1049,8 @@ fn own_guest(
         if let Some(details) = file_drain.failure() {
             error.details = details.into();
         }
-        let stop_reason = presented.and_then(|_| file_drain.stop_reason());
-        let Some(recovered) = recovery.recover(&prior, error, window_generation, stop_reason)?
+        let Some(recovered) =
+            recovery.recover(&prior, error, presented, file_drain.stop_reason())?
         else {
             return Ok(());
         };
@@ -1040,6 +1097,7 @@ fn initialize_guest_engine(
         stop,
         backoff: Default::default(),
         fuel_limit: None,
+        private_path: None,
     };
     recovery.initialize()
 }
@@ -1055,6 +1113,7 @@ struct GuestRecovery<'a> {
     stop: &'a AtomicBool,
     backoff: crate::engine::restart::Backoff,
     fuel_limit: Option<std::num::NonZeroU64>,
+    private_path: Option<&'a std::path::Path>,
 }
 #[cfg(feature = "process")]
 impl GuestRecovery<'_> {
@@ -1118,10 +1177,23 @@ impl GuestRecovery<'_> {
         &mut self,
         prior: &crate::engine::session_instance::Admission,
         error: Failure,
-        generation: u64,
+        presented: Option<u64>,
         stop_reason: Option<crate::engine::service_events::StopReason>,
     ) -> Result<Option<crate::engine::gui_guest::Guest>, Failure> {
-        crate::platform::failure::log(self.profile, "app owner stopped", &error.details);
+        let stop_reason = if self.private_path.is_some() {
+            // A stale syscall can precede the selected-build event. Recovery asks this
+            // engine whether the run has changed builds or lost its data context.
+            let Some(reason) = stop_reason else { return Err(error) };
+            Some(reason)
+        } else {
+            presented.and(stop_reason)
+        };
+        let generation = presented.unwrap_or(0);
+        crate::platform::failure::log(
+            self.private_path.unwrap_or(self.profile),
+            "app owner stopped",
+            &error.details,
+        );
         let active = Arc::new(AtomicBool::new(true));
         self.output
             .send_blocking(Output::Recovering {
@@ -1161,17 +1233,23 @@ impl GuestRecovery<'_> {
                         failure.downcast_ref::<crate::engine::gui_guest::RecoveryError>(),
                         Some(crate::engine::gui_guest::RecoveryError::ContextUnavailable)
                     ) {
+                        let output = if self.private_path.is_some() {
+                            Output::Closed(generation)
+                        } else {
+                            Output::ContextUnavailable(generation)
+                        };
                         self.output
-                            .send_blocking(Output::ContextUnavailable(generation))
+                            .send_blocking(output)
                             .map_err(|_| "The app window stopped receiving owner completion")?;
                         return Ok(None);
                     }
                     if matches!(
                         failure.downcast_ref::<crate::engine::guest_host::EventEnd>(),
                         Some(crate::engine::guest_host::EventEnd::Disconnected(_))
-                    ) {
+                    ) || (self.private_path.is_some() && engine_endpoint_absent(self.profile))
+                    {
                         close_disconnected_guest(
-                            self.profile,
+                            self.private_path.unwrap_or(self.profile),
                             Some(prior.context.instance),
                             &failure.to_string(),
                             generation,
@@ -1181,7 +1259,7 @@ impl GuestRecovery<'_> {
                     }
                     error = failure.to_string().into();
                     crate::platform::failure::log(
-                        self.profile,
+                        self.private_path.unwrap_or(self.profile),
                         "automatic app reconstruction",
                         &format!("{failure:?}"),
                     );
@@ -1213,7 +1291,7 @@ impl GuestRecovery<'_> {
         };
         drain_guest_work(&drain, self.receive)?;
         close_disconnected_guest(
-            self.profile,
+            self.private_path.unwrap_or(self.profile),
             Some(instance),
             &reason.to_string(),
             generation,
@@ -1243,7 +1321,7 @@ impl GuestRecovery<'_> {
         stop_reason: Option<crate::engine::service_events::StopReason>,
     ) -> crate::engine::Result<crate::engine::gui_guest::Guest> {
         crate::engine::restart::reap(&mut self.child, self.profile);
-        if self.child.is_none() {
+        if self.child.is_none() && self.private_path.is_none() {
             crate::engine::launch::retain(
                 crate::engine::launch::start_for_desktop(self.profile, self.engine, true),
                 &mut self.child,
@@ -1259,6 +1337,7 @@ impl GuestRecovery<'_> {
             }),
             crate::engine::gui_guest::GuestOptions {
                 fuel_limit: self.fuel_limit,
+                private_path: self.private_path.map(std::path::Path::to_owned),
                 renderer: GuestRenderer::AppKit,
             },
             stop_reason,
@@ -1297,7 +1376,7 @@ fn run_guest(
         generation: guest.generation(),
         #[cfg(all(feature = "native-audio", target_os = "macos"))]
         audio_instance: Some(*guest.admission().context.instance.as_bytes()),
-        session: Some(guest.session_identity()),
+        session: guest.admission().session_reference.as_ref().map(|_| guest.session_identity()),
         #[cfg(all(target_os = "macos", feature = "process"))]
         startup: Some(Arc::new((profile.to_owned(), guest.admission().context))),
         pending: Arc::new(AtomicUsize::new(0)),
@@ -1656,6 +1735,8 @@ fn open_slot(
         quit_on_last_window,
     });
     Ok(Slot {
+        #[cfg(feature = "connected-engine")]
+        _session_owner: None,
         handle,
         inputs: receiver,
         ready_output: Default::default(),
@@ -1678,9 +1759,6 @@ unsafe fn run_connected(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    if prepared.launches.is_empty() || prepared.launches.len() > MAX_APPS {
-        return Err("A native host must launch between one and four apps".into());
-    }
     let data_wake = wake.clone();
     let mut apps = Apps::with_renderer(
         Arc::new(move || {
@@ -1691,12 +1769,12 @@ unsafe fn run_connected(
     let root = prepared
         .services
         .store
-        .session(&prepared.launches[0].session)
+        .session(&prepared.launches[0].0.session)
         .map_err(|error| error.to_string())?
         .root_volume;
     publish_zoom(&prepared.services, Some(root), output)?;
     let mut slots = Vec::with_capacity(MAX_APPS);
-    for launch in prepared.launches {
+    for (launch, owner) in prepared.launches {
         let title = launch.package.name().to_owned();
         // SAFETY: the caller guarantees exact package/callback identity and lifetime.
         let generation = unsafe {
@@ -1709,7 +1787,9 @@ unsafe fn run_connected(
             )
         }
         .map_err(|error| format!("Cannot attach native session: {error:?}"))?;
-        slots.push(open_slot(&mut apps, generation, title, &wake, output)?);
+        let mut slot = open_slot(&mut apps, generation, title, &wake, output)?;
+        slot._session_owner = Some(owner);
+        slots.push(slot);
     }
     drive(&mut apps, slots, receive, output, stop, |apps| {
         apps.received(&prepared.notifications.drain())

@@ -39,13 +39,13 @@ test("a full event queue defers readiness without repeating accepted I/O", async
     const events = [], work = createWork(events), data = new GuestData(work, () => {}, () => "revision");
     let executions = 0;
     work.beginTurn();
-    const slot = data.begin(4, 32, async () => { executions++; return { status: 0, value: "read" }; }, ok);
+    const slot = data.begin(20, 32, async () => { executions++; return { status: 0, value: "read" }; }, ok);
     for (let i = 0; i < 256; i++) work.queue({ kind: 2, target: 1, data: new Uint8Array() });
     await data.wait(); assert.equal(events.length, 256); assert.equal(executions, 1);
     work.poll(); data.flushReady(); data.flushReady();
     assert.equal(events.length, 256); assert.equal(events.filter(event => event.operation === slot).length, 1);
     while (work.poll()) {}
-    assert.equal(data.take(...parts(slot), 4, () => 0), 0);
+    assert.equal(data.take(...parts(slot), 20, () => 0), 0);
     work.endTurn(); assert.equal(work.pending, false);
 });
 

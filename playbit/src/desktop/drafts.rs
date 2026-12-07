@@ -22,20 +22,11 @@ struct Target {
     volume: Id,
     entry: Option<EntryId>,
     body: std::mem::Discriminant<BrowserDraftBody>,
-    object: Option<(Id, Id)>,
 }
 
 impl Target {
     fn of(draft: &BrowserDraft) -> Self {
-        Self {
-            volume: draft.volume,
-            entry: draft.entry,
-            body: std::mem::discriminant(&draft.body),
-            object: match &draft.body {
-                BrowserDraftBody::Record(record) => Some((record.type_id, record.object)),
-                _ => None,
-            },
-        }
+        Self { volume: draft.volume, entry: draft.entry, body: std::mem::discriminant(&draft.body) }
     }
 }
 
@@ -1075,34 +1066,15 @@ mod tests {
         let mut changed = first.clone();
         changed.entry = Some(EntryId::from_bytes([2; 15]).unwrap());
         assert!(state.upsert(changed).is_err());
-        let mut record = first.clone();
-        record.body = BrowserDraftBody::Record(crate::store::browser_drafts::RecordDraft {
-            type_id: Id::from_bytes([2; 16]),
-            object: Id::from_bytes([3; 16]),
-            fields: vec![],
-            values: vec![],
-            active_values: None,
-            changed_during_edit: false,
-        });
-        assert!(state.upsert(record.clone()).is_err());
         assert_eq!(state.records[&first.id].draft.as_deref(), Some(&first));
         assert!(state.pending.is_empty());
         assert!(state.remove(first.id));
-        assert!(state.upsert(record.clone()).is_err());
+        let mut changed = first.clone();
+        changed.volume = Id::from_bytes([2; 16]);
+        assert!(state.upsert(changed.clone()).is_err());
         let deletion = state.next_write().unwrap().unwrap();
         state.acknowledge(&deletion, None, true);
-        state.upsert(record.clone()).unwrap();
-        for type_change in [true, false] {
-            let mut changed = record.clone();
-            if let BrowserDraftBody::Record(value) = &mut changed.body {
-                if type_change {
-                    value.type_id = Id::from_bytes([4; 16]);
-                } else {
-                    value.object = Id::from_bytes([4; 16]);
-                }
-            }
-            assert!(state.upsert(changed).is_err());
-        }
+        state.upsert(changed).unwrap();
         let (mut state, mut editable) = loaded();
         if let BrowserDraftBody::Kv(value) = &mut editable.body {
             value.original_key = None;

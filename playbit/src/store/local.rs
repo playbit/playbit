@@ -1,5 +1,5 @@
 //! Persistent volume indexes, named databases, and independent retained blobs.
-//! Field edits, cache hits and blob sealing are data-plane paths. Cache admission
+//! KV writes, cache hits and blob sealing are data-plane paths. Cache admission
 //! owns each slot through opening and retirement; crypto and backend I/O stay
 //! outside the cache lock. Full kvdb verification is an explicit diagnostic.
 mod app_removal;
@@ -37,11 +37,19 @@ pub use entry_blobs::{BlobUploadPage, MAX_ENTRY_BLOB_BYTES};
 pub(crate) use file_namespace::FileStagingAccess;
 pub use file_namespace::{FileDestination, FilePublicationFailure};
 mod automatic;
+#[cfg(all(
+    feature = "connected-engine",
+    any(feature = "native-runtime", feature = "wasm-runtime")
+))]
+pub(crate) mod bloblog_outbox;
 mod initialization;
 mod publisher;
+#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+pub(crate) use automatic::GuestScopes;
 pub use automatic::{AutomaticVolumeSlot, AutomaticVolumeState, SessionCreation};
 mod key_value;
-mod objects;
+#[cfg(test)]
+mod legacy_kv_tests;
 mod operation_gate;
 mod payload_size;
 mod permission_preferences;
@@ -55,6 +63,8 @@ mod snapshot;
 mod ui_zoom;
 mod volume_actions;
 mod volume_invitations;
+mod volume_reclamation;
+mod volume_trash;
 pub use volume_invitations::{VolumeInvitationPolicy, VolumeInvitationPublication, VolumeListing};
 mod work_offline;
 mod world;
@@ -62,17 +72,19 @@ use crate::store::AppScope;
 use crate::store::account::Credentials;
 use crate::store::catalog::*;
 use crate::store::invitation::{Invitation, SEED_BYTES, Seed, SessionKeys};
-use crate::store::object_contract::{Acl, EntryAcl, ObjectFields, Permission, Schema, Value};
+use crate::store::object_contract::{Acl, EntryAcl, Permission};
 use crate::store::{
-    Account, Error, Id, ObjectPage, Result, RootInitialization, now_unix_secs, profile,
-    random_array,
+    Account, Error, Id, Result, RootInitialization, now_unix_secs, profile, random_array,
 };
 use kvdb::redb::RedbStorage;
 use kvdb::{CreateOptions, Db};
+pub(crate) use recovery_catalog::WorldRecovery;
 pub use recovery_catalog::{AccountKeyBackup, RecoveryState, RecoveryUpload};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use snapshot::VolumeSnapshot;
+#[cfg(all(not(target_os = "ios"), feature = "process"))]
+pub(crate) use snapshot::{IncognitoCleanup, IncognitoPreparation};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -812,15 +824,40 @@ fn preflight_operations(
     Ok(())
 }
 
+type VolumeGuards<'a> = [Option<operation_gate::OperationGuard<'a>>; MAX_OPERATION_VOLUMES];
+
+struct AccessGuards<'a> {
+    _private: VolumeGuards<'a>,
+    _source: Option<Box<VolumeGuards<'a>>>,
+}
+
+struct SourceLocks<'a> {
+    _consent: std::sync::RwLockReadGuard<'a, ()>,
+    handles: [Option<VolumeOperation>; MAX_OPERATION_VOLUMES],
+}
+
 struct OperationLocks<'a> {
+    source: Option<Box<SourceLocks<'a>>>,
     // Dropped after callers' borrowed volume guards, preserving consent until commit.
     _consent: Option<std::sync::RwLockReadGuard<'a, ()>>,
     handles: [Option<VolumeOperation>; MAX_OPERATION_VOLUMES],
 }
 impl OperationLocks<'_> {
-    fn lock(&self) -> Result<[Option<operation_gate::OperationGuard<'_>>; MAX_OPERATION_VOLUMES]> {
+    fn lock(&self) -> Result<AccessGuards<'_>> {
+        // The canonical profile's gates always precede run-local gates.
+        // Source policy withdrawal therefore waits for already-admitted private operations.
+        let source = self
+            .source
+            .as_ref()
+            .map(|locks| Self::lock_handles(&locks.handles).map(Box::new))
+            .transpose()?;
+        Ok(AccessGuards { _private: Self::lock_handles(&self.handles)?, _source: source })
+    }
+    fn lock_handles(
+        handles: &[Option<VolumeOperation>; MAX_OPERATION_VOLUMES],
+    ) -> Result<VolumeGuards<'_>> {
         let mut guards = std::array::from_fn(|_| None);
-        for (slot, handle) in guards.iter_mut().zip(&self.handles) {
+        for (slot, handle) in guards.iter_mut().zip(handles) {
             if let Some(handle) = handle {
                 *slot = Some(handle.lock()?);
             }
@@ -886,7 +923,7 @@ enum RecoveryPersistence {
 pub struct LocalStore {
     path: PathBuf,
     blob_cache_path: PathBuf,
-    metadata: Database,
+    metadata: Arc<Database>,
     #[cfg(feature = "app-host")]
     session_catalog_epoch: Arc<kvdb::redb::WriteEpoch>,
     #[cfg(feature = "app-host")]
@@ -900,6 +937,8 @@ pub struct LocalStore {
     volume_invitation_policy_events: tokio::sync::broadcast::Sender<Id>,
     #[cfg(any(feature = "connected-engine", feature = "native-runtime"))]
     guest_display_name: tokio::sync::watch::Sender<String>,
+    #[cfg(any(feature = "ios", all(target_os = "ios", feature = "file-provider")))]
+    pub(crate) reclamation_ready: Arc<tokio::sync::Notify>,
     volume_names_generation: std::sync::atomic::AtomicU64,
     // Lock order: account authority/consent -> sorted unique volume operations
     // -> short profile mutation -> blob cache -> open cache -> database txn.
@@ -935,7 +974,7 @@ pub struct LocalStore {
     file_namespace_cache: crate::store::volume_index::NamespaceCache<RedbStorage>,
     #[cfg(test)]
     #[allow(clippy::type_complexity, reason = "The test hook mirrors this operation directly.")]
-    after_edit_read: Mutex<Option<Arc<dyn Fn(Id) + Send + Sync>>>,
+    before_kv_commit: Mutex<Option<Arc<dyn Fn(Id) + Send + Sync>>>,
     /// Fault injection for the build upload durability ordering: stop after the
     /// retained file is renamed, before the fsync that publishes its entry.
     #[cfg(test)]
@@ -947,10 +986,13 @@ pub struct LocalStore {
     /// Opening a database file costs about a millisecond whatever its size,
     /// while reading from one already open costs about a microsecond, and a
     /// single request reads from as many as three of them.
-    open: Mutex<OpenDatabases>,
+    open: Arc<Mutex<OpenDatabases>>,
     open_ready: Condvar,
     // Retain ownership until databases and caches have been released.
-    _lock: ProfileLock,
+    _lock: Arc<ProfileLock>,
+    // Last field: the private worker's pins become the only store-owned handles
+    // after the metadata, cache and profile lock references above are released.
+    incognito_directory: Option<snapshot::Incognito>,
 }
 impl LocalStore {
     /// Read-only admission for startup owners before any persisted intent can
@@ -1035,23 +1077,53 @@ impl LocalStore {
             handles[next] = Some(handle);
             next += 1;
         }
-        Ok(OperationLocks { _consent: None, handles })
+        Ok(OperationLocks { _consent: None, handles, source: None })
     }
     fn access_operations(&self, access: &Access, volume: Id) -> Result<OperationLocks<'_>> {
+        self.lock_access_dependencies(access, volume, false)
+    }
+    fn lock_access_dependencies(
+        &self,
+        access: &Access,
+        volume: Id,
+        session_control: bool,
+    ) -> Result<OperationLocks<'_>> {
         // Account quarantine and consent withdrawal both wait for admitted
         // operations. A later dispatch rechecks the persistent authority fence.
         let consent = self.lock_account_authority()?;
         let Some(id) = &access.session_id else {
             let mut locks = self.operations(&[volume])?;
             locks._consent = Some(consent);
+            if self.is_incognito() {
+                locks.source = self.incognito_locks(&[volume])?;
+            }
             return Ok(locks);
         };
         // Discovery only. The operation's existing authorize call rereads all
         // mutable admission state after these immutable dependency IDs are locked.
         let session = self.session(id)?;
+        let volume = if session_control && session.is_distinct_world(volume) {
+            session.replica_volume()
+        } else {
+            volume
+        };
         let mut locks = self.operations(&[volume, session.replica_volume()])?;
         locks.handles[2] = Some(self.session_operation(id)?);
         locks._consent = Some(consent);
+        if self.is_incognito() {
+            let dependencies = [volume, session.replica_volume()];
+            let sources =
+                if session.shared_volume.is_none() && self.has_implicit_local_root(&session)? {
+                    if session_control && volume == session.root_volume {
+                        &[][..]
+                    } else {
+                        &dependencies[..1]
+                    }
+                } else {
+                    &dependencies[..]
+                };
+            locks.source = self.incognito_locks(sources)?;
+        }
         Ok(locks)
     }
     fn session_operation(&self, id: &str) -> Result<VolumeOperation> {
@@ -1211,7 +1283,7 @@ impl LocalStore {
             installation: profile::installation(&metadata)?,
             #[cfg(any(feature = "connected-engine", feature = "native-runtime"))]
             guest_display_name: Self::open_guest_display_name(&metadata)?,
-            metadata,
+            metadata: Arc::new(metadata),
             #[cfg(feature = "app-host")]
             session_catalog_epoch,
             #[cfg(feature = "app-host")]
@@ -1222,6 +1294,8 @@ impl LocalStore {
             changes: changes()?,
             #[cfg(feature = "connected-engine")]
             volume_invitation_policy_events: tokio::sync::broadcast::channel(32).0,
+            #[cfg(any(feature = "ios", all(target_os = "ios", feature = "file-provider")))]
+            reclamation_ready: Default::default(),
             volume_names_generation: std::sync::atomic::AtomicU64::new(0),
             profile: Mutex::new(()),
             desktop_preview: Mutex::new(None),
@@ -1239,17 +1313,18 @@ impl LocalStore {
             session_operations: Mutex::new(BTreeMap::new()),
             file_namespace_cache: Default::default(),
             #[cfg(test)]
-            after_edit_read: Mutex::new(None),
+            before_kv_commit: Mutex::new(None),
             #[cfg(test)]
             before_build_fsync: Mutex::new(None),
             #[cfg(test)]
             before_creation_commit: Mutex::new(None),
-            open: Mutex::new(OpenDatabases {
+            open: Arc::new(Mutex::new(OpenDatabases {
                 trace_uses: crate::trace::Gauge::new("storage.cache_uses", 0),
                 ..OpenDatabases::default()
-            }),
+            })),
             open_ready: Condvar::new(),
-            _lock: lock,
+            _lock: Arc::new(lock),
+            incognito_directory: None,
         };
         Self::finish_open(store)
     }
@@ -1276,6 +1351,7 @@ impl LocalStore {
             return Err(Error::InvalidInput("local account key is missing from the profile"));
         }
         store.recover_root_initialization()?;
+        store.resume_world_recovery()?;
         store.recover_volume_duplication()?;
         store.recover_received_publications()?;
         for volume in store.pending_volume_names()? {
@@ -1379,12 +1455,24 @@ impl LocalStore {
     pub fn bind_authenticated_account(&mut self, id: Id) -> Result<()> {
         self.validate_account_binding(id)?;
         if id == self.account.id {
-            return Ok(());
+            return self.mark_account_authenticated();
         }
         let mut account = self.account.clone();
         account.id = id;
-        put(&self.metadata, b"account", &account)?;
+        let mut tx = self.metadata.begin_write(now_unix_secs())?;
+        tx.put(b"account", &encode(&account)?)?;
+        tx.put(b"account-authenticated", &[])?;
+        tx.commit()?;
         self.account = account;
+        Ok(())
+    }
+    pub(crate) fn mark_account_authenticated(&self) -> Result<()> {
+        let _profile = self.lock_profile()?;
+        if !self.metadata.begin_read()?.has(b"account-authenticated")? {
+            let mut tx = self.metadata.begin_write(now_unix_secs())?;
+            tx.put(b"account-authenticated", &[])?;
+            tx.commit()?;
+        }
         Ok(())
     }
     pub fn account_seed(&self) -> Result<[u8; 32]> {
@@ -1758,6 +1846,17 @@ impl LocalStore {
         let mut pending: PendingInvitation = required(&self.metadata, &key)?;
         pending.paused = paused;
         put(&self.metadata, key.as_bytes(), &pending)
+    }
+    /// A background watch can outlive its pending record after account removal.
+    #[cfg(feature = "app-host")]
+    pub(crate) fn invitation_watch_inputs(&self, id: &str) -> Result<Option<(Vec<u8>, bool)>> {
+        let pending = match self.pending_invitation(id) {
+            Ok(pending) => pending,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let proof = SessionKeys::derive(&pending.seed)?.proof(self.account.id);
+        Ok(Some((proof, pending.invitation.is_none())))
     }
     pub fn pending_invitation_proof(&self, session_id: &str, account: Id) -> Result<Vec<u8>> {
         let pending = self.pending_invitation(session_id)?;
@@ -2410,9 +2509,40 @@ impl LocalStore {
                 "sharing new app sessions requires encrypted synchronization, which is not supported yet",
             ));
         }
-        Ok(self.stored_session(id)?.invitation.link(channel))
+        let (invitation, status) = self.registered_invitation(id)?;
+        match status {
+            Some(WorldLink::Pending(_)) => Err(Error::InvalidInput(Error::PENDING_WORLD_LINK)),
+            Some(WorldLink::Stale) => Err(Error::InvalidInput(Error::STALE_WORLD_LINK)),
+            None => Ok(invitation.link(channel)),
+        }
+    }
+    /// A repaired session's seed stays valid while the AP registration resolves.
+    #[cfg(any(test, feature = "app-host", feature = "desktop-ui"))]
+    pub(crate) fn retained_invitation(
+        &self,
+        id: &str,
+        channel: crate::release_channel::ReleaseChannel,
+    ) -> Result<Option<String>> {
+        let (invitation, status) = self.registered_invitation(id)?;
+        Ok(status.is_none().then(|| invitation.link(channel)))
+    }
+    fn registered_invitation(&self, id: &str) -> Result<(Invitation, Option<WorldLink>)> {
+        self.require_account_authority()?;
+        validate_version(id)?;
+        let read = self.metadata.begin_read()?;
+        let stored: StoredSession = decode(
+            &read
+                .get(format!("session/{id}").as_bytes())?
+                .ok_or(Error::NotFound("local record"))?,
+        )?;
+        let status =
+            read.get(WorldLink::key(id).as_bytes())?.map(|value| decode(&value)).transpose()?;
+        Ok((stored.invitation, status))
     }
     pub fn session_seed(&self, id: &str) -> Result<Seed> {
+        if self.is_incognito() {
+            return Err(Error::AccessDenied("incognito sessions have no invitation"));
+        }
         self.require_account_authority()?;
         if let Some(local) = self.local_session(id)? {
             return Ok(local.seed);
@@ -2438,6 +2568,13 @@ impl LocalStore {
     }
     /// Remove only the acknowledged operation. Registration does not acknowledge content.
     pub fn acknowledge_pending(&self, operation: &PendingOperation) -> Result<()> {
+        self.finish_pending_registration(operation, None)
+    }
+    pub(crate) fn finish_pending_registration(
+        &self,
+        operation: &PendingOperation,
+        original_world_envelope: Option<&[u8]>,
+    ) -> Result<()> {
         let _guard = self.lock_profile()?;
         let key = format!("pending/{}", operation.id);
         let mut tx = self.metadata.begin_write(now_unix_secs())?;
@@ -2448,6 +2585,13 @@ impl LocalStore {
         drop(value);
         if let PendingKind::UploadBuild { build_id, .. } = &operation.operation {
             tx.put(format!("uploaded-build/{build_id}").as_bytes(), &[])?;
+        }
+        if let PendingKind::RegisterSession { session, .. } = &operation.operation {
+            WorldLink::acknowledge(&mut tx, &session.id, operation.id, original_world_envelope)?;
+        } else if original_world_envelope.is_some() {
+            return Err(Error::InvalidInput(
+                "original World receipt requires a session registration",
+            ));
         }
         tx.del(key.as_bytes())?;
         {
@@ -2817,32 +2961,17 @@ impl LocalStore {
         }
         let mut session = self.session(id)?;
         let local = self.has_automatic_scopes(id)?;
-        if let Some(retained) = retained
-            && (!local
-                || access.account != self.account.id
-                || access.build_id.as_deref() != Some(retained.resolved_build_id.as_str())
-                || !session.same_identity(retained))
-        {
-            return Err(Error::AccessDenied("retained File session identity changed"));
-        }
-        if local
-            && access.build_id.as_deref().is_some_and(|build| build != session.resolved_build_id)
-            && retained.is_none()
-        {
-            return Err(Error::AccessDenied("local session build changed"));
-        }
-        if let Some(version) = &access.build_id {
-            session.resolved_build_id = version.clone();
-        }
+        self.select_access_build(access, &mut session, local, retained)?;
+        let source_root = self.is_incognito()
+            && self.check_incognito_binding(access, &session, Some(index.volume.id))?;
         let world = session.is_distinct_world(index.volume.id);
         if world && index.volume.owner != self.account.id {
             self.check_world_admission(&session)?;
-            index.admit_world(access.account, &session)?;
+            self.admit_local_world(index, access.account, &session, source_root)?;
         }
         let grant = if session.replica_volume() != index.volume.id
             && !world
-            && !(local
-                && self.automatic_volumes(id)?.iter().any(|slot| slot.volume == index.volume.id))
+            && !self.admits_automatic_data(access, &session, index.volume.id)?
         {
             Some(self.personal_grant(access, &session, index.volume.id)?)
         } else {
@@ -2864,12 +2993,45 @@ impl LocalStore {
         } else {
             self.index(session.replica_volume())?
         };
-        root.admit(access.account, &session, session.replica_volume())?;
+        if source_root && root.volume.id == session.root_volume {
+            // The source already checked current provisioning for this exact build.
+            root.validate_replica_binding(&session, session.replica_volume())?;
+        } else {
+            root.admit(access.account, &session, session.replica_volume())?;
+        }
         if session.replica_volume() != index.volume.id {
             self.check_participant(session.replica_volume(), access.account)?;
         }
         Ok(grant)
     }
+
+    fn select_access_build(
+        &self,
+        access: &Access,
+        session: &mut Session,
+        local: bool,
+        retained: Option<&Session>,
+    ) -> Result<()> {
+        if let Some(retained) = retained
+            && (!local
+                || access.account != self.account.id
+                || access.build_id.as_deref() != Some(retained.resolved_build_id.as_str())
+                || !session.same_identity(retained))
+        {
+            return Err(Error::AccessDenied("retained File session identity changed"));
+        }
+        if local
+            && access.build_id.as_deref().is_some_and(|build| build != session.resolved_build_id)
+            && retained.is_none()
+        {
+            return Err(Error::AccessDenied("local session build changed"));
+        }
+        if let Some(version) = &access.build_id {
+            session.resolved_build_id = version.clone();
+        }
+        Ok(())
+    }
+
     fn check_participant(&self, volume: Id, account: Id) -> Result<()> {
         let revocations = self.db(volume, crate::store::DatabaseId::Revocations)?;
         if revocations.begin_read()?.has(account.to_string().as_bytes())? {
@@ -2892,6 +3054,7 @@ impl LocalStore {
         permission: Permission,
         retained: Option<&Session>,
     ) -> Result<()> {
+        self.incognito_permission(access, index.volume.id, None, permission)?;
         if permission != Permission::ManagePermissions {
             self.check_authority(access, index.volume.id, None)?;
         }
@@ -2904,7 +3067,7 @@ impl LocalStore {
         index.authorize(self.data_actor(access, index.volume())?, permission)
     }
     /// Replace only this human subject's volume grant, preserving other grants
-    /// and object overrides. Authorization and read/modify/write share one gate.
+    /// and entry overrides. Authorization and read/modify/write share one gate.
     pub fn grant_volume(
         &self,
         access: &Access,
@@ -3243,6 +3406,48 @@ fn create_db(path: &Path, key: Option<[u8; 32]>, page_cache_bytes: usize) -> Res
 fn get<T: DeserializeOwned>(db: &Database, key: &[u8]) -> Result<Option<T>> {
     db.begin_read()?.get(key)?.map(|value| decode(&value)).transpose()
 }
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorldLink {
+    Pending(Id),
+    Stale,
+}
+impl WorldLink {
+    fn key(session: &str) -> String {
+        format!("recovered-world-link/{session}")
+    }
+    fn acknowledge(
+        tx: &mut kvdb::WriteTxn<'_, RedbStorage>,
+        session: &str,
+        operation: Id,
+        original: Option<&[u8]>,
+    ) -> Result<()> {
+        let evidence_key = format!("world-registration-original/{operation}");
+        let link_key = Self::key(session);
+        let status = tx.get(link_key.as_bytes())?.map(|value| decode(&value)).transpose()?;
+        let Some(evidence) = tx.get(evidence_key.as_bytes())? else {
+            if original.is_some() || matches!(status, Some(Self::Pending(_))) {
+                return Err(Error::InvalidInput("missing original World registration"));
+            }
+            return Ok(());
+        };
+        if status != Some(Self::Pending(operation))
+            || original.is_some_and(|bytes| bytes != evidence.as_ref())
+        {
+            return Err(Error::InvalidInput(
+                "repaired World registration differs from its receipt",
+            ));
+        }
+        drop(evidence);
+        if original.is_some() {
+            tx.put(link_key.as_bytes(), &encode(&Self::Stale)?)?;
+        } else {
+            tx.del(link_key.as_bytes())?;
+        }
+        tx.del(evidence_key.as_bytes())?;
+        Ok(())
+    }
+}
 fn required<T: DeserializeOwned>(db: &Database, key: impl AsRef<[u8]>) -> Result<T> {
     get(db, key.as_ref())?.ok_or(Error::NotFound("local record"))
 }
@@ -3287,14 +3492,14 @@ fn generate_account() -> Result<(Account, [u8; 32])> {
     let key = Ed25519KeyPair::from_seed_unchecked(&secret)
         .map_err(|_| Error::Internal("could not construct the account signing key"))?;
     let account = Account {
-        id: Id::from_bytes(
-            blake3::hash(key.public_key().as_ref()).as_bytes()[..16]
-                .try_into()
-                .expect("checked fixed-width field has the destination width"),
-        ),
+        id: device_account_id(key.public_key().as_ref()),
         public_key: hex(key.public_key().as_ref()),
     };
     Ok((account, secret))
+}
+
+pub(crate) fn device_account_id(public_key: &[u8]) -> Id {
+    Id::from_bytes(blake3::hash(public_key).as_bytes()[..16].try_into().expect("account ID width"))
 }
 
 fn io(error: std::io::Error) -> Error {
@@ -3315,9 +3520,7 @@ mod tests {
     mod profile_lock;
     pub(super) mod received;
     mod session_list;
-    use crate::store::object_contract::{
-        FieldCell, FieldDeclaration, Grant, Principal, Subject, TypeDeclaration, ValueType,
-    };
+    use crate::store::object_contract::{Grant, Principal, Subject};
     fn encrypted_bytes(
         store: &LocalStore,
         access: &Access,
@@ -3349,7 +3552,7 @@ mod tests {
     fn pull(source: &Database, target: &Database) {
         merge_replica(&std::env::temp_dir(), source, target, kvdb::sync::Lww, |_| Ok(())).unwrap();
     }
-    fn sync_volume(source: &LocalStore, target: &LocalStore, volume: Id) {
+    pub(super) fn sync_volume(source: &LocalStore, target: &LocalStore, volume: Id) {
         let mut after = None;
         loop {
             let page = source.replication_database_page(volume, after).unwrap();
@@ -3454,11 +3657,9 @@ mod tests {
                 !policy.permissions.permits(Some(Principal::Human(account)), Permission::Write)
             );
         }
-        assert!(store.schema(&Access::owner(bob), data(&store, root.id)).is_ok());
+        assert!(store.kv_keys(&Access::owner(bob), data(&store, root.id), None, None, 1).is_ok());
         assert!(
-            store
-                .establish_schema(&Access::owner(bob), data(&store, root.id), &Schema::default())
-                .is_err()
+            store.kv_put(&Access::owner(bob), data(&store, root.id), b"key", b"value").is_err()
         );
         assert!(store.grant_volume(&Access::owner(bob), root.id, anne, true).is_err());
         assert_eq!(store.index(root.id).unwrap().permissions, policy.permissions);
@@ -3534,12 +3735,7 @@ mod tests {
         let samples: usize = if qualify { 1000 } else { 8 };
         for n in 0..32 {
             store
-                .create_object_with_fields(
-                    &owner,
-                    data(&store, root.id),
-                    id(1),
-                    &title(&format!("Task {n}")),
-                )
+                .insert_row(&owner, data(&store, root.id), (format!("Task {n}")).as_bytes())
                 .unwrap();
         }
         for count in [1, 32, 256] {
@@ -3996,7 +4192,7 @@ mod tests {
         assert!(bob.pending_operations().unwrap().is_empty());
     }
     #[test]
-    fn independent_replica_creations_merge_catalog_and_fields_and_ack_tracks_exact_root() {
+    fn independent_replica_creations_merge_catalog_and_values_and_ack_tracks_exact_root() {
         let (_alice_dir, alice, root, access) = setup();
         let version = crate::identifier::encode(&[0xef; 32]);
         alice.provision_version(&access, root.id, &version).unwrap();
@@ -4034,34 +4230,16 @@ mod tests {
         sync_volume(&alice, &bob, root.id);
         sync_volume(&alice, &bob, session.root_volume);
         let bob_access = Access::session(bob.account.id, &session.id);
-        let a = alice
-            .create_object_with_fields(
-                &access,
-                data(&alice, root.id),
-                id(1),
-                &title("Alice offline"),
-            )
-            .unwrap();
-        let b = bob
-            .create_object_with_fields(
-                &bob_access,
-                data(&bob, root.id),
-                id(1),
-                &title("Bob offline"),
-            )
-            .unwrap();
+        let a = alice.insert_row(&access, data(&alice, root.id), b"Alice offline").unwrap();
+        let b = bob.insert_row(&bob_access, data(&bob, root.id), b"Bob offline").unwrap();
         sync_volume(&alice, &bob, root.id);
         sync_volume(&bob, &alice, root.id);
         assert_eq!(
-            alice
-                .query_objects(&access, data(&alice, root.id), id(1), None, 10)
-                .unwrap()
-                .objects
-                .len(),
+            alice.kv_keys(&access, data(&alice, root.id), None, None, 10).unwrap().keys.len(),
             2
         );
-        assert_eq!(alice.read_object(&access, data(&alice, root.id), b.object_id).unwrap(), b);
-        assert_eq!(bob.read_object(&bob_access, data(&bob, root.id), a.object_id).unwrap(), a);
+        assert_eq!(alice.read_row(&access, data(&alice, root.id), b.key).unwrap(), b);
+        assert_eq!(bob.read_row(&bob_access, data(&bob, root.id), a.key).unwrap(), a);
         for database in [
             crate::store::DatabaseId::Index,
             crate::store::DatabaseId::Revocations,
@@ -4087,7 +4265,7 @@ mod tests {
             )
             .unwrap();
         alice
-            .edit_fields(&access, data(&alice, root.id), a.object_id, &title("Pending newer edit"))
+            .kv_put(&access, data(&alice, root.id), a.key.as_bytes(), b"Pending newer edit")
             .unwrap();
         assert_ne!(
             alice
@@ -4203,6 +4381,58 @@ mod tests {
         bob.receive_blob_version(&participant, &a, &mut &ciphertext[..], true).unwrap();
         assert!(bob.blob_version_durable(&participant, &b).unwrap());
         assert_eq!(bob.evict_blobs(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn volume_collection_preserves_hydrated_and_metadata_only_siblings() {
+        let (_alice_dir, alice, bob_dir, bob, shared, owner, participant) = live::pair();
+        let metadata_only = blob(&alice, &owner, shared.id, "metadata only", b"deduplicated");
+        let hydrated = blob(&alice, &owner, shared.id, "fetched", b"hosted");
+        sync_volume(&alice, &bob, shared.id);
+        let ciphertext = encrypted_bytes(&alice, &owner, &hydrated).unwrap();
+        bob.receive_blob_version(&participant, &hydrated, &mut &ciphertext[..], true).unwrap();
+        assert!(bob.read_blob_version(&participant, &metadata_only).is_err());
+        let local = Access::owner(bob.account.id);
+        let collected = bob.create_volume("Local copies", false).unwrap().id;
+        blob(&bob, &local, collected, "supplies remote read", b"deduplicated");
+        blob(&bob, &local, collected, "matches cache", b"hosted");
+        assert_eq!(bob.read_blob_version(&participant, &metadata_only).unwrap(), b"deduplicated");
+        // A Local app has the same pending bytes before collection. Its later
+        // erasure must leave the independent metadata-only read intact.
+        let package = crate::package::Package::new(
+            "scratch".into(),
+            "Scratch".into(),
+            b"\0asm\x01\0\0\0".to_vec(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let package = publisher::install_test_package(&bob, package).unwrap();
+        let app = package.identity().unwrap();
+        let scratch = bob.open_app_volume(app, crate::package::AutomaticVolumeRole::Local).unwrap();
+        blob(&bob, &local, scratch.id, "also pending", b"deduplicated");
+        bob.delete_volume(collected).unwrap();
+        assert!(!bob.reclaim_volume_backings(collected).unwrap());
+        assert!(bob.reclaim_volume_backings(collected).unwrap());
+        let pending = format!("entry-upload/{collected}/");
+        assert!(
+            scan::<crate::store::volume_index::BlobVersion>(&bob.metadata, &pending)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(bob.blob_path(&hydrated.digest, true).is_file());
+        drop(bob);
+        let bob = LocalStore::open(bob_dir.path()).unwrap();
+        assert!(matches!(
+            bob.remove_app(app, true, true).unwrap(),
+            AppRemovalResult::Removed { cleanup_error: None, .. }
+        ));
+        assert_eq!(bob.read_blob_version(&participant, &metadata_only).unwrap(), b"deduplicated");
+        let newer = bob.create_volume("Later publication", true).unwrap().id;
+        let uploaded = blob(&bob, &local, newer, "again", b"deduplicated");
+        bob.acknowledge_blob_version(&local, &uploaded).unwrap();
+        bob.set_cache_budget(0).unwrap();
+        assert_eq!(bob.read_blob_version(&participant, &metadata_only).unwrap(), b"deduplicated");
+        assert!(bob.blob_version_durable(&participant, &hydrated).unwrap());
     }
 
     #[test]
@@ -4419,9 +4649,7 @@ mod tests {
     #[test]
     fn pruning_erases_disallowed_live_entries_and_tombstones_durably() {
         let (_dir, store, root, access) = setup();
-        let kept = store
-            .create_object_with_fields(&access, data(&store, root.id), id(1), &title("keep"))
-            .unwrap();
+        let kept = store.insert_row(&access, data(&store, root.id), b"keep").unwrap();
         let entry = store
             .create_database(
                 &access,
@@ -4456,121 +4684,8 @@ mod tests {
         drop(service);
         let service = open_replica(&path, 512 * 1024).unwrap();
         assert!(service.begin_read().unwrap().iter_from(b"").next().is_none());
-        assert_eq!(
-            store.read_object(&access, data(&store, root.id), kept.object_id).unwrap(),
-            kept
-        );
+        assert_eq!(store.read_row(&access, data(&store, root.id), kept.key).unwrap(), kept);
         assert!(replica_root(&backing).unwrap().is_some());
-    }
-
-    #[test]
-    fn schema_changes_keep_existing_field_meanings_and_records() {
-        let (_dir, store, root, access) = setup();
-        let address = data(&store, root.id);
-        let object =
-            store.create_object_with_fields(&access, address, id(1), &title("retained")).unwrap();
-        let before = store.replica_root(root.id, crate::store::DatabaseId::Index).unwrap();
-        let mut invalid = schema();
-        invalid.types.get_mut(&id(1)).unwrap().fields.get_mut(&id(2)).unwrap().value_type =
-            ValueType::Boolean;
-        assert!(store.establish_schema(&access, address, &invalid).is_err());
-        assert_eq!(store.replica_root(root.id, crate::store::DatabaseId::Index).unwrap(), before);
-        assert_eq!(store.read_object(&access, address, object.object_id).unwrap(), object);
-        let mut added = schema();
-        added.types.get_mut(&id(1)).unwrap().fields.insert(
-            id(5),
-            FieldDeclaration {
-                name: "other".into(),
-                value_type: ValueType::Text,
-                repeated: false,
-                deprecated: false,
-            },
-        );
-        store.establish_schema(&access, address, &added).unwrap();
-        assert_eq!(store.schema(&access, address).unwrap(), added);
-    }
-
-    #[test]
-    fn complete_births_check_current_permissions_and_creator_provenance() {
-        use kvdb::sync::{Delta, EntState};
-        let (_dir, store, root, access) = setup();
-        let address = data(&store, root.id);
-        let object =
-            store.create_object_with_fields(&access, address, id(1), &title("birth")).unwrap();
-        let backing = store.db(root.id, crate::store::DatabaseId::Entry(address.entry)).unwrap();
-        let snapshot = backing.begin_read().unwrap();
-        let key = crate::store::object_database::creation_key(object.object_id);
-        let (clock, value) = snapshot.get_with_clock(key.as_slice()).unwrap().unwrap();
-        let delta = Delta {
-            key: key.as_slice(),
-            local: EntState::Missing,
-            remote: EntState::Present { value: &value, clock },
-        };
-        let policy = DatabasePolicy::read(
-            &*store.db(root.id, crate::store::DatabaseId::Index).unwrap(),
-            crate::store::DatabaseId::Entry(address.entry),
-        )
-        .unwrap();
-        assert!(policy.validate_source(&delta, Some(id(99))).is_err());
-        assert!(policy.validate_source(&delta, Some(access.account)).is_ok());
-        let mut malformed = value.to_vec();
-        // The first tagged binary field is the fixed-width creator identity.
-        malformed[12..28].copy_from_slice(id(99).as_bytes());
-        let forged = Delta { remote: EntState::Present { value: &malformed, clock }, ..delta };
-        assert!(policy.validate_source(&forged, Some(access.account)).is_err());
-    }
-
-    #[test]
-    fn append_sync_requires_absent_keys_and_creator_provenance() {
-        use kvdb::sync::{Delta, EntState};
-        let (_dir, store, root, access) = setup();
-        store
-            .set_permissions(
-                &access,
-                root.id,
-                Acl {
-                    grants: vec![Grant {
-                        subject: Subject::Public,
-                        permissions: vec![Permission::Append],
-                    }],
-                },
-            )
-            .unwrap();
-        let writer = id(99);
-        let address = data(&store, root.id);
-        let object = store
-            .create_object_with_fields(&Access::owner(writer), address, id(1), &title("append"))
-            .unwrap();
-        let backing = store.db(root.id, crate::store::DatabaseId::Entry(address.entry)).unwrap();
-        let snapshot = backing.begin_read().unwrap();
-        let key = crate::store::object_database::creation_key(object.object_id);
-        let (clock, value) = snapshot.get_with_clock(key.as_slice()).unwrap().unwrap();
-        let policy = DatabasePolicy::read(
-            &*store.db(root.id, crate::store::DatabaseId::Index).unwrap(),
-            crate::store::DatabaseId::Entry(address.entry),
-        )
-        .unwrap();
-        let mut delta = Delta {
-            key: key.as_slice(),
-            local: EntState::Missing,
-            remote: EntState::Present { value: &value, clock },
-        };
-        assert!(policy.validate_source(&delta, Some(writer)).is_ok());
-        delta.local = EntState::Present { value: &value, clock };
-        assert!(
-            policy.validate_source(&delta, Some(writer)).is_ok(),
-            "identical duplicate birth is idempotent"
-        );
-        delta.local = EntState::Deleted { clock };
-        assert!(policy.validate_source(&delta, Some(writer)).is_err());
-        delta.local = EntState::Missing;
-        delta.remote = EntState::Deleted { clock };
-        assert!(policy.validate_source(&delta, Some(writer)).is_err());
-        delta.remote = EntState::Present { value: &value, clock };
-        assert!(policy.validate_source(&delta, Some(id(98))).is_err());
-        let field = crate::store::object_database::field_key(object.object_id, id(2));
-        delta.key = field.as_bytes();
-        assert!(policy.validate_source(&delta, Some(writer)).is_err());
     }
 
     #[test]
@@ -4588,26 +4703,21 @@ mod tests {
                 root.id,
             )
             .unwrap();
-        let object = store
-            .create_object_with_fields(&access, data(&store, root.id), id(1), &title("retained"))
-            .unwrap();
+        let row = store.insert_row(&access, data(&store, root.id), b"retained").unwrap();
         let root_hash = store
             .replica_root(root.id, crate::store::DatabaseId::Entry(data(&store, root.id).entry))
             .unwrap();
         store.record_session_denial(&session, "session participant revoked").unwrap();
         assert!(
             store
-                .read_object(
+                .read_row(
                     &Access::session(access.account, &session.id),
                     data(&store, root.id),
-                    object.object_id
+                    row.key
                 )
                 .is_err()
         );
-        assert_eq!(
-            store.read_object(&access, data(&store, root.id), object.object_id).unwrap(),
-            object
-        );
+        assert_eq!(store.read_row(&access, data(&store, root.id), row.key).unwrap(), row);
         drop(store);
         let store = LocalStore::open(dir.path()).unwrap();
         assert_eq!(
@@ -4616,10 +4726,10 @@ mod tests {
         );
         assert!(
             store
-                .read_object(
+                .read_row(
                     &Access::session(access.account, &session.id),
                     data(&store, root.id),
-                    object.object_id
+                    row.key
                 )
                 .is_err()
         );
@@ -4633,13 +4743,13 @@ mod tests {
         assert!(store.clear_session_denial(&session, generation).unwrap());
         assert_eq!(
             store
-                .read_object(
+                .read_row(
                     &Access::session(access.account, &session.id),
                     data(&store, root.id),
-                    object.object_id
+                    row.key
                 )
                 .unwrap(),
-            object
+            row
         );
     }
     #[test]
@@ -4761,49 +4871,51 @@ mod tests {
     fn id(n: u8) -> Id {
         Id::from_bytes([n; 16])
     }
-    fn schema() -> Schema {
-        Schema {
-            types: BTreeMap::from([(
-                id(1),
-                TypeDeclaration {
-                    name: "Todo".into(),
-                    deprecated: false,
-                    fields: BTreeMap::from([
-                        (
-                            id(2),
-                            FieldDeclaration {
-                                name: "title".into(),
-                                value_type: ValueType::Text,
-                                repeated: false,
-                                deprecated: false,
-                            },
-                        ),
-                        (
-                            id(3),
-                            FieldDeclaration {
-                                name: "done".into(),
-                                value_type: ValueType::Boolean,
-                                repeated: false,
-                                deprecated: false,
-                            },
-                        ),
-                        (
-                            id(4),
-                            FieldDeclaration {
-                                name: "attachment".into(),
-                                value_type: ValueType::File,
-                                repeated: false,
-                                deprecated: false,
-                            },
-                        ),
-                    ]),
-                },
-            )]),
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct KvRow {
+        key: Id,
+        value: Vec<u8>,
+    }
+
+    impl LocalStore {
+        fn insert_row(
+            &self,
+            access: &Access,
+            address: crate::store::volume_index::EntryAddress,
+            value: &[u8],
+        ) -> Result<KvRow> {
+            let key = Id::generate()?;
+            self.kv_insert(access, address, key.as_bytes(), value)?;
+            Ok(KvRow { key, value: value.to_vec() })
+        }
+
+        fn read_row(
+            &self,
+            access: &Access,
+            address: crate::store::volume_index::EntryAddress,
+            key: Id,
+        ) -> Result<KvRow> {
+            let mut value = Vec::new();
+            let mut root = None;
+            loop {
+                let chunk = self.kv_read(
+                    access,
+                    address,
+                    key.as_bytes(),
+                    value.len() as u64,
+                    crate::store::key_value::MAX_BYTES as u32,
+                    root,
+                )?;
+                root = Some(chunk.root);
+                value.extend_from_slice(&chunk.bytes);
+                if value.len() as u64 == chunk.total_bytes {
+                    return Ok(KvRow { key, value });
+                }
+            }
         }
     }
-    fn title(text: &str) -> BTreeMap<Id, Option<Vec<Value>>> {
-        BTreeMap::from([(id(2), Some(vec![Value::Text(text.into())]))])
-    }
+
     fn blob(
         store: &LocalStore,
         access: &Access,
@@ -4830,7 +4942,7 @@ mod tests {
                 &access,
                 volume.id,
                 "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
         (dir, store, volume, access)
@@ -4847,115 +4959,21 @@ mod tests {
     }
 
     #[test]
-    fn clearing_large_old_fields_does_not_require_a_read_projection() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalStore::open(dir.path()).unwrap();
-        let access = Access::owner(store.account.id);
-        let volume = store.create_volume("Repeated fields", false).unwrap();
-        let mut declaration = schema();
-        let fields = &mut declaration.types.get_mut(&id(1)).unwrap().fields;
-        for field in [id(2), id(3)] {
-            let value = fields.get_mut(&field).unwrap();
-            value.value_type = ValueType::Text;
-            value.repeated = true;
-        }
-        let entry = store
-            .create_database(
-                &access,
-                volume.id,
-                "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: declaration },
-            )
-            .unwrap();
-        let address =
-            crate::store::volume_index::EntryAddress { volume: volume.id, entry: entry.id };
-        let object = store.create_object(&access, address, id(1)).unwrap().object_id;
-        for field in [id(2), id(3)] {
-            let record =
-                store.read_object_fields(&access, address, object, Some(&[field])).unwrap();
-            let schema = store.schema(&access, address).unwrap();
-            store
-                .with_replica(volume.id, crate::store::DatabaseId::Entry(entry.id), |db| {
-                    let mut tx = db.begin_write(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_secs(),
-                    )?;
-                    crate::store::object_database::edit(
-                        &mut tx,
-                        &schema,
-                        record,
-                        access.account,
-                        // Together both fields fill the 4096-value object
-                        // budget; setup must not create an unreadable object.
-                        &BTreeMap::from([(field, Some(vec![Value::Text(String::new()); 2048]))]),
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                })
-                .unwrap();
-        }
-        assert!(store.read_object(&access, address, object).is_ok());
-        store
-            .edit_fields(&access, address, object, &BTreeMap::from([(id(2), None), (id(3), None)]))
-            .unwrap();
-        let cleared =
-            store.read_object_fields(&access, address, object, Some(&[id(2), id(3)])).unwrap();
-        assert!(cleared.fields.values().all(|cell| cell.values.is_none()));
-    }
-
-    #[test]
-    fn local_creation_capacity_rejects_before_data_commit_and_keeps_existing_edits() {
-        let (_dir, store, volume, access) = setup();
-        let address = data(&store, volume.id);
-        let kept =
-            store.create_object_with_fields(&access, address, id(1), &title("kept")).unwrap();
-        let database = crate::store::DatabaseId::Entry(address.entry);
-        let before = store.replica_root(volume.id, database).unwrap();
-        assert!(matches!(
-            store.create_object_with_fields(
-                &access,
-                address,
-                id(1),
-                &title(&"x".repeat(playbit_api::abi::syscall::MAX_DATA_BYTES + 1))
-            ),
-            Err(Error::LimitExceeded)
-        ));
-        assert_eq!(store.replica_root(volume.id, database).unwrap(), before);
-        store.edit_fields(&access, address, kept.object_id, &title("still usable")).unwrap();
-        assert_eq!(
-            store.read_object(&access, address, kept.object_id).unwrap().fields[&id(2)].values,
-            title("still usable")[&id(2)]
-        );
-    }
-
-    #[test]
     fn outbound_backing_snapshot_does_not_lock_writes_during_send() {
         let (_directory, store, volume, access) = setup();
         let address = data(&store, volume.id);
-        let first =
-            store.create_object_with_fields(&access, address, id(1), &title("before")).unwrap();
+        let first = store.insert_row(&access, address, b"before").unwrap();
         store
             .with_outbound_replica(
                 volume.id,
                 crate::store::DatabaseId::Entry(address.entry),
                 ReplicaReader::Service,
                 |database| {
-                    let later = store.create_object_with_fields(
-                        &access,
-                        address,
-                        id(1),
-                        &title("after"),
-                    )?;
-                    let snapshot =
-                        crate::store::object_database::Snapshot::new(database.begin_read()?);
-                    assert_eq!(snapshot.read(first.object_id, None)?, first);
-                    assert!(matches!(
-                        snapshot.read(later.object_id, None),
-                        Err(Error::NotFound(_))
-                    ));
-                    assert_eq!(store.read_object(&access, address, later.object_id)?, later);
+                    let later = store.insert_row(&access, address, b"after")?;
+                    let snapshot = database.begin_read()?;
+                    assert_eq!(snapshot.get(first.key.as_bytes())?.unwrap().as_ref(), first.value);
+                    assert!(snapshot.get(later.key.as_bytes())?.is_none());
+                    assert_eq!(store.read_row(&access, address, later.key)?, later);
                     Ok(())
                 },
             )
@@ -4966,8 +4984,7 @@ mod tests {
     fn pinned_projection_does_not_include_a_later_committed_value() {
         let (_directory, store, volume, access) = setup();
         let address = data(&store, volume.id);
-        let object =
-            store.create_object_with_fields(&access, address, id(1), &title("before")).unwrap();
+        let row = store.insert_row(&access, address, b"before").unwrap();
         let database = crate::store::DatabaseId::Entry(address.entry);
         let policy = DatabasePolicy::read(
             &*store.db(volume.id, crate::store::DatabaseId::Index).unwrap(),
@@ -4976,16 +4993,13 @@ mod tests {
         .unwrap();
         let source = store.db(volume.id, database).unwrap();
         let snapshot = OutboundSnapshot::new(&source).unwrap();
-        store.edit_fields(&access, address, object.object_id, &title("after")).unwrap();
+        store.kv_put(&access, address, row.key.as_bytes(), b"after").unwrap();
         let projected =
             snapshot.project(&std::env::temp_dir(), &policy, ReplicaReader::Service).unwrap();
-        let old = crate::store::object_database::Snapshot::new(
-            projected.database().begin_read().unwrap(),
-        )
-        .read(object.object_id, None)
-        .unwrap();
-        assert_eq!(old, object);
-        assert_ne!(store.read_object(&access, address, object.object_id).unwrap(), old);
+        let pinned = projected.database().begin_read().unwrap();
+        let old = pinned.get(row.key.as_bytes()).unwrap().unwrap();
+        assert_eq!(old.as_ref(), row.value);
+        assert_ne!(store.read_row(&access, address, row.key).unwrap().value, old.as_ref());
     }
 
     #[test]
@@ -5034,8 +5048,14 @@ mod tests {
             sync_volume(&alice, &bob, session.root_volume);
             let candidate = Access::session_version(bob.account().id, &session.id, &next_version);
             assert!(
-                bob.schema(&Access::session(bob.account().id, &session.id), data(&bob, root.id))
-                    .is_err()
+                bob.kv_keys(
+                    &Access::session(bob.account().id, &session.id),
+                    data(&bob, root.id),
+                    None,
+                    None,
+                    1
+                )
+                .is_err()
             );
             let staged = alice
                 .with_replica(root.id, crate::store::DatabaseId::Index, |db| {
@@ -5086,7 +5106,7 @@ mod tests {
                     crate::store::volume_index::IndexSnapshot::new(current.begin_read().unwrap());
                 assert_eq!(snapshot.entry(candidate_entry).unwrap().info.name, "candidate-entry");
                 assert!(!snapshot.header(candidate_entry).unwrap().deleted);
-                bob.schema(&candidate, data(&bob, root.id)).unwrap();
+                bob.kv_keys(&candidate, data(&bob, root.id), None, None, 1).unwrap();
                 assert_eq!(bob.session(&session.id).unwrap().resolved_build_id, old_version);
             } else {
                 assert!(result.is_err(), "{scenario}");
@@ -5102,19 +5122,13 @@ mod tests {
     fn detached_receive_preserves_edits_made_during_transfer() {
         let (_dir, store, volume, access) = setup();
         let address = data(&store, volume.id);
-        let before =
-            store.create_object_with_fields(&access, address, id(1), &title("before")).unwrap();
+        let before = store.insert_row(&access, address, b"before").unwrap();
         let stage = received::receive(&store, &store, volume.id);
-        store.edit_fields(&access, address, before.object_id, &title("during transfer")).unwrap();
-        let added = store
-            .create_object_with_fields(&access, address, id(1), &title("new local object"))
-            .unwrap();
+        store.kv_put(&access, address, before.key.as_bytes(), b"during transfer").unwrap();
+        let added = store.insert_row(&access, address, b"new local row").unwrap();
         store.adopt_received_volume(&access, &stage).unwrap();
-        assert_eq!(
-            store.read_object(&access, address, before.object_id).unwrap().fields[&id(2)].values,
-            title("during transfer")[&id(2)]
-        );
-        assert_eq!(store.read_object(&access, address, added.object_id).unwrap(), added);
+        assert_eq!(store.read_row(&access, address, before.key).unwrap().value, b"during transfer");
+        assert_eq!(store.read_row(&access, address, added.key).unwrap(), added);
     }
 
     #[test]
@@ -5172,20 +5186,13 @@ mod tests {
                 },
             )
             .unwrap();
-        let object =
-            store.create_object_with_fields(&owner, address, id(1), &title("before")).unwrap();
+        let row = store.insert_row(&owner, address, b"before").unwrap();
         let stage = received::receive(&store, &store, volume.id);
         let database = crate::store::DatabaseId::Entry(address.entry);
         stage
             .with_database(database, |source| {
                 let mut tx = source.begin_write(now_unix_secs())?;
-                crate::store::object_database::edit(
-                    &mut tx,
-                    &schema(),
-                    object.clone(),
-                    owner.account,
-                    &title("remote"),
-                )?;
+                tx.put(row.key.as_bytes(), b"remote")?;
                 tx.commit()?;
                 Ok(())
             })
@@ -5214,7 +5221,7 @@ mod tests {
         assert!(!store.adopt_received_volume(&reader, &stage).unwrap().changed());
         assert_eq!(store.replica_root(volume.id, database).unwrap(), before);
         store.set_entry_permissions(&owner, volume.id, address.entry, EntryAcl::Inherit).unwrap();
-        assert_eq!(store.read_object(&owner, address, object.object_id).unwrap(), object);
+        assert_eq!(store.read_row(&owner, address, row.key).unwrap(), row);
         store.set_permissions(&owner, volume.id, Acl::default()).unwrap();
         assert!(store.adopt_received_volume(&reader, &stage).is_err());
     }
@@ -5236,8 +5243,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let object =
-            store.create_object_with_fields(&owner, address, id(1), &title("before")).unwrap();
+        let row = store.insert_row(&owner, address, b"before").unwrap();
         let database = crate::store::DatabaseId::Entry(address.entry);
         let stage = store
             .with_authorized_replica(
@@ -5249,14 +5255,7 @@ mod tests {
             )
             .unwrap();
         let mut tx = stage.database().begin_write(now_unix_secs()).unwrap();
-        crate::store::object_database::edit(
-            &mut tx,
-            &schema(),
-            object.clone(),
-            writer.account,
-            &title("remote writer"),
-        )
-        .unwrap();
+        tx.put(row.key.as_bytes(), b"remote writer").unwrap();
         tx.commit().unwrap();
         store
             .set_entry_permissions(
@@ -5276,7 +5275,7 @@ mod tests {
             store.merge_authorized_replica(&writer, volume.id, database, stage.database()).is_err()
         );
         assert_eq!(store.replica_root(volume.id, database).unwrap(), before);
-        assert_eq!(store.read_object(&owner, address, object.object_id).unwrap(), object);
+        assert_eq!(store.read_row(&owner, address, row.key).unwrap(), row);
     }
 
     #[test]
@@ -5352,15 +5351,14 @@ mod tests {
                 &guest,
                 session.root_volume,
                 "offline",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
         let address = crate::store::volume_index::EntryAddress {
             volume: session.root_volume,
             entry: entry.id,
         };
-        let object =
-            store.create_object_with_fields(&guest, address, id(1), &title("offline")).unwrap();
+        let row = store.insert_row(&guest, address, b"offline").unwrap();
         let invitation =
             store.invitation(&session.id, crate::release_channel::ReleaseChannel::Public).unwrap();
         let pending = store.pending_operations().unwrap();
@@ -5380,53 +5378,13 @@ mod tests {
             invitation
         );
         assert_eq!(store.pending_operations().unwrap(), pending);
-        assert_eq!(store.read_object(&guest, address, object.object_id).unwrap(), object);
-    }
-
-    #[test]
-    fn edits_are_atomic_and_preserve_unknown_field_bytes() {
-        let (_dir, store, volume, access) = setup();
-        let address = data(&store, volume.id);
-        let object =
-            store.create_object_with_fields(&access, address, id(1), &title("before")).unwrap();
-        store.edit_fields(&access, address, object.object_id, &title("before")).unwrap();
-        let database = store.db(volume.id, crate::store::DatabaseId::Entry(address.entry)).unwrap();
-        let known = crate::store::object_database::field_key(object.object_id, id(2));
-        let unknown = crate::store::object_database::field_key(object.object_id, id(99));
-        let raw = database.begin_read().unwrap().get(known.as_bytes()).unwrap().unwrap().to_vec();
-        let header =
-            record::View::record(&raw).unwrap().fields(record::Mode::Write, &[1, 2]).unwrap();
-        let mut cell: FieldCell =
-            record::Codec::read(header.get(2).unwrap(), record::Mode::Write).unwrap();
-        let mut tx = database.begin_write(now_unix_secs()).unwrap();
-        cell.stamp.clock = tx.clock().as_u64();
-        let mut encoded = Vec::from(record::MAGIC);
-        encoded.push(record::STRUCT);
-        record::put_raw(&mut encoded, 1, header.get(1).unwrap().0).unwrap();
-        record::put(&mut encoded, 2, &cell).unwrap();
-        let raw = encoded;
-        tx.put(unknown.as_bytes(), &raw).unwrap();
-        tx.commit().unwrap();
-        let before = store.read_object(&access, address, object.object_id).unwrap();
-        let changes = BTreeMap::from([
-            (id(2), Some(vec![Value::Text("partial".into())])),
-            (id(3), Some(vec![Value::Text("wrong type".into())])),
-        ]);
-        assert!(store.edit_fields(&access, address, object.object_id, &changes).is_err());
-        assert_eq!(store.read_object(&access, address, object.object_id).unwrap(), before);
-        store.edit_fields(&access, address, object.object_id, &title("after")).unwrap();
-        assert_eq!(
-            &*database.begin_read().unwrap().get(unknown.as_bytes()).unwrap().unwrap(),
-            &raw
-        );
+        assert_eq!(store.read_row(&guest, address, row.key).unwrap(), row);
     }
 
     #[test]
     fn session_scope_root_provisioning_and_revocations_are_checked_each_time() {
         let (_dir, store, root, access) = setup();
-        let object = store
-            .create_object_with_fields(&access, data(&store, root.id), id(1), &title("visible"))
-            .unwrap();
+        let row = store.insert_row(&access, data(&store, root.id), b"visible").unwrap();
         let version = crate::identifier::encode(&[0xab; 32]);
         let session = store
             .create_session(
@@ -5453,12 +5411,15 @@ mod tests {
         let guest = Access::session(access.account, &session.id);
         assert!(
             store
-                .schema(
+                .kv_keys(
                     &guest,
                     crate::store::volume_index::EntryAddress {
                         volume: second.root_volume,
                         entry: data(&store, root.id).entry
-                    }
+                    },
+                    None,
+                    None,
+                    1
                 )
                 .is_ok()
         );
@@ -5475,68 +5436,39 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(store.schema(&other, data(&store, root.id)).is_err());
         assert!(matches!(
-            store.query_objects(&other, data(&store, root.id), id(1), None, 64),
-            Err(Error::AccessDenied(_))
-        ));
-        assert!(matches!(
-            store.query_object_fields(&other, data(&store, root.id), id(1), None, 64, &[id(2)]),
+            store.kv_keys(&other, data(&store, root.id), None, None, 64),
             Err(Error::AccessDenied(_))
         ));
         store.provision_version(&access, root.id, &version).unwrap();
-        assert!(store.schema(&other, data(&store, root.id)).is_ok());
         assert_eq!(
-            store
-                .query_object_fields(&other, data(&store, root.id), id(1), None, 64, &[id(2)])
-                .unwrap()
-                .objects
-                .len(),
-            1
+            store.kv_keys(&other, data(&store, root.id), None, None, 64).unwrap().keys,
+            vec![crate::store::key_value::Key {
+                bytes: row.key.as_bytes().to_vec(),
+                len_bytes: row.value.len() as u64,
+                preview: row.value
+            }]
         );
-        assert_eq!(
-            store.query_objects(&other, data(&store, root.id), id(1), None, 64).unwrap().objects,
-            vec![object]
-        );
-        assert!(store.establish_schema(&other, data(&store, root.id), &schema()).is_err());
+        assert!(store.kv_put(&other, data(&store, root.id), b"key", b"value").is_err());
         assert!(store.revoke(&other, session.root_volume, access.account, "no").is_err());
         store.revoke(&access, session.root_volume, id(99), "removed").unwrap();
-        assert!(store.schema(&other, data(&store, root.id)).is_err());
         assert!(matches!(
-            store.query_objects(&other, data(&store, root.id), id(1), None, 64),
-            Err(Error::ParticipantRevoked { volume, account })
-                if volume == session.root_volume && account == other.account
-        ));
-        assert!(matches!(
-            store.query_object_fields(&other, data(&store, root.id), id(1), None, 64, &[id(2)]),
+            store.kv_keys(&other, data(&store, root.id), None, None, 64),
             Err(Error::ParticipantRevoked { volume, account })
                 if volume == session.root_volume && account == other.account
         ));
     }
     #[test]
-    fn query_pagination_rechecks_entry_permissions() {
+    fn kv_pagination_rechecks_entry_permissions() {
         let (_dir, store, volume, owner) = setup();
         let address = data(&store, volume.id);
-        assert!(store.query_objects(&owner, address, id(1), None, 64).unwrap().objects.is_empty());
-        assert!(matches!(
-            store.query_object_fields(&owner, address, id(1), None, 64, &[id(2), id(2)]),
-            Err(Error::InvalidInput(_))
-        ));
-        for limit in [0, 65] {
-            assert!(matches!(
-                store.query_objects(&owner, address, id(1), None, limit),
-                Err(Error::LimitExceeded)
-            ));
+        for key in [b"a", b"b", b"c"] {
+            store.kv_put(&owner, address, key, b"value").unwrap();
         }
-        let mut records = ["a", "b", "c"].map(|text| {
-            store.create_object_with_fields(&owner, address, id(1), &title(text)).unwrap()
-        });
-        records.sort_by_key(|record| record.object_id);
-        let first = store.query_objects(&owner, address, id(1), None, 1).unwrap();
-        assert_eq!(first.objects, records[..1]);
-        assert_eq!(first.next, Some(records[0].object_id));
-        let second = store.query_objects(&owner, address, id(1), first.next, 1).unwrap();
-        assert_eq!(second.objects, records[1..2]);
+        let first = store.kv_keys(&owner, address, None, None, 1).unwrap();
+        assert_eq!(first.keys[0].bytes, b"a");
+        let second = store.kv_keys(&owner, address, first.next.as_deref(), first.root, 1).unwrap();
+        assert_eq!(second.keys[0].bytes, b"b");
         store
             .set_entry_permissions(
                 &owner,
@@ -5546,23 +5478,16 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            store.query_objects(&owner, address, id(1), second.next, 1),
-            Err(Error::AccessDenied(_))
-        ));
-        assert!(matches!(
-            store.query_object_fields(&owner, address, id(1), None, 64, &[id(2)]),
+            store.kv_keys(&owner, address, second.next.as_deref(), second.root, 1),
             Err(Error::AccessDenied(_))
         ));
         store.set_entry_permissions(&owner, volume.id, address.entry, EntryAcl::Inherit).unwrap();
-        assert_eq!(store.query_objects(&owner, address, id(1), None, 64).unwrap().objects, records);
-        assert_eq!(
-            store.query_object_fields(&owner, address, id(1), None, 64, &[id(2)]).unwrap().objects,
-            records
-        );
+        let last = store.kv_keys(&owner, address, second.next.as_deref(), second.root, 1).unwrap();
+        assert_eq!(last.keys[0].bytes, b"c");
     }
 
     #[test]
-    fn queries_recheck_personal_volume_consent_for_existing_access() {
+    fn kv_reads_recheck_personal_volume_consent_for_existing_access() {
         let (_dir, store, root, owner) = setup();
         let personal = store.create_volume("Personal", false).unwrap();
         store
@@ -5570,12 +5495,10 @@ mod tests {
                 &owner,
                 personal.id,
                 "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
-        let object = store
-            .create_object_with_fields(&owner, data(&store, personal.id), id(1), &title("personal"))
-            .unwrap();
+        let row = store.insert_row(&owner, data(&store, personal.id), b"personal").unwrap();
         let version = crate::identifier::encode(&[0xab; 32]);
         let session = store
             .create_session(
@@ -5590,18 +5513,7 @@ mod tests {
             .unwrap();
         let access = Access::session_version(owner.account, &session.id, &version);
         assert!(matches!(
-            store.query_objects(&access, data(&store, personal.id), id(1), None, 64),
-            Err(Error::AccessDenied(_))
-        ));
-        assert!(matches!(
-            store.query_object_fields(
-                &access,
-                data(&store, personal.id),
-                id(1),
-                None,
-                64,
-                &[id(2)]
-            ),
+            store.kv_keys(&access, data(&store, personal.id), None, None, 64),
             Err(Error::AccessDenied(_))
         ));
         store
@@ -5611,34 +5523,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store
-                .query_object_fields(&access, data(&store, personal.id), id(1), None, 64, &[id(2)])
-                .unwrap()
-                .objects
-                .len(),
-            1
-        );
-        assert_eq!(
-            store
-                .query_objects(&access, data(&store, personal.id), id(1), None, 64)
-                .unwrap()
-                .objects,
-            vec![object]
+            store.kv_keys(&access, data(&store, personal.id), None, None, 64).unwrap().keys,
+            vec![crate::store::key_value::Key {
+                bytes: row.key.as_bytes().to_vec(),
+                len_bytes: row.value.len() as u64,
+                preview: row.value
+            }]
         );
         store.select_personal_volumes(&session.id, vec![]).unwrap();
         assert!(matches!(
-            store.query_objects(&access, data(&store, personal.id), id(1), None, 64),
-            Err(Error::AccessDenied(_))
-        ));
-        assert!(matches!(
-            store.query_object_fields(
-                &access,
-                data(&store, personal.id),
-                id(1),
-                None,
-                64,
-                &[id(2)]
-            ),
+            store.kv_keys(&access, data(&store, personal.id), None, None, 64),
             Err(Error::AccessDenied(_))
         ));
     }
@@ -5659,10 +5553,9 @@ mod tests {
                 },
             )
             .unwrap();
-        let object =
-            store.create_object_with_fields(&other, address, id(1), &title("request")).unwrap();
-        assert!(store.read_object(&other, address, object.object_id).is_err());
-        assert!(store.edit_fields(&other, address, object.object_id, &title("overwrite")).is_err());
+        let row = store.insert_row(&other, address, b"request").unwrap();
+        assert!(store.read_row(&other, address, row.key).is_err());
+        assert!(store.kv_put(&other, address, row.key.as_bytes(), b"overwrite").is_err());
         store
             .set_entry_permissions(
                 &access,
@@ -5671,7 +5564,7 @@ mod tests {
                 EntryAcl::Replace(Acl::default()),
             )
             .unwrap();
-        assert!(store.read_object(&access, address, object.object_id).is_err());
+        assert!(store.read_row(&access, address, row.key).is_err());
     }
 
     #[test]
@@ -5689,14 +5582,7 @@ mod tests {
         assert!(store.read_blob_version(&Access::owner(id(99)), &a).is_err());
         assert_eq!(store.evict_blobs(0).unwrap(), 12);
         assert_eq!(store.read_blob_version(&access, &b).unwrap(), b"shared bytes");
-        let object = store.create_object(&access, data(&store, first.id), id(1)).unwrap();
         // A cross-volume or dangling reference is an address, never a content grant.
-        let reference = BTreeMap::from([(
-            id(4),
-            Some(vec![Value::File { volume_id: second.id, entry_id: b.address.entry }]),
-        )]);
-        store.edit_fields(&access, data(&store, first.id), object.object_id, &reference).unwrap();
-        store.remove_object(&access, data(&store, first.id), object.object_id).unwrap();
         assert_eq!(store.read_blob_version(&access, &b).unwrap(), b"shared bytes");
     }
 
@@ -5705,10 +5591,7 @@ mod tests {
         use std::sync::{Arc, mpsc};
         let (_dir, store, volume, access) = setup();
         let store = Arc::new(store);
-        let object = store
-            .create_object_with_fields(&access, data(&store, volume.id), id(1), &title("local"))
-            .unwrap()
-            .object_id;
+        let row = store.insert_row(&access, data(&store, volume.id), b"local").unwrap().key;
         let (sender, receiver) = mpsc::channel();
         let observed = store
             .with_outbound_replica(
@@ -5721,12 +5604,12 @@ mod tests {
                     let writer = access.clone();
                     let id = volume.id;
                     std::thread::spawn(move || {
-                        let edit = title("written during the transfer");
-                        let _ = sender.send(concurrent.edit_fields(
+                        let edit = b"written during the transfer";
+                        let _ = sender.send(concurrent.kv_put(
                             &writer,
                             data(&concurrent, id),
-                            object,
-                            &edit,
+                            row.as_bytes(),
+                            edit,
                         ));
                     });
                     assert!(projected.begin_read()?.root_hash()?.is_some());
@@ -5824,18 +5707,16 @@ mod tests {
         let version = crate::identifier::encode(&[0xab; 32]);
         let mut fixtures = Vec::new();
         for _ in 0..4 {
-            let root = store.create_volume("Independent TODO", false).unwrap();
+            let root = store.create_volume("Independent volume", false).unwrap();
             store
                 .create_database(
                     &owner,
                     root.id,
                     "data",
-                    crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
+                    crate::store::volume_index::EntryKind::KvDb {},
                 )
                 .unwrap();
-            let object = store
-                .create_object_with_fields(&owner, data(&store, root.id), id(1), &title("before"))
-                .unwrap();
+            let row = store.insert_row(&owner, data(&store, root.id), b"before").unwrap();
             let session = store
                 .create_session(
                     &crate::package::AppIdentity {
@@ -5847,15 +5728,15 @@ mod tests {
                     root.id,
                 )
                 .unwrap();
-            fixtures.push((root.id, object.object_id, session));
+            fixtures.push((root.id, row.key, session));
         }
         let mut handles = Vec::new();
-        for (root, object, session) in &fixtures {
+        for (root, row, session) in &fixtures {
             store
-                .read_object(
+                .read_row(
                     &Access::session(store.account.id, &session.id),
                     data(&store, *root),
-                    *object,
+                    *row,
                 )
                 .unwrap();
             for (volume, database) in [
@@ -5870,14 +5751,12 @@ mod tests {
             }
         }
         for _ in 0..3 {
-            for (root, object, session) in &fixtures {
+            for (root, row, session) in &fixtures {
                 let access = Access::session(store.account.id, &session.id);
-                store.edit_fields(&access, data(&store, *root), *object, &title("after")).unwrap();
+                store.kv_put(&access, data(&store, *root), row.as_bytes(), b"after").unwrap();
                 assert_eq!(
-                    store.read_object(&access, data(&store, *root), *object).unwrap().fields
-                        [&id(2)]
-                        .values,
-                    Some(vec![Value::Text("after".into())])
+                    store.read_row(&access, data(&store, *root), *row).unwrap().value,
+                    b"after"
                 );
             }
             for ((volume, database), retained) in &handles {
@@ -5966,16 +5845,14 @@ mod tests {
     #[test]
     fn a_database_stays_open_between_reads_but_not_across_a_replacement() {
         let (directory, store, root, access) = setup();
-        let object = store
-            .create_object_with_fields(&access, data(&store, root.id), id(1), &title("kept"))
-            .unwrap();
-        store.read_object(&access, data(&store, root.id), object.object_id).unwrap();
+        let row = store.insert_row(&access, data(&store, root.id), b"kept").unwrap();
+        store.read_row(&access, data(&store, root.id), row.key).unwrap();
         let first = Arc::downgrade(
             &store
                 .db(root.id, crate::store::DatabaseId::Entry(data(&store, root.id).entry))
                 .unwrap(),
         );
-        store.read_object(&access, data(&store, root.id), object.object_id).unwrap();
+        store.read_row(&access, data(&store, root.id), row.key).unwrap();
         assert!(
             first.ptr_eq(&Arc::downgrade(
                 &store
@@ -6021,7 +5898,7 @@ mod tests {
                 .unwrap(),
         );
         assert!(!reopened.ptr_eq(&first), "a database the store replaced should be opened again");
-        store.read_object(&access, data(&store, root.id), object.object_id).unwrap();
+        store.read_row(&access, data(&store, root.id), row.key).unwrap();
         assert!(
             reopened.ptr_eq(&Arc::downgrade(
                 &store
@@ -6035,8 +5912,7 @@ mod tests {
     fn missing_registered_named_backing_is_not_recreated_or_read_as_empty() {
         let (directory, store, volume, access) = setup();
         let address = data(&store, volume.id);
-        let object =
-            store.create_object_with_fields(&access, address, id(1), &title("retained")).unwrap();
+        let row = store.insert_row(&access, address, b"retained").unwrap();
         let identity = crate::store::DatabaseId::Entry(address.entry);
         store.close_db(volume.id, identity).unwrap();
         let path = directory
@@ -6045,12 +5921,10 @@ mod tests {
             .join(volume.id.to_string())
             .join(identity.file_name());
         fs::remove_file(&path).unwrap();
-        assert!(store.read_object(&access, address, object.object_id).is_err());
-        assert!(store.query_objects(&access, address, id(1), None, 10).is_err());
-        assert!(
-            store.edit_fields(&access, address, object.object_id, &title("overwrite")).is_err()
-        );
-        assert!(store.create_object(&access, address, id(1)).is_err());
+        assert!(store.read_row(&access, address, row.key).is_err());
+        assert!(store.kv_keys(&access, address, None, None, 10).is_err());
+        assert!(store.kv_put(&access, address, row.key.as_bytes(), b"overwrite").is_err());
+        assert!(store.insert_row(&access, address, b"").is_err());
         assert!(!path.exists());
         assert_eq!(store.entry(&access, volume.id, address.entry).unwrap().info.name, "data");
     }
@@ -6066,8 +5940,8 @@ mod tests {
             .join(root.id.to_string())
             .join(crate::store::DatabaseId::Index.file_name());
         fs::remove_file(&metadata).unwrap();
-        assert!(store.schema(&access, address).is_err());
-        assert!(store.establish_schema(&access, address, &schema()).is_err());
+        assert!(store.kv_keys(&access, address, None, None, 1).is_err());
+        assert!(store.kv_put(&access, address, b"key", b"value").is_err());
         assert!(!metadata.exists());
         let root = store.create_volume("Other root", true).unwrap();
         let entry = store
@@ -6075,7 +5949,7 @@ mod tests {
                 &access,
                 root.id,
                 "data",
-                crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
+                crate::store::volume_index::EntryKind::KvDb {},
             )
             .unwrap();
         let address = crate::store::volume_index::EntryAddress { volume: root.id, entry: entry.id };
@@ -6099,48 +5973,11 @@ mod tests {
             .join(session.root_volume.to_string())
             .join(crate::store::DatabaseId::Revocations.file_name());
         fs::remove_file(&revocations).unwrap();
-        assert!(store.schema(&guest, address).is_err());
+        assert!(store.kv_keys(&guest, address, None, None, 1).is_err());
         assert!(store.revoke(&access, session.root_volume, id(99), "removed").is_err());
         assert!(!revocations.exists());
     }
 
-    #[test]
-    fn missing_or_mismatched_object_marker_is_corruption() {
-        let (_directory, store, volume, access) = setup();
-        let object = store
-            .create_object_with_fields(&access, data(&store, volume.id), id(1), &title("retained"))
-            .unwrap();
-        let marker = crate::store::object_database::creation_key(object.object_id);
-        let db = store
-            .db(volume.id, crate::store::DatabaseId::Entry(data(&store, volume.id).entry))
-            .unwrap();
-        let mut tx = db.begin_write(now_unix_secs()).unwrap();
-        tx.del(marker.as_slice()).unwrap();
-        tx.commit().unwrap();
-        drop(db);
-        assert!(matches!(
-            store.read_object(&access, data(&store, volume.id), object.object_id),
-            Err(Error::NotFound(_))
-        ));
-        assert!(matches!(
-            store.edit_fields(
-                &access,
-                data(&store, volume.id),
-                object.object_id,
-                &title("overwrite")
-            ),
-            Err(Error::NotFound(_))
-        ));
-        let db = store
-            .db(volume.id, crate::store::DatabaseId::Entry(data(&store, volume.id).entry))
-            .unwrap();
-        put_source(&db, marker.as_slice(), &id(99)).unwrap();
-        drop(db);
-        assert!(matches!(
-            store.read_object(&access, data(&store, volume.id), object.object_id),
-            Err(Error::Corrupt(_))
-        ));
-    }
     #[test]
     fn repeated_named_blob_reads_preserve_metadata_and_durable_pins() {
         for durable in [false, true] {

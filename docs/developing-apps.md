@@ -16,7 +16,7 @@ repository root, package an optimized app and create a project:
 ```sh
 sh playbit/platform/macos/package.sh release
 export PATH="$PWD/target/release/Playbit.app/Contents/MacOS:$PATH"
-pb init /tmp/my-playbit-app --name "My TODO"
+pb init /tmp/my-playbit-app --name "My List"
 cd /tmp/my-playbit-app
 pb build
 pb run
@@ -29,8 +29,8 @@ An existing user-owned skill directory or unrelated link is preserved and the
 conflict is reported on stderr. The bundled references and SDK describe the
 installed capabilities and take precedence over newer website documentation.
 
-`pb build` writes `target/debug/My TODO.pbapp`; `--release` writes
-`target/release/My TODO.pbapp`. Rust builds use Cargo's configured target directory.
+`pb build` writes `target/debug/My List.pbapp`; `--release` writes
+`target/release/My List.pbapp`. Rust builds use Cargo's configured target directory.
 Playbit uses compatible local tools or downloads a managed SDK automatically.
 Init defaults to Rust with `src/app.rs`; `--lang ocaml` creates `src/app.ml`.
 The optional path defaults to the current directory; missing directories are
@@ -39,7 +39,7 @@ last component, including when the path is `.` or omitted. Use `--name` to overr
 The `app_id` also defaults from that directory component, independently of the
 display name: ASCII letters are lowercased, unsupported characters are stripped,
 and leading, trailing, or repeated dots and hyphens are removed. For example,
-`My TODO` becomes `mytodo`. Use `--app-id ID` to set an exact identifier. It must
+`My List` becomes `mylist`. Use `--app-id ID` to set an exact identifier. It must
 contain 1–64 lowercase ASCII letters or digits in nonempty components separated
 by dots or hyphens; an unusable derived identifier requires an explicit override.
 Rust's generated `Cargo.toml` points to the installed API copied into
@@ -74,8 +74,7 @@ host features and optional trace names. See the [manifest reference](playbit-tom
 
 `playbit-volumes.json` is a closed map of
 `root`, `session`, `user`, `user-session`, `local` and `local-session` declarations.
-Each has the existing permissions, database/schema, seed-object and blob fields,
-bounded to 64 KiB and 64 seed objects per role. Omitted roles are empty. Omitted
+Each can declare permissions, databases and blobs, bounded to 64 KiB and 64 entries per role. Omitted roles are empty. Omitted
 World defaults to Public Read; other omitted roles are private. Private and
 Shared declarations cannot choose readers or writers: the host sets their scope.
 
@@ -91,11 +90,18 @@ built with `--dev`. Copies of a signed package preserve their original publisher
 Build/signing requires a valid publisher certificate. Once cached, it works
 offline until expiry; unavailable or revoked authority fails explicitly.
 
+After a signed build from source, select the app in Playbit and click
+**Show Source in Finder** in its App inspector. Playbit remembers the most
+recent source folder for that app in the current local profile. If you move
+the folder, build from its new location to update the link.
+
+When the project contains `src/schema.pbdoc-schema`, click **Open Schema
+Editor** in the App inspector to edit that file.
+
 Use the GUI volume editor or `pb` to edit live data. The default Rust starter,
-Little List, keeps tasks in World (`root`). By default, sessions with the same
-publisher and effective app ID reuse those tasks on this profile. Updating,
-building or reopening never replays seed objects or overwrites live data. Schema
-changes remain explicit data operations in this increment.
+Little List, keeps tasks in Shared (`session`). Creating a session starts an
+empty list. Participants in the same session share its tasks, and reopening
+or rebuilding that session preserves its DocDB log.
 
 `pb init` generates editor metadata. `pb build` and `pb run` refresh it before
 compiling. `pb meta-gen` only prepares ignored files under `target/playbit/`, with
@@ -109,9 +115,9 @@ The same generated `src/app.rs` also builds as a native Mac app:
 
 ```sh
 pb build --native --release
-open "target/release/My TODO.app"
+open "target/release/My List.app"
 # Or run its executable with an explicit isolated data profile:
-"target/release/My TODO.app/Contents/MacOS/app" /tmp/my-native-profile
+"target/release/My List.app/Contents/MacOS/app" /tmp/my-native-profile
 ```
 
 `pb sdk-path` locates the static SDK installed in Playbit.app. `pb build --native`
@@ -210,6 +216,26 @@ build artifact using native filesystem events. Successful builds update only tha
 session and its participants. Failed builds retain the working app and report the
 error on stderr. Ctrl-C ends watching and retains the session and its data. The
 initial result and successful update results are separate JSON lines on stdout.
+
+Use `pb run --incognito` to try an app against a private snapshot of each volume
+it can access. Edits are visible inside that run and survive source rebuilds.
+Two incognito runs can use the same volumes independently. Each volume keeps its
+access restrictions and reflects its contents at capture time. Preparation reports
+progress on stderr while obtaining any required blobs. If a volume changes during
+both capture attempts, retry the command after writes to that volume settle.
+A volume selected later is prepared before the app can access it.
+Retrying a bloblog append from before the run can return `Unavailable` if the
+captured replica lacks enough history to verify the original batch.
+
+The command stays attached for source projects, packages, exact builds, and
+published apps. If source watching fails, the CLI reports that reload has stopped
+and keeps the private app running. With `--app`, an incognito run uses the
+published build selected at launch. The JSON result identifies the instance.
+Incognito runs have no invitation. Closing the app, pressing Ctrl-C, or losing
+the CLI connection ends the run and discards its private data and traces. Use
+`--mount` for additional Playbit volumes. Incognito rejects `--session` and
+live host-directory `--fs` mounts.
+
 `pb run --release` chooses
 `[release].build_cmd`. `pb build [--release]` runs the same configured command and
 returns the signed `.pbapp` after the profile owner signs its staged content. `--native` chooses
@@ -269,12 +295,13 @@ building an update. JSON results remain on stdout. Failed builds retain the
 working app and its log stream. Use `pb session instances SESSION` to find running
 app instances, then
 `pb logs SESSION --instance ID` to read logs from a specific GUI owner.
-Closing the CLI does not quit that app.
+For an ordinary run, closing the CLI leaves the app running.
 
 Add `--trace` to any `pb run` form to start recording the instance it launches,
 equivalent to `pb trace start INSTANCE`. Existing history is retained. Use the
 returned instance ID with `pb trace tail INSTANCE` and `pb trace stop INSTANCE`.
-Recording continues when source watching ends.
+An ordinary recording continues when source watching ends. An incognito
+recording is available only while the run is active.
 
 Every `pb run` form runs Wasm without a computation limit by default;
 `--gas-limit=0` explicitly selects the same unmetered execution. Add
@@ -423,7 +450,7 @@ Source stays in your editor and Git. Publish a source-built release or an
 already signed portable package:
 
 ```sh
-pb publish --notes "Initial TODO release"
+pb publish --notes "Initial list release"
 pb app list
 pb run --app PUBLISHER/APP-ID
 ```
@@ -444,7 +471,7 @@ on reconnect. IDs, data, permissions and existing invitations stay the same.
 
 `pb volume grant VOLUME_ID EMAIL r` sets that existing account's volume grant to
 read-only; `rw` sets read/write. Email resolution goes through AP and requires the
-volume owner. Other subjects and object overrides are preserved; an existing
+volume owner. Other subjects and entry overrides are preserved; an existing
 public grant still applies. For a personal volume, a named grant appears in the
 recipient’s Volumes tab under Invitations. They can use the granted permissions
 as soon as the volume is available. Accept moves it into their ordinary list.

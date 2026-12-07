@@ -19,7 +19,7 @@ fn pause_first(store: &LocalStore) -> (mpsc::Receiver<Id>, mpsc::SyncSender<()>)
     let (release, wait) = mpsc::sync_channel(1);
     let wait = Mutex::new(wait);
     let calls = AtomicUsize::new(0);
-    *store.after_edit_read.lock().unwrap() = Some(Arc::new(move |volume| {
+    *store.before_kv_commit.lock().unwrap() = Some(Arc::new(move |volume| {
         if calls.fetch_add(1, Ordering::SeqCst) == 0 {
             entered.send(volume).unwrap();
             wait.lock().unwrap().recv_timeout(DEADLINE).unwrap();
@@ -33,34 +33,23 @@ fn independent_volumes_have_overlapping_authorized_write_transactions() {
     let (_dir, store, first, access) = setup();
     let second = store.create_volume("Second", false).unwrap();
     store
-        .create_database(
-            &access,
-            second.id,
-            "data",
-            crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
-        )
+        .create_database(&access, second.id, "data", crate::store::volume_index::EntryKind::KvDb {})
         .unwrap();
-    let a = store
-        .create_object_with_fields(&access, data(&store, first.id), id(1), &title("old A"))
-        .unwrap();
-    let b = store
-        .create_object_with_fields(&access, data(&store, second.id), id(1), &title("old B"))
-        .unwrap();
+    let a = store.insert_row(&access, data(&store, first.id), b"old A").unwrap();
+    let b = store.insert_row(&access, data(&store, second.id), b"old B").unwrap();
     let (entered, entries) = mpsc::sync_channel(2);
     let (release_a, wait_a) = mpsc::sync_channel(1);
     let (release_b, wait_b) = mpsc::sync_channel(1);
     let waits = BTreeMap::from([(first.id, Mutex::new(wait_a)), (second.id, Mutex::new(wait_b))]);
-    *store.after_edit_read.lock().unwrap() = Some(Arc::new(move |volume| {
+    *store.before_kv_commit.lock().unwrap() = Some(Arc::new(move |volume| {
         entered.send(volume).unwrap();
         waits[&volume].lock().unwrap().recv_timeout(DEADLINE).unwrap();
     }));
     std::thread::scope(|scope| {
-        let one = scope.spawn(|| {
-            store.edit_fields(&access, data(&store, first.id), a.object_id, &title("new A"))
-        });
-        let two = scope.spawn(|| {
-            store.edit_fields(&access, data(&store, second.id), b.object_id, &title("new B"))
-        });
+        let one = scope
+            .spawn(|| store.kv_put(&access, data(&store, first.id), a.key.as_bytes(), b"new A"));
+        let two = scope
+            .spawn(|| store.kv_put(&access, data(&store, second.id), b.key.as_bytes(), b"new B"));
         let entered_one = entries.recv_timeout(DEADLINE);
         let entered_two = entries.recv_timeout(DEADLINE);
         let _ = release_a.send(());
@@ -72,30 +61,19 @@ fn independent_volumes_have_overlapping_authorized_write_transactions() {
             BTreeSet::from([first.id, second.id])
         );
     });
-    *store.after_edit_read.lock().unwrap() = None;
-    assert_eq!(
-        store.read_object(&access, data(&store, first.id), a.object_id).unwrap().fields[&id(2)]
-            .values,
-        title("new A")[&id(2)]
-    );
-    assert_eq!(
-        store.read_object(&access, data(&store, second.id), b.object_id).unwrap().fields[&id(2)]
-            .values,
-        title("new B")[&id(2)]
-    );
+    *store.before_kv_commit.lock().unwrap() = None;
+    assert_eq!(store.read_row(&access, data(&store, first.id), a.key).unwrap().value, b"new A");
+    assert_eq!(store.read_row(&access, data(&store, second.id), b.key).unwrap().value, b"new B");
 }
 
 #[test]
 fn same_volume_holds_one_operation_guard_through_read_modify_commit() {
     let (_dir, store, volume, access) = setup();
-    let object = store
-        .create_object_with_fields(&access, data(&store, volume.id), id(1), &title("old"))
-        .unwrap();
+    let row = store.insert_row(&access, data(&store, volume.id), b"old").unwrap();
     let (entered, release) = pause_first(&store);
     std::thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            store.edit_fields(&access, data(&store, volume.id), object.object_id, &title("new"))
-        });
+        let first = scope
+            .spawn(|| store.kv_put(&access, data(&store, volume.id), row.key.as_bytes(), b"new"));
         entered.recv_timeout(DEADLINE).unwrap();
         let lock = store.volume_operation(volume.id).unwrap();
         assert!(
@@ -103,30 +81,15 @@ fn same_volume_holds_one_operation_guard_through_read_modify_commit() {
             "the edit must retain its volume lock while its transaction is open"
         );
         let second = scope.spawn(|| {
-            store.edit_fields(
-                &access,
-                data(&store, volume.id),
-                object.object_id,
-                &BTreeMap::from([(id(3), Some(vec![Value::Boolean(true)]))]),
-            )
+            store.kv_put(&access, data(&store, volume.id), row.key.as_bytes(), b"second")
         });
         release.send(()).unwrap();
         first.join().unwrap().unwrap();
-        let receipt = second.join().unwrap().unwrap();
-        assert_eq!(receipt.fields.len(), 1, "receipt contains only the edited field");
-        let updated =
-            store.read_object(&access, data(&store, volume.id), object.object_id).unwrap();
-        assert_eq!(
-            updated.fields[&id(2)].values,
-            title("new")[&id(2)],
-            "second edit reads the first committed result"
-        );
-        assert_eq!(updated.fields[&id(3)].values, Some(vec![Value::Boolean(true)]));
+        second.join().unwrap().unwrap();
     });
-    *store.after_edit_read.lock().unwrap() = None;
-    let value = store.read_object(&access, data(&store, volume.id), object.object_id).unwrap();
-    assert_eq!(value.fields[&id(2)].values, title("new")[&id(2)]);
-    assert_eq!(value.fields[&id(3)].values, Some(vec![Value::Boolean(true)]));
+    *store.before_kv_commit.lock().unwrap() = None;
+    let value = store.read_row(&access, data(&store, volume.id), row.key).unwrap();
+    assert_eq!(value.value, b"second");
     assert!(store.volume_operation(volume.id).unwrap().try_lock().is_ok());
     // Idle locks remain in the bounded working set rather than being allocated
     // again when a different session takes its next turn.
@@ -140,9 +103,7 @@ fn same_volume_holds_one_operation_guard_through_read_modify_commit() {
 #[test]
 fn revocation_waits_for_admitted_commit_then_denies_the_next_operation() {
     let (_dir, store, root, owner) = setup();
-    let object = store
-        .create_object_with_fields(&owner, data(&store, root.id), id(1), &title("old"))
-        .unwrap();
+    let row = store.insert_row(&owner, data(&store, root.id), b"old").unwrap();
     let version = crate::identifier::encode(&[0xab; 32]);
     let session = store
         .create_session(
@@ -169,7 +130,7 @@ fn revocation_waits_for_admitted_commit_then_denies_the_next_operation() {
     let (entered, release) = pause_first(&store);
     std::thread::scope(|scope| {
         let edit = scope.spawn(|| {
-            store.edit_fields(&access, data(&store, root.id), object.object_id, &title("admitted"))
+            store.kv_put(&access, data(&store, root.id), row.key.as_bytes(), b"admitted")
         });
         entered.recv_timeout(DEADLINE).unwrap();
         assert!(matches!(
@@ -182,22 +143,18 @@ fn revocation_waits_for_admitted_commit_then_denies_the_next_operation() {
         edit.join().unwrap().unwrap();
         revoke.join().unwrap().unwrap();
     });
-    *store.after_edit_read.lock().unwrap() = None;
+    *store.before_kv_commit.lock().unwrap() = None;
     assert!(matches!(
-        store.edit_fields(&access, data(&store, root.id), object.object_id, &title("denied")),
+        store.kv_put(&access, data(&store, root.id), row.key.as_bytes(), b"denied"),
         Err(Error::ParticipantRevoked { volume, account })
             if volume == session.root_volume && account == access.account
     ));
     assert!(matches!(
-        store.query_object_fields(&access, data(&store, root.id), id(1), None, 64, &[id(2)]),
+        store.kv_keys(&access, data(&store, root.id), None, None, 64),
         Err(Error::ParticipantRevoked { volume, account })
             if volume == session.root_volume && account == access.account
     ));
-    assert_eq!(
-        store.read_object(&owner, data(&store, root.id), object.object_id).unwrap().fields[&id(2)]
-            .values,
-        title("admitted")[&id(2)]
-    );
+    assert_eq!(store.read_row(&owner, data(&store, root.id), row.key).unwrap().value, b"admitted");
 }
 
 #[test]
@@ -209,12 +166,10 @@ fn withdrawing_personal_consent_cannot_race_an_admitted_commit() {
             &owner,
             personal.id,
             "data",
-            crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
+            crate::store::volume_index::EntryKind::KvDb {},
         )
         .unwrap();
-    let object = store
-        .create_object_with_fields(&owner, data(&store, personal.id), id(1), &title("old"))
-        .unwrap();
+    let row = store.insert_row(&owner, data(&store, personal.id), b"old").unwrap();
     let version = crate::identifier::encode(&[0xab; 32]);
     let session = store
         .create_session(
@@ -234,12 +189,7 @@ fn withdrawing_personal_consent_cannot_race_an_admitted_commit() {
     let (entered, release) = pause_first(&store);
     std::thread::scope(|scope| {
         let edit = scope.spawn(|| {
-            store.edit_fields(
-                &access,
-                data(&store, personal.id),
-                object.object_id,
-                &title("admitted"),
-            )
+            store.kv_put(&access, data(&store, personal.id), row.key.as_bytes(), b"admitted")
         });
         entered.recv_timeout(DEADLINE).unwrap();
         assert!(matches!(
@@ -251,38 +201,29 @@ fn withdrawing_personal_consent_cannot_race_an_admitted_commit() {
         edit.join().unwrap().unwrap();
         consent.join().unwrap().unwrap();
     });
-    *store.after_edit_read.lock().unwrap() = None;
+    *store.before_kv_commit.lock().unwrap() = None;
     assert!(matches!(
-        store.edit_fields(&access, data(&store, personal.id), object.object_id, &title("denied")),
+        store.kv_put(&access, data(&store, personal.id), row.key.as_bytes(), b"denied"),
         Err(Error::AccessDenied(_))
     ));
     assert!(matches!(
-        store.schema(&access, data(&store, personal.id)),
+        store.kv_keys(&access, data(&store, personal.id), None, None, 1),
         Err(Error::AccessDenied(_))
     ));
     assert_eq!(
-        store.read_object(&owner, data(&store, personal.id), object.object_id).unwrap().fields
-            [&id(2)]
-            .values,
-        title("admitted")[&id(2)]
+        store.read_row(&owner, data(&store, personal.id), row.key).unwrap().value,
+        b"admitted"
     );
 }
 
 #[test]
 fn concurrent_creation_retains_every_index_entry_alongside_shared_edits_and_queries() {
     let (_dir, store, volume, access) = setup();
-    let original = store
-        .create_object_with_fields(&access, data(&store, volume.id), id(1), &title("old"))
-        .unwrap();
+    let original = store.insert_row(&access, data(&store, volume.id), b"old").unwrap();
     let (entered, release) = pause_first(&store);
     std::thread::scope(|scope| {
         let edit = scope.spawn(|| {
-            store.edit_fields(
-                &access,
-                data(&store, volume.id),
-                original.object_id,
-                &title("edited"),
-            )
+            store.kv_put(&access, data(&store, volume.id), original.key.as_bytes(), b"edited")
         });
         entered.recv_timeout(DEADLINE).unwrap();
         assert!(matches!(
@@ -293,14 +234,13 @@ fn concurrent_creation_retains_every_index_entry_alongside_shared_edits_and_quer
             (0..8)
                 .map(|index| {
                     store
-                        .create_object_with_fields(
+                        .insert_row(
                             &access,
                             data(&store, volume.id),
-                            id(1),
-                            &title(&format!("{prefix}-{index}")),
+                            format!("{prefix}-{index}").as_bytes(),
                         )
                         .unwrap()
-                        .object_id
+                        .key
                 })
                 .collect::<Vec<_>>()
         };
@@ -308,22 +248,10 @@ fn concurrent_creation_retains_every_index_entry_alongside_shared_edits_and_quer
         let second = scope.spawn(move || create("second"));
         let queries = scope.spawn(|| {
             for _ in 0..8 {
-                let page = store
-                    .query_object_fields(
-                        &access,
-                        data(&store, volume.id),
-                        id(1),
-                        None,
-                        64,
-                        &[id(2)],
-                    )
-                    .unwrap();
-                let found = page
-                    .objects
-                    .iter()
-                    .find(|object| object.object_id == original.object_id)
-                    .unwrap();
-                assert_eq!(found.fields[&id(2)].values, title("edited")[&id(2)]);
+                let page = store.kv_keys(&access, data(&store, volume.id), None, None, 64).unwrap();
+                let found =
+                    page.keys.iter().find(|key| key.bytes == original.key.as_bytes()).unwrap();
+                assert_eq!(found.preview, b"edited");
                 assert!(page.next.is_none());
             }
         });
@@ -331,19 +259,19 @@ fn concurrent_creation_retains_every_index_entry_alongside_shared_edits_and_quer
         edit.join().unwrap().unwrap();
         let mut expected = first.join().unwrap();
         expected.extend(second.join().unwrap());
-        expected.push(original.object_id);
+        expected.push(original.key);
         expected.sort();
         queries.join().unwrap();
         let actual: Vec<_> = store
-            .query_objects(&access, data(&store, volume.id), id(1), None, 64)
+            .kv_keys(&access, data(&store, volume.id), None, None, 64)
             .unwrap()
-            .objects
+            .keys
             .into_iter()
-            .map(|object| object.object_id)
+            .map(|key| Id::from_bytes(key.bytes.try_into().unwrap()))
             .collect();
         assert_eq!(actual, expected);
     });
-    *store.after_edit_read.lock().unwrap() = None;
+    *store.before_kv_commit.lock().unwrap() = None;
 }
 
 #[test]
@@ -400,18 +328,10 @@ fn independent_session_progress_does_not_wait_for_a_profile_writer() {
     let (_dir, store, root, owner) = setup();
     let other = store.create_volume("Independent", false).unwrap();
     store
-        .create_database(
-            &owner,
-            other.id,
-            "data",
-            crate::store::volume_index::EntryKind::ObjectDb { schema: schema() },
-        )
+        .create_database(&owner, other.id, "data", crate::store::volume_index::EntryKind::KvDb {})
         .unwrap();
-    let a =
-        store.create_object_with_fields(&owner, data(&store, root.id), id(1), &title("A")).unwrap();
-    let b = store
-        .create_object_with_fields(&owner, data(&store, other.id), id(1), &title("B"))
-        .unwrap();
+    let a = store.insert_row(&owner, data(&store, root.id), b"A").unwrap();
+    let b = store.insert_row(&owner, data(&store, other.id), b"B").unwrap();
     let version = crate::identifier::encode(&[0xab; 32]);
     let first = store
         .create_session(
@@ -435,7 +355,7 @@ fn independent_session_progress_does_not_wait_for_a_profile_writer() {
     let store = &store;
     std::thread::scope(|scope| {
         let edit = scope.spawn(|| {
-            store.edit_fields(&first_access, data(store, root.id), a.object_id, &title("first"))
+            store.kv_put(&first_access, data(store, root.id), a.key.as_bytes(), b"first")
         });
         entered.recv_timeout(DEADLINE).unwrap();
         let profile = store.lock_profile().unwrap();
@@ -448,17 +368,8 @@ fn independent_session_progress_does_not_wait_for_a_profile_writer() {
         let (completed, completion) = mpsc::sync_channel(1);
         let unrelated = scope.spawn(move || {
             let result = store
-                .edit_fields(&second_access, data(store, other.id), b.object_id, &title("second"))
-                .and_then(|_| {
-                    store.query_object_fields(
-                        &second_access,
-                        data(store, other.id),
-                        id(1),
-                        None,
-                        64,
-                        &[id(2)],
-                    )
-                });
+                .kv_put(&second_access, data(store, other.id), b.key.as_bytes(), b"second")
+                .and_then(|_| store.kv_keys(&second_access, data(store, other.id), None, None, 64));
             completed.send(result).unwrap();
         });
         let result = completion.recv_timeout(DEADLINE);
@@ -468,7 +379,7 @@ fn independent_session_progress_does_not_wait_for_a_profile_writer() {
         edit.join().unwrap().unwrap();
         unrelated.join().unwrap();
         let page = result.expect("unrelated input/query waited for bulk or profile lock").unwrap();
-        assert_eq!(page.objects[0].fields[&id(2)].values, title("second")[&id(2)]);
+        assert_eq!(page.keys[0].preview, b"second");
     });
 }
 
@@ -529,9 +440,7 @@ fn retained_handles_consume_registry_capacity_until_released() {
 fn denial_and_adoption_serialize_with_the_same_session_dependency() {
     for deny in [false, true] {
         let (_dir, store, root, owner) = setup();
-        let object = store
-            .create_object_with_fields(&owner, data(&store, root.id), id(1), &title("old"))
-            .unwrap();
+        let row = store.insert_row(&owner, data(&store, root.id), b"old").unwrap();
         let version = crate::identifier::encode(&[0xab; 32]);
         let session = store
             .create_session(
@@ -551,12 +460,7 @@ fn denial_and_adoption_serialize_with_the_same_session_dependency() {
         let (entered, release) = pause_first(&store);
         std::thread::scope(|scope| {
             let edit = scope.spawn(|| {
-                store.edit_fields(
-                    &access,
-                    data(&store, root.id),
-                    object.object_id,
-                    &title("admitted"),
-                )
+                store.kv_put(&access, data(&store, root.id), row.key.as_bytes(), b"admitted")
             });
             entered.recv_timeout(DEADLINE).unwrap();
             let session_lock = store.volume_operation(session.root_volume).unwrap();
@@ -572,10 +476,10 @@ fn denial_and_adoption_serialize_with_the_same_session_dependency() {
             edit.join().unwrap().unwrap();
             mutation.join().unwrap().unwrap();
         });
-        *store.after_edit_read.lock().unwrap() = None;
+        *store.before_kv_commit.lock().unwrap() = None;
         if deny {
             assert!(matches!(
-                store.query_objects(&access, data(&store, root.id), id(1), None, 64),
+                store.kv_keys(&access, data(&store, root.id), None, None, 64),
                 Err(Error::AccessDenied(_))
             ));
         } else {
@@ -584,10 +488,8 @@ fn denial_and_adoption_serialize_with_the_same_session_dependency() {
                 candidate.resolved_build_id
             );
             assert_eq!(
-                store.read_object(&access, data(&store, root.id), object.object_id).unwrap().fields
-                    [&id(2)]
-                    .values,
-                title("admitted")[&id(2)]
+                store.read_row(&access, data(&store, root.id), row.key).unwrap().value,
+                b"admitted"
             );
         }
     }
@@ -722,11 +624,11 @@ fn a_reused_build_upload_waits_for_the_publisher_to_make_its_entry_durable() {
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
 #[test]
 fn async_backend_notifies_readers_after_the_edit_reaches_commit() {
-    use crate::runtime::host::{FieldChange, Host, Value as RuntimeValue};
+    use crate::runtime::host::Host;
     use std::sync::atomic::AtomicBool;
     let (_dir, store, volume, access) = setup();
     let address = data(&store, volume.id);
-    let object = store.create_object_with_fields(&access, address, id(1), &title("old")).unwrap();
+    let row = store.insert_row(&access, address, b"old").unwrap();
     let (entered, release) = pause_first(&store);
     let store = Arc::new(store);
     let changed = Arc::new(AtomicBool::new(false));
@@ -736,16 +638,13 @@ fn async_backend_notifies_readers_after_the_edit_reaches_commit() {
         changed: changed.clone(),
     };
     let edit = std::thread::spawn(move || {
-        backend.edit_fields(
+        backend.kv_put(
             crate::runtime::host::EntryAddress {
                 volume_id: *address.volume.as_bytes(),
                 entry_id: *address.entry.as_bytes(),
             },
-            *object.object_id.as_bytes(),
-            &[FieldChange {
-                field_id: *id(2).as_bytes(),
-                values: Some(vec![RuntimeValue::Text("committed".into())]),
-            }],
+            row.key.as_bytes(),
+            b"committed",
         )
     });
     entered.recv_timeout(DEADLINE).unwrap();
@@ -755,10 +654,7 @@ fn async_backend_notifies_readers_after_the_edit_reaches_commit() {
     edit.join().unwrap().unwrap();
     assert!(!premature, "pre-commit invalidation can make a reader miss the durable edit");
     assert!(changed.load(Ordering::Acquire));
-    assert_eq!(
-        store.read_object(&access, address, object.object_id).unwrap().fields[&id(2)].values,
-        title("committed")[&id(2)]
-    );
+    assert_eq!(store.read_row(&access, address, row.key).unwrap().value, b"committed");
 }
 
 #[test]

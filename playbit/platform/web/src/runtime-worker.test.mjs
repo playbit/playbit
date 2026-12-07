@@ -24,7 +24,7 @@ import { corruptStoreOpenMessage, failure, retryable } from "./errors.ts";
 import { resolvedSession } from "./updates.ts";
 import { validateSelection, MAX_PERSONAL_VOLUMES } from "./personal.ts";
 import { replicaJSON } from "./replication.ts";
-import { VolumePublication, LocalVolumeChanged, PublicationUncertain } from './volume-publication.ts';
+import { VolumePublication, VolumeWriteEpoch, LocalVolumeChanged, PublicationUncertain } from './volume-publication.ts';
 import { OpfsStore, OpfsResources } from './opfs-store.ts';
 import { LiveReplication, replicaAddress, replicaSource } from './live-replication.ts';
 import { validDatabase } from './database-id.ts';
@@ -130,7 +130,7 @@ test('retiring live delivery does not fail shared guest preparation or Close', a
         globalThis.receive = ()=>replicas.local.apply(volume.id,address.database,new Uint8Array([1]),()=>current);
         globalThis.prepare = ()=>{
             guestWork.beginTurn();
-            operation=operations.data.begin(4,16,()=>execute(()=>({
+            operation=operations.data.begin(20,16,()=>execute(()=>({
                 status:failure||(namedSlots.has(volume.id+'/'+address.database)?0:-6),value:{}})),()=>0);
             guestWork.endTurn();
         };
@@ -140,7 +140,7 @@ test('retiring live delivery does not fail shared guest preparation or Close', a
         globalThis.take = ()=>{
             guestWork.beginTurn();
             while(events.length)guestWork.poll();
-            const status=operations.data.take(1n,operation,4,()=>0);
+            const status=operations.data.take(1n,operation,20,()=>0);
             guestWork.endTurn();
             return {status,failed:guestWork.failed,pending:guestWork.pending};
         };
@@ -261,60 +261,33 @@ test('worker authorization withdrawal during blob preparation preserves AccessDe
     } finally { context.close(); f.close(); }
 });
 
-test('append waits for its one remote attempt and preserves success when caching fails', async () => {
-    for (const mode of ['transport', 'cache', 'success', 'conflict']) {
-        const publications = [];
-        let release, entered;
-        const waiting = new Promise(resolve => { release = resolve; });
-        const sending = new Promise(resolve => { entered = resolve; });
-        const context = vm.createContext({ ...compatibleWorkerStorage(), workerChannel, encodeId, decodeId, validId, guestOperations: lifecycleOperations, GuestWork: FixtureWork,
-            AccountSignal, observeAccountMetadata() {}, TextEncoder, TextDecoder, crypto, AbiError,
-            self: { location: { href: "https://playbit.app/runtime-worker.js?channel=public" }, postMessage() {} },
-            sent: async (operation, bytes, generation) => { publications.push({ operation, bytes: bytes.slice(), generation }); entered(); await waiting; }, mode,
-        });
-        vm.runInContext(source.replace(/^import .*;$/gm, '') + `
-            files = { cleanup: async () => {}, flushPublication() {} };
-            let cached = 0;
-            profile = { session: { id: encodeId(new Uint8Array(32).fill(0x22)), resolved_build_id: encodeId(new Uint8Array(32).fill(0x33)) } };
-            replicas = { run: { active: true, stopped: false } };
-            hostInput = () => {}; hostOutput = bytes => bytes;
-            host = { exports: { pb_live_peek: () => 0,
-                pb_bloblog_cache_append: () => { if (mode === 'cache') throw Error('Cache failed'); cached++; return new Uint8Array(); },
-            } };
-            const prepared = new Uint8Array(40); prepared.fill(0x10, 0, 16); prepared.fill(0x11, 16, 31);
-            prepared[31] = 1; prepared[32] = 120; prepared.set([1, 0, 0, 0, 9, 8, 7], 33);
-            const appendId = new Uint8Array(16).fill(0x44);
-            ap = async (method, operation, bytes, generation) => {
-                if (method === 'status') return { connected: true, connectionCount: 3 };
-                if (method !== 'publishReplica') throw Error('Unexpected transport operation');
-                await sent(operation, bytes, generation);
-                if (mode === 'transport') throw Error('Lost response');
-                if (mode === 'conflict') throw Object.assign(Error('Conflict'), { serviceCode: 'operation_conflict' });
-                return { database_clock: 1n, policy_revision: 1n };
-            };
-            globalThis.append = async () => appendLog(prepared, appendId, await logConnection());
-            globalThis.edit = () => localStep(() => 'guest edit completed');
-            globalThis.cached = () => cached;
-        `, context);
-        let completed = false;
-        const append = context.append().finally(() => { completed = true; });
-        await sending;
-        assert.equal(completed, false);
-        assert.equal(await context.edit(), 'guest edit completed');
-        release();
-        if (mode === 'transport' || mode === 'conflict') await assert.rejects(append, error => error.status === (mode === 'transport' ? -15 : -10));
-        else await append;
-        assert.equal(publications.length, 1);
-        assert.equal(context.cached(), mode === 'success' ? 1 : 0);
-        assert.equal(publications[0].operation.append_id, encodeId(new Uint8Array(16).fill(0x44)));
-        assert.equal(publications[0].generation, 3);
-        if (mode === 'transport') {
-            await assert.rejects(context.append(), error => error.status === -15);
-            assert.equal(publications.length, 2);
-            assert.deepEqual(publications[1].bytes, publications[0].bytes);
-            assert.equal(publications[1].operation.append_id, publications[0].operation.append_id);
-        }
-    }
+test('append hands off the frozen batch locally and waits for its remote receipt outside the guest turn', async () => {
+    const local = Promise.withResolvers(), submitted = Promise.withResolvers(), remote = Promise.withResolvers();
+    const published = [];
+    const context = vm.createContext({ ...compatibleWorkerStorage(), workerChannel, encodeId, decodeId, validId,
+        guestOperations: lifecycleOperations, GuestWork: FixtureWork, AccountSignal, observeAccountMetadata() {}, TextEncoder, TextDecoder, crypto, AbiError,
+        self: { location: { href: "https://playbit.app/runtime-worker.js?channel=public" }, postMessage() {} },
+        withAccountAuthority: (_account, run) => run(), enqueueAppend: async (scope, intent, bytes) => {
+            published.push({ scope, intent, bytes: [...bytes] }); return local.promise;
+        }, waitForAppend: () => remote.promise, submitted: submitted.resolve,
+    });
+    vm.runInContext(source.replace(/^import .*;$/gm, '') + `
+        profile = { account: encodeId(new Uint8Array(16).fill(1)), session: { id: encodeId(new Uint8Array(32).fill(2)), resolved_build_id: encodeId(new Uint8Array(32).fill(3)) } };
+        const prepared = new Uint8Array(40); prepared.fill(0x10, 0, 16); prepared.fill(0x11, 16, 31);
+        prepared[31] = 1; prepared[32] = 120; prepared.set([1, 0, 0, 0, 9, 8, 7], 33);
+        const appendId = new Uint8Array(16).fill(4);
+        globalThis.append = () => appendLog(prepared, appendId, submitted);
+        globalThis.edit = () => localStep(() => true);
+    `, context);
+    let complete = false;
+    const append = context.append().then(() => { complete = true; });
+    assert.equal(await context.edit(), true);
+    assert.deepEqual(published[0].bytes, [1, 0, 0, 0, 9, 8, 7]);
+    assert.equal(published[0].intent.authority.kind, 'session');
+    assert.equal(published[0].intent.append, encodeId(new Uint8Array(16).fill(4)));
+    local.resolve(1); await submitted.promise;
+    assert.equal(await context.edit(), true); assert.equal(complete, false);
+    remote.resolve(); await append;
 });
 
 test('offline discovery bounds pages, keeps guest work running and fences changed authority', async () => {
@@ -380,8 +353,9 @@ retireFiles = async () => {};
 });
 
 test('offline restore yields to guest work, fences edits and retains bodies after uncertain publication', async () => {
-    for (const mode of ['success', 'changed', 'copy-failure', 'publish-failure', 'directory']) {
+    for (const mode of ['success', 'legacy', 'changed', 'copy-failure', 'publish-failure', 'directory']) {
         const messages = [], effects = [];
+        const epoch = new VolumeWriteEpoch();
         let release, entered;
         const waiting = new Promise(resolve => { release = resolve; });
         const copying = new Promise(resolve => { entered = resolve; });
@@ -396,19 +370,19 @@ test('offline restore yields to guest work, fences edits and retains bodies afte
         const context = vm.createContext({ ...compatibleWorkerStorage(), workerChannel, encodeId, decodeId, validId, guestOperations: lifecycleOperations, GuestWork: FixtureWork,
             AccountSignal, observeAccountMetadata() {}, TextEncoder, TextDecoder, crypto, console,
             self: { location: { href: "https://playbit.app/runtime-worker.js?channel=public" }, postMessage: message => messages.push(message) },
-            openRecoveryIndex: async () => store(), openRecoveryDatabase: async () => { assert.notEqual(mode, 'directory'); return store(); },
-            recoveryStore: store, destination, mode, effect: value => effects.push(value),
+            openRecoveryIndex: async () => store(), openRecoveryDatabase: async (...args) => {
+                assert.notEqual(mode, 'directory'); args.at(-1)(); return store();
+            },
+            recoveryStore: store, destination, epoch, mode, effect: value => effects.push(value),
             pause: () => { entered(); return waiting; },
         });
         vm.runInContext(source.replace(/^import .*;$/gm, '') + `
 files = { cleanup: async () => {}, flushPublication() {} };
 retireFiles = async () => {};
 ` + `
-            let revision = 0, input, pages = 0;
+            let input, pages = 0;
             publication = { current: () => encodeId(new Uint8Array(16).fill(0x44)), directory: () => 'generation',
-                epoch: () => ({ capture: () => revision, check: expected => {
-                    if (revision !== expected) throw new Error('Authority changed');
-                } }) };
+                epoch: () => epoch };
             storageResources = {}; directory = { getDirectoryHandle: async () => destination };
             blobHash = () => {}; openStore = async () => recoveryStore();
             yieldPreparation = pause; refreshScene = async () => {};
@@ -416,7 +390,10 @@ retireFiles = async () => {};
             hostOutput = value => value;
             host = { exports: {
                 pb_recovery_cut_get: () => encoder.encode(JSON.stringify({ generation: encodeId(new Uint8Array(16).fill(0x55)) })),
-                pb_recovery_begin: () => encoder.encode(JSON.stringify({ entry: encodeId(new Uint8Array(15).fill(0x66)), blob: null, database: mode !== 'directory' })),
+                pb_recovery_begin: () => {
+                    if (mode === 'legacy') { epoch.begin(); epoch.end(); }
+                    return encoder.encode(JSON.stringify({ entry: encodeId(new Uint8Array(15).fill(0x66)), blob: null, database: mode !== 'directory' }));
+                },
                 pb_recovery_backing: () => new Uint8Array(),
                 pb_recovery_copy: () => {
                     if (++pages === 1) return encoder.encode('false');
@@ -426,29 +403,29 @@ retireFiles = async () => {};
                 pb_recovery_publish: () => {
                     effect('publish');
                     if (mode === 'publish-failure') throw new Error('Commit uncertain');
-                    revision++; return encoder.encode(JSON.stringify(encodeId(new Uint8Array(15).fill(0x66))));
+                    epoch.begin(); epoch.end();
+                    return encoder.encode(JSON.stringify(encodeId(new Uint8Array(15).fill(0x66))));
                 },
                 pb_recovery_abort: () => { effect('abort'); return 0; },
             } };
             globalThis.restore = () => offlineRestore({ id:1, method:'offline_restore', args:{volume:encodeId(new Uint8Array(16).fill(0x10)),cut:encodeId(new Uint8Array(16).fill(0x55)),entry:encodeId(new Uint8Array(15).fill(0x77)),name:'Recovered/data'} });
             globalThis.edit = () => localStep(() => 'guest work completed');
-            globalThis.change = () => { revision++; };
             globalThis.handles = () => stores.size;
         `, context);
-        const restoring = context.restore(); if (mode !== 'directory') await copying;
+        const restoring = context.restore(); if (mode !== 'directory') await Promise.race([copying, restoring]);
         assert.equal(await context.edit(), 'guest work completed');
-        if (mode === 'changed') context.change();
+        if (mode === 'changed') { epoch.begin(); epoch.end(); }
         release(); await restoring;
         const reply = messages.find(message => message.id === 1);
         assert.equal(context.handles(), 0);
         assert.equal(effects.filter(effect => effect === 'close').length, mode === 'directory' ? 1 : 3);
-        if (mode === 'success' || mode === 'directory') {
+        if (mode === 'success' || mode === 'legacy' || mode === 'directory') {
             assert.equal(reply.result.entry, encodeId(new Uint8Array(15).fill(0x66))); assert(!effects.includes('abort'));
         } else {
             assert(reply.error); assert(effects.includes('abort'));
             assert.equal(effects.includes('remove'), mode !== 'publish-failure');
         }
-        assert.equal(effects.includes('publish'), mode === 'success' || mode === 'publish-failure' || mode === 'directory');
+        assert.equal(effects.includes('publish'), mode === 'success' || mode === 'legacy' || mode === 'publish-failure' || mode === 'directory');
     }
 });
 
@@ -902,12 +879,12 @@ retireFiles = async () => {};
                     operations.data.admit(generation, slot, 9);
                     operations.data.take(generation, slot, 9, () => {
                         effect("write committed");
-                        operations.data.begin(4, 16, async () => ({ status: 0, value: {} }), () => 0);
+                        operations.data.begin(8, 16, async () => ({ status: 0, value: {} }), () => 0);
                         return 0;
                     });
                 } catch (error) {
                     if (error.status !== -8) throw error;
-                    operations.data.take(generation, slot, 4, () => { effect("readback"); return 0; });
+                    operations.data.take(generation, slot, 8, () => { effect("readback"); return 0; });
                 }
             }
         } } };
@@ -1440,27 +1417,6 @@ retireFiles = async () => {};
     assert.match(messages.at(-1).update.message, /candidate startup failed/);
     assert.equal(context.admission().hostVersion, next); assert.equal(context.admission().version, next);
 });
-
-test("ObjectCreateBegin rejects invalid entry input before invoking the mutating host", () => {
-    let mutations = 0;
-    const memory = { buffer: new ArrayBuffer(4096) };
-    const context = vm.createContext({ ...compatibleWorkerStorage(), workerChannel, encodeId, decodeId, validId, guestOperations: lifecycleOperations, GuestWork: FixtureWork, MAX_PERSONAL_VOLUMES, AccountSignal, observeAccountMetadata() {}, TextEncoder, TextDecoder, Uint8Array, crypto,
-        self: { location: { href: "https://playbit.app/runtime-worker.js?channel=public" }, postMessage() {} }, memory,
-        hostExports: { memory, pb_input: () => 512, pb_web_object_create: () => { mutations++; new Uint8Array(memory.buffer, 1024, 16).fill(7); return 0; }, pb_output: () => 1024 },
-    });
-    vm.runInContext(source.replace(/^import .*;$/gm, "") + `
-files = { cleanup: async () => {}, flushPublication() {} };
-retireFiles = async () => {};
-` + `
-        guest = { exports: { memory } }; host = { exports: hostExports };
-        globalThis.dispatchCreate = pointer => operations.pb_object_create_begin(pointer, 32, 0, 0, 40);
-    `, context);
-    assert.equal(context.dispatchCreate(4090), -3); assert.equal(mutations, 0);
-    assert.equal(context.dispatchCreate(0), -3);
-    assert.equal(context.dispatchCreate(127), -3);
-    assert.equal(mutations, 0);
-});
-
 
 test("a failed update check never retries an independently failed replica", async () => {
     const { worker, replies } = updateWorker(); let restarts = 0;
@@ -2375,7 +2331,7 @@ test('interrupted local root seeding resumes its original package and never rese
                         downloads++;
                         selected = { instance: {}, build: available, storage: 0, name: 'Fixture',
                             example: { issuer: [1], status: [available === current ? 1 : 2], record: [3] },
-                            app: { publisher: encodeId(new Uint8Array(16).fill(2)), app_id: 'todo' },
+                            app: { publisher: encodeId(new Uint8Array(16).fill(2)), app_id: 'shared-note' },
                             world: encodeId(new Uint8Array(16).fill(3)), shared: encodeId(new Uint8Array(16).fill(4)),
                             initializer: available === current ? declaration : { databases: [{ id: 'new-seed' }], blobs: [] } };
                         packages.set(0, selected);
@@ -2399,7 +2355,7 @@ test('interrupted local root seeding resumes its original package and never rese
                 reclaimVolume = async volume => { await originalReclaim(volume); checkpoint('controls'); };
                 startGuest = async () => { checkpoint('guest'); noteLaunch(profile.session.resolved_build_id); };
                 presentation = () => ({});
-                globalThis.start = () => open({ profile: 'fixture', app: 'todo' });
+                globalThis.start = () => open({ profile: 'fixture', app: 'note' });
                 globalThis.retire = () => closeStorage();
                 globalThis.initialization = () => publication.initialization(profile.root.id);
             `, context);

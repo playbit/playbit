@@ -134,7 +134,7 @@ pub enum ReplicaState {
 
 // Wire validation, service rejection and local errors must not request a
 // bootstrap. Only typed transport failures may take the reconnect path.
-fn stream_failure(error: &(dyn std::error::Error + 'static)) -> ReplicaState {
+pub(super) fn stream_failure(error: &(dyn std::error::Error + 'static)) -> ReplicaState {
     use crate::network::ap::ClientError;
     if error.downcast_ref::<ClientError>().is_some_and(ClientError::is_transport_lost) {
         ReplicaState::Disconnected
@@ -1179,7 +1179,8 @@ impl SubscriptionReceiver {
             Ok(Err(error)) => {
                 use crate::store::Error;
                 let state = match error {
-                    Error::NotFound(Error::PENDING_BACKING) => ReplicaState::Gap,
+                    Error::NotFound(Error::PENDING_BACKING)
+                    | Error::LocalContention(Error::WORLD_RECOVERY_REQUIRED) => ReplicaState::Gap,
                     _ => ReplicaState::Failed,
                 };
                 Err(self.fail_apply(database, state, error.into()))
@@ -1489,8 +1490,15 @@ fn apply_bloblog_event(
             .map_err(|_| crate::store::Error::corrupt("bloblog replica cursor is not UTF-8"))?,
     )?;
     let entries = crate::store::bloblog::decode(&data[1 + length..])?;
-    let data_changed =
-        super::bloblog::receive_entries(store, access, volume, log, &entries, completion)?;
+    let data_changed = super::bloblog::receive_entries(
+        store,
+        access,
+        volume,
+        log,
+        &entries,
+        crate::store::bloblog::ApReceipt::Batch,
+        completion,
+    )?;
     let receipt_changed = store.bloblog_set_checkpoint_changed(access, volume, log, &cursor)?;
     Ok(super::bloblog::Received { data_changed, receipt_changed })
 }

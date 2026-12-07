@@ -13,7 +13,6 @@ cargo clippy --locked -p playbit -p playbit-trace --lib --no-default-features --
 cargo build --locked -p playbit --bins --no-default-features --features process,artwork
 cargo rustc --locked -p playbit --lib --crate-type cdylib --no-default-features --target wasm32-unknown-unknown
 sh scripts/prepare-apps.sh
-cargo rustc --locked -p todo --lib --crate-type cdylib --release --target wasm32-unknown-unknown
 cargo build --locked -p shared-note -p ui-gallery --release --target wasm32-unknown-unknown
 cargo test --locked -p playbit-api -p kvdb --features kvdb/redb
 

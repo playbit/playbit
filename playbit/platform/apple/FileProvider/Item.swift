@@ -15,7 +15,7 @@ final class ProviderItem: NSObject, NSFileProviderItem {
     var directory: Bool { value["kind"] as? String == "directory" }
     var database: Bool {
         let kind = value["kind"] as? String
-        return kind == "kv_db" || kind == "object_db"
+        return kind == "kv_db"
     }
     var contentType: UTType { directory ? .folder : database ? UTType(importedAs: "app.playbit.database") :
         UTType(filenameExtension: (filename as NSString).pathExtension) ?? .data }

@@ -31,6 +31,8 @@ pub(crate) mod background;
 #[cfg(feature = "connected-engine")]
 mod completion;
 #[cfg(feature = "app-host")]
+pub mod incognito;
+#[cfg(feature = "app-host")]
 use completion::{Completion, Wake};
 #[cfg(feature = "app-host")]
 pub mod app_display;
@@ -175,6 +177,8 @@ mod cancellation;
 #[cfg(feature = "connected-engine")]
 pub mod connected;
 
+#[cfg(any(feature = "ios", all(target_os = "ios", feature = "file-provider")))]
+pub(crate) mod ios_reclamation;
 mod services;
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
 pub(crate) mod session_binding;
@@ -183,6 +187,8 @@ mod session_context;
 pub use services::Services;
 #[cfg(feature = "app-host")]
 mod supervisor;
+#[cfg(feature = "app-host")]
+mod volume_trash;
 #[cfg(feature = "app-host")]
 pub use supervisor::Engine;
 
@@ -363,7 +369,10 @@ pub enum Request {
         volume: Id,
         accept: bool,
     },
-    DeleteVolume {
+    TrashVolume {
+        volume: Id,
+    },
+    RestoreVolume {
         volume: Id,
     },
     DuplicateVolume {
@@ -607,46 +616,6 @@ pub enum Request {
         // Keep the infrequent initialization payload out of every queue slot.
         declaration: Box<crate::store::RootInitialization>,
     },
-    Schema {
-        #[serde(default, with = "session_id", skip_serializing_if = "Option::is_none")]
-        session: Option<Box<[u8; 32]>>,
-        database: crate::store::volume_index::EntryAddress,
-        schema: crate::store::object_contract::Schema,
-    },
-    CreateObject {
-        #[serde(default, with = "session_id", skip_serializing_if = "Option::is_none")]
-        session: Option<Box<[u8; 32]>>,
-        database: crate::store::volume_index::EntryAddress,
-        type_id: Id,
-        fields: BTreeMap<Id, Option<Vec<crate::store::object_contract::Value>>>,
-    },
-    ReadObject {
-        #[serde(default, with = "session_id", skip_serializing_if = "Option::is_none")]
-        session: Option<Box<[u8; 32]>>,
-        database: crate::store::volume_index::EntryAddress,
-        object: Id,
-    },
-    EditObject {
-        #[serde(default, with = "session_id", skip_serializing_if = "Option::is_none")]
-        session: Option<Box<[u8; 32]>>,
-        database: crate::store::volume_index::EntryAddress,
-        object: Id,
-        fields: BTreeMap<Id, Option<Vec<crate::store::object_contract::Value>>>,
-    },
-    RemoveObject {
-        #[serde(default, with = "session_id", skip_serializing_if = "Option::is_none")]
-        session: Option<Box<[u8; 32]>>,
-        database: crate::store::volume_index::EntryAddress,
-        object: Id,
-    },
-    Objects {
-        #[serde(default, with = "session_id", skip_serializing_if = "Option::is_none")]
-        session: Option<Box<[u8; 32]>>,
-        database: crate::store::volume_index::EntryAddress,
-        type_id: Id,
-        after: Option<Id>,
-        limit: u32,
-    },
     ListApps {
         after: Option<String>,
     },
@@ -792,6 +761,24 @@ pub enum Request {
     /// Keep an exact-app observer until the IPC client closes its socket.
     WatchAppBuilds {
         app: crate::package::AppIdentity,
+    },
+    StartIncognito {
+        selector: Box<incognito::Selection>,
+        root: Option<Id>,
+        user: Option<Id>,
+        grants: Vec<crate::store::PersonalVolumeGrant>,
+    },
+    IncognitoInstance {
+        instance: Id,
+    },
+    /// The dedicated GUI process exits on this reply or engine EOF, even during a guest turn.
+    WaitIncognitoEnd {
+        instance: Id,
+    },
+    UpdateIncognito {
+        instance: Id,
+        #[rkyv(with = ipc::codec::UnixPath)]
+        bundle: PathBuf,
     },
 }
 /// A process-generation cursor for observing local state, never an authority.
@@ -1369,7 +1356,7 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
-    pub(crate) fn object_volume(
+    pub(crate) fn kv_volume(
         store: &crate::store::LocalStore,
         name: &str,
         service: bool,
@@ -1379,18 +1366,13 @@ pub(crate) mod tests {
             databases: vec![crate::store::InitialDatabase {
                 id: crate::store::EntryId::from_bytes([5; 15]).unwrap(),
                 name: "data".into(),
-                kind: crate::store::InitialDatabaseKind::ObjectDb {
-                    schema: Default::default(),
-                    objects: vec![],
-                },
+                kind: crate::store::InitialDatabaseKind::KvDb {},
             }],
             blobs: vec![],
         };
         store.initialize_root(Id::generate().unwrap(), name, service, &declaration).unwrap()
     }
-    pub(crate) fn object_address(
-        volume: crate::store::Id,
-    ) -> crate::store::volume_index::EntryAddress {
+    pub(crate) fn kv_address(volume: crate::store::Id) -> crate::store::volume_index::EntryAddress {
         crate::store::volume_index::EntryAddress {
             volume,
             entry: crate::store::EntryId::from_bytes([5; 15]).unwrap(),

@@ -398,7 +398,7 @@ impl LocalStore {
                 .blob_cache
                 .lock()
                 .map_err(|_| Error::Internal("blob cache lock is poisoned"))?;
-            self.open_entry_blob(&version.digest).map_err(|error| {
+            self.open_entry_blob(version.address.volume, &version.digest).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     Error::NotFound("blob content")
                 } else {

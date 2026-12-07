@@ -58,9 +58,13 @@ impl Portable {
         println!("Session: {}", reference.code());
         if connected.services.store.session(&id).map_err(display)?.shared_volume.is_some() {
             println!("Invitation: {}", reference.link(connected.channel()));
-        } else if !connected.services.store.is_local_session(&id).map_err(display)? {
-            let invitation =
-                connected.services.store.invitation(&id, connected.channel()).map_err(display)?;
+        } else if !connected.services.store.is_local_session(&id).map_err(display)?
+            && let Some(invitation) = connected
+                .services
+                .store
+                .retained_invitation(&id, connected.channel())
+                .map_err(display)?
+        {
             println!("Invitation: {invitation}");
         }
         Ok(vec![SessionLaunch { session: id, package, app: self.app }])

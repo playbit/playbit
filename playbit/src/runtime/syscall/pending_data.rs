@@ -23,16 +23,9 @@ pub(in crate::runtime) fn admit_begin(
         Opcode::KvKeysBegin
         | Opcode::BloblogReadBegin
         | Opcode::KvReadBegin
-        | Opcode::EntryResolveBegin
-        | Opcode::ObjectReadBegin
-        | Opcode::ObjectQueryBegin
-        | Opcode::SchemaReadBegin
-        | Opcode::ObjectFieldReadAuthenticatedBegin => super::VolumeRights::READ,
-        Opcode::SchemaEstablishBegin => super::VolumeRights::SCHEMA,
+        | Opcode::EntryResolveBegin => super::VolumeRights::READ,
         Opcode::KvPutBegin | Opcode::KvDeleteBegin => super::VolumeRights::KV_WRITE,
-        Opcode::BloblogAppendBegin | Opcode::ObjectEditBegin | Opcode::ObjectCreateBegin => {
-            super::VolumeRights::WRITE
-        }
+        Opcode::BloblogAppendBegin => super::VolumeRights::WRITE,
         _ => return Err(HostError::Unsupported),
     };
     resolve_volume(state, volume, rights).map(|_| ())
@@ -98,13 +91,8 @@ pub(in crate::runtime) fn admit_take(
     }
 }
 
-pub(in crate::runtime) fn begin(
-    state: &mut State,
-    volume: VolumeHandle,
-    operation: DataOperation,
-    opcode: Opcode,
-) -> HostResult<OperationHandle> {
-    let take = match (&operation, opcode) {
+fn take_opcode(operation: &DataOperation, begin: Opcode) -> HostResult<Opcode> {
+    let take = match (operation, begin) {
         (
             DataOperation::ChannelCommand { .. } | DataOperation::ChannelEvents { .. },
             Opcode::ChannelBegin,
@@ -118,19 +106,18 @@ pub(in crate::runtime) fn begin(
         }
         (DataOperation::BloblogRead { .. }, Opcode::BloblogReadBegin) => Opcode::BloblogReadTake,
         (DataOperation::ResolveEntry { .. }, Opcode::EntryResolveBegin) => Opcode::EntryResolveTake,
-        (DataOperation::SchemaRead { .. }, Opcode::SchemaReadBegin) => Opcode::SchemaReadTake,
-        (DataOperation::SchemaEstablish { .. }, Opcode::SchemaEstablishBegin) => {
-            Opcode::SchemaEstablishTake
-        }
-        (DataOperation::Create { .. }, Opcode::ObjectCreateBegin) => Opcode::ObjectCreatePoll,
-        (DataOperation::Read { .. }, Opcode::ObjectReadBegin) => Opcode::ObjectReadTake,
-        (DataOperation::Edit { .. }, Opcode::ObjectEditBegin) => Opcode::ObjectEditTake,
-        (DataOperation::Query { .. }, Opcode::ObjectQueryBegin) => Opcode::ObjectQueryTake,
-        (DataOperation::AuthenticatedField { .. }, Opcode::ObjectFieldReadAuthenticatedBegin) => {
-            Opcode::ObjectFieldReadAuthenticatedTake
-        }
         _ => return Err(HostError::Unsupported),
     };
+    Ok(take)
+}
+
+pub(in crate::runtime) fn begin(
+    state: &mut State,
+    volume: VolumeHandle,
+    operation: DataOperation,
+    opcode: Opcode,
+) -> HostResult<OperationHandle> {
+    let take = take_opcode(&operation, opcode)?;
     admit_begin(state, volume, opcode)?;
     require_supported(state, take)?;
     let volume_id = if operation.network() {
@@ -138,12 +125,13 @@ pub(in crate::runtime) fn begin(
     } else {
         resolve_volume(state, volume, operation.rights())?
     };
-    operation.validate(state.query_limits)?;
+    operation.validate()?;
     let call = Arc::new(DataCall { volume: volume_id, operation });
     let bytes = call.retained_bytes().ok_or(HostError::LimitExceeded)?;
     if !credit_fits(state.pending_data_bytes, bytes, MAX_RETAINED_DATA_BYTES) {
         return Err(HostError::LimitExceeded);
     }
+
     let slot = reserve_operation(state)?;
     let token = match state.host.begin_data(u64::from(state.generation), Arc::clone(&call)) {
         Ok(token) => token,
@@ -152,6 +140,9 @@ pub(in crate::runtime) fn begin(
             return Err(error);
         }
     };
+    if state.work.draining && take == Opcode::BloblogAppendTake {
+        state.host.drain_bloblog_append(token);
+    }
     let handle = register_operation(
         state,
         slot,
@@ -192,7 +183,7 @@ pub(in crate::runtime) fn take<T>(
         if !credit_fits(state.pending_data_bytes, bytes, MAX_RETAINED_DATA_BYTES) {
             return Err(HostError::LimitExceeded);
         }
-        call.validate_result(&result, state.query_limits)?;
+        call.validate_result(&result)?;
         if call.operation.is_mutation() && !result.is_receipt(call.operation.kind()) {
             return Err(HostError::Internal);
         }

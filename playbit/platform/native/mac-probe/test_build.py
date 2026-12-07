@@ -23,14 +23,7 @@ class ProbeBuildTests(unittest.TestCase):
             re.findall(r'"(?:[^"\\]|\\.)*"', declaration)))
         database = declaration["databases"][0]
         self.assertEqual(decode_identifier(database["id"], 15), b"\x01" + bytes(14))
-        content = database["kind"]
-        type_id, = content["schema"]["types"]
-        field_id, = content["schema"]["types"][type_id]["fields"]
-        obj, = content["objects"]
-        object_field, = obj["fields"]
-        for text, value in [(type_id, 1), (field_id, 2), (obj["id"], 3),
-                            (obj["type_id"], 1), (object_field, 2)]:
-            self.assertEqual(decode_identifier(text), bytes([value]) + bytes(15))
+        self.assertEqual(database["kind"], {"type": "kv_db"})
 
     def project(self, directory, name='A "quoted" 🐚 app'):
         project = directory / "project"

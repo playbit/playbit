@@ -116,6 +116,14 @@ impl Codec for UpdateAuthority {
     }
 }
 impl Record {
+    fn read_trash(body: View<'_>, mode: Mode) -> Result<Self> {
+        let fields = body.fields(mode, &[1, 2])?;
+        Ok(Self::VolumeTrash {
+            volume: fields.required(1, mode)?,
+            entered_ms: fields.required(2, mode)?,
+        })
+    }
+
     fn read_deletion(body: View<'_>, mode: Mode) -> Result<Self> {
         let fields = body.fields(mode, &[1])?;
         Ok(Self::VolumeDeleted {
@@ -128,6 +136,11 @@ impl Record {
 impl Codec for Record {
     fn write(&self, out: &mut Vec<u8>) -> Result<()> {
         match self {
+            Self::VolumeTrash { volume, entered_ms } => {
+                record::variant(out, 10);
+                record::put(out, 1, volume)?;
+                record::put(out, 2, entered_ms)
+            }
             Self::VolumeVisibility { volume, hidden_reason } => {
                 record::variant(out, 9);
                 record::put(out, 1, volume)?;
@@ -191,6 +204,7 @@ impl Codec for Record {
         let (tag, body) = value.variant()?;
         body.body(record::STRUCT)?;
         match tag {
+            10 => Self::read_trash(body, mode),
             9 => {
                 let fields = body.fields(mode, &[1, 2])?;
                 Ok(Self::VolumeVisibility {

@@ -8,11 +8,8 @@ Production builds never invoke this helper implicitly.
 from pathlib import Path
 import json
 import os
-import shutil
 import subprocess
 import sys
-
-from identifier import decode
 
 
 def prepare_offline_profile(profile):
@@ -45,31 +42,19 @@ def prepare_offline_profile(profile):
         raise RuntimeError("offline fixture did not retain its expected local-only authority")
 
 
-def sign_template(app, source, destination, environment, sandbox):
-    """Sign a private template copy through the caller's isolated fixture engine."""
-    profile = Path(environment["PLAYBIT_PROFILE"])
-    if not profile.is_absolute():
-        raise ValueError("offline template signing requires an absolute fixture profile")
-    destination = Path(destination).absolute()
-    with Path(source).open("rb") as original, os.fdopen(os.open(destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as copied:
-        shutil.copyfileobj(original, copied)
-        copied.flush()
-        os.fsync(copied.fileno())
-    request = dict(jsonrpc="2.0", id=1, method="tools/call",
-        params=dict(name="playbit", arguments=dict(op="sign-package", bundle=str(destination))))
-    result = subprocess.run([*sandbox, str(Path(app) / "Contents/MacOS/playbit-mcp")],
-        input=json.dumps(request) + "\n", env=environment, capture_output=True, text=True, timeout=30)
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or "offline template signing failed")
-    response = json.loads(result.stdout)
-    if response.get("id") != 1 or "error" in response:
-        raise RuntimeError("offline template signing returned an invalid response")
-    reply = response["result"]
-    if reply.get("isError", False):
-        raise RuntimeError(reply["content"][0]["text"])
-    decode(json.loads(reply["content"][0]["text"])["build_id"], 32)
-    return destination
+def build_note_fixture(app, directory, environment, sandbox):
+    """Build Shared Note with the installed SDK and the active fixture profile."""
+    repo = Path(__file__).resolve().parents[1]
+    kit = directory / "fixture/Playbit.app"
+    subprocess.run([sys.executable, str(repo / "playbit/platform/macos/developer-resources.py"),
+                    "--note-fixture", str(app), str(kit)], check=True)
+    source = directory / "source"
+    source.mkdir()
+    subprocess.run([*sandbox, str(kit / "Contents/MacOS/pb"), "init", "--name", "Shared Note"],
+                   cwd=source, env=environment, check=True, stdout=sys.stderr)
+    result = subprocess.run([*sandbox, str(app / "Contents/MacOS/pb"), "build"],
+                            cwd=source, env=environment, check=True, capture_output=True)
+    return Path(json.loads(result.stdout)["bundle"])
 
 
 if __name__ == "__main__":

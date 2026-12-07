@@ -1,6 +1,6 @@
 //! Recovery writes a new typed backing off the live volume writer boundary.
 use super::*;
-use crate::store::{bloblog::Log, volume_index::DatabaseProtocol};
+use crate::store::{bloblog::Log, validate_legacy_backing};
 
 pub(super) struct PreparedDatabase {
     // Close redb before removing its staging directory.
@@ -59,9 +59,8 @@ impl LocalStore {
             recover_log(&original, &database, address, destination, source)?;
         } else {
             copy_records(&pinned, &database, source)?;
-            if matches!(source.kind, EntryKind::ObjectDb { .. }) {
-                let tx = database.begin_write(now_unix_secs())?;
-                crate::store::object_database::validate_all(&tx)?;
+            if source.legacy_schema.is_some() {
+                validate_legacy_backing(&database.begin_write(now_unix_secs())?)?;
             }
         }
         source.check()?;

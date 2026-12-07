@@ -15,6 +15,11 @@ const CHANGED: &str = "volume changed during snapshot capture";
 const MANIFEST_FILE: &str = ".snapshot.kvdb";
 
 mod duplicate;
+mod incognito;
+pub(super) use incognito::Incognito;
+#[cfg(all(not(target_os = "ios"), feature = "process"))]
+pub(crate) use incognito::IncognitoCleanup;
+pub(crate) use incognito::IncognitoPreparation;
 mod rejected;
 
 #[derive(Default)]
@@ -37,12 +42,32 @@ impl Drop for CaptureCredit<'_> {
     }
 }
 
-struct Cut {
+struct Cut<'a> {
+    work: Option<(Id, &'a dyn IncognitoPreparation)>,
     handles: [Option<VolumeOperation>; MAX_OPERATION_VOLUMES],
     epochs: [u64; MAX_OPERATION_VOLUMES],
 }
-impl Cut {
+impl Cut<'_> {
+    fn progress(&self, bytes: u64) -> Result<()> {
+        if let Some((volume, work)) = self.work {
+            work.progress(volume, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn admit_file(&self, target: &Path, bytes: u64) -> Result<()> {
+        if self.work.is_some() {
+            let parent = target.parent().ok_or(Error::Internal("snapshot target has no parent"))?;
+            let disk = rustix::fs::statvfs(parent).map_err(|error| io(error.into()))?;
+            if disk.f_bavail.saturating_mul(disk.f_frsize) < bytes {
+                return Err(Error::System("insufficient disk space for incognito snapshot".into()));
+            }
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<()> {
+        self.progress(0)?;
         for (handle, epoch) in self.handles.iter().zip(self.epochs) {
             if let Some(gate) = handle
                 && gate.write_epoch.snapshot().ok() != Some(epoch)
@@ -142,23 +167,32 @@ fn blob_key(version: &BlobVersion) -> String {
     format!("blob/{}/{}", version.address.entry, version.revision)
 }
 
-struct Capture {
+struct Capture<'a> {
     snapshot: VolumeSnapshot,
     manifest: Database,
-    cut: Cut,
+    cut: Cut<'a>,
 }
 
 impl LocalStore {
     /// Background-only snapshot preparation for every readable named database,
     /// append-log checkpoint and blob version, including retired recovery data.
     pub fn capture_volume(&self, access: &Access, volume: Id) -> Result<VolumeSnapshot> {
+        self.capture_with(access, volume, None)
+    }
+
+    fn capture_with(
+        &self,
+        access: &Access,
+        volume: Id,
+        run: Option<(&Path, &dyn IncognitoPreparation)>,
+    ) -> Result<VolumeSnapshot> {
         self.snapshots
             .active
             .try_update(Ordering::AcqRel, Ordering::Acquire, next_capture)
             .map_err(|_| Error::LocalContention("both volume snapshot slots are in use"))?;
         let _credit = CaptureCredit(&self.snapshots.active);
         for attempt in 0..MAX_ATTEMPTS {
-            match self.capture_once(access, volume) {
+            match self.capture_once(access, volume, run) {
                 Err(Error::LocalContention(CHANGED)) if attempt + 1 < MAX_ATTEMPTS => {}
                 result => return result,
             }
@@ -166,7 +200,12 @@ impl LocalStore {
         unreachable!("the final bounded attempt returns its result")
     }
 
-    fn begin_capture(&self, access: &Access, volume: Id) -> Result<Capture> {
+    fn begin_capture<'a>(
+        &self,
+        access: &Access,
+        volume: Id,
+        run: Option<(&Path, &'a dyn IncognitoPreparation)>,
+    ) -> Result<Capture<'a>> {
         let cut = {
             let operations = self.access_operations(access, volume)?;
             let _guards = operations.lock()?;
@@ -178,12 +217,17 @@ impl LocalStore {
                         gate.write_epoch.snapshot().map_err(|_| Error::LocalContention(CHANGED))?;
                 }
             }
-            Cut { epochs, handles: operations.handles.clone() }
+            Cut {
+                epochs,
+                handles: operations.handles.clone(),
+                work: run.map(|(_, observer)| (volume, observer)),
+            }
         };
-        let parent = self.path.join(crate::paths::STAGING).join("snapshots");
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&parent).map_err(io)?;
-        let directory = ProjectionDirectory(parent.join(Id::generate()?.to_string()));
-        fs::DirBuilder::new().mode(0o700).create(&directory.0).map_err(io)?;
+        let profile = run.map_or(self.path.as_path(), |(profile, _)| profile);
+        let parent = crate::paths::private_directory(profile, "staging/snapshots").map_err(io)?;
+        let path = parent.join(Id::generate()?.to_string());
+        fs::DirBuilder::new().mode(0o700).create(&path).map_err(io)?;
+        let directory = ProjectionDirectory(path);
         fs::DirBuilder::new()
             .mode(0o700)
             .create(directory.0.join(crate::paths::BLOBS))
@@ -192,8 +236,13 @@ impl LocalStore {
         Ok(Capture { snapshot: VolumeSnapshot { volume, directory }, manifest, cut })
     }
 
-    fn capture_once(&self, access: &Access, volume: Id) -> Result<VolumeSnapshot> {
-        let capture = self.begin_capture(access, volume)?;
+    fn capture_once(
+        &self,
+        access: &Access,
+        volume: Id,
+        run: Option<(&Path, &dyn IncognitoPreparation)>,
+    ) -> Result<VolumeSnapshot> {
+        let capture = self.begin_capture(access, volume, run)?;
         self.capture_database(&capture, DatabaseId::Index)?;
         self.capture_database(&capture, DatabaseId::Revocations)?;
         {
@@ -218,11 +267,18 @@ impl LocalStore {
             }
         }
         self.capture_rejected(&capture, access)?;
-        {
+        let catalog = {
             let operations = self.access_operations(access, volume)?;
             let _guards = operations.lock()?;
-            capture.cut.check()?;
             self.authorize(access, &self.index(volume)?, Permission::Read)?;
+            // Pin the matching metadata under the source gate. Only the private
+            // manifest needs to wait for its disk commit.
+            let catalog = run.map(|_| self.metadata.begin_read()).transpose()?;
+            capture.cut.check()?;
+            catalog
+        };
+        if let Some(catalog) = catalog {
+            self.capture_incognito_metadata(&capture, catalog)?;
         }
         initialization::sync_directory(&capture.snapshot.directory.0.join(crate::paths::BLOBS))?;
         initialization::sync_directory(&capture.snapshot.directory.0)?;
@@ -230,7 +286,7 @@ impl LocalStore {
         Ok(capture.snapshot)
     }
 
-    fn capture_database(&self, capture: &Capture, database: DatabaseId) -> Result<()> {
+    fn capture_database(&self, capture: &Capture<'_>, database: DatabaseId) -> Result<()> {
         let source;
         let pinned;
         let expected;
@@ -275,20 +331,42 @@ impl LocalStore {
 
     fn capture_entry(
         &self,
-        capture: &Capture,
+        capture: &Capture<'_>,
         snapshot: &IndexSnapshot<'_, RedbStorage>,
         volume: &Volume,
         defaults: &Acl,
         access: &Access,
         entry: EntryHeader,
     ) -> Result<()> {
-        match snapshot.authorize_retained_read(
-            volume,
-            defaults,
-            self.data_actor(access, volume)?,
-            entry.id,
-        ) {
+        let actor = self.data_actor(access, volume)?;
+        if capture.cut.work.is_some() {
+            match self.check_authority(access, volume.id, Some(entry.id)) {
+                Err(Error::AccessDenied(_)) => return Ok(()),
+                result => result?,
+            }
+        }
+        match snapshot.authorize_retained_read(volume, defaults, actor, entry.id) {
             Ok(()) => {}
+            Err(Error::AccessDenied(_)) if capture.cut.work.is_some() => {
+                // A locally initialized database can accept blind writes under its existing ACL.
+                // Keep its backing private to the host; denied blob contents are never fetched.
+                if matches!(entry.kind, EntryType::Blob | EntryType::Directory)
+                    || !snapshot.backing_ready(entry.id)?
+                {
+                    return Ok(());
+                }
+                let mut writable = false;
+                for permission in [Permission::Write, Permission::Append] {
+                    match snapshot.authorize(volume, defaults, actor, entry.id, permission) {
+                        Ok(()) => writable = true,
+                        Err(Error::AccessDenied(_) | Error::NotFound(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !writable {
+                    return Ok(());
+                }
+            }
             Err(Error::AccessDenied(_)) => return Ok(()),
             Err(error) => return Err(error),
         }
@@ -296,21 +374,37 @@ impl LocalStore {
             return Ok(());
         }
         if !snapshot.backing_ready(entry.id)? {
-            return Err(Error::NotFound("snapshot entry backing is unavailable"));
+            if capture.cut.work.is_none() || entry.kind != EntryType::Blob {
+                return Err(Error::NotFound("snapshot entry backing is unavailable"));
+            }
+            if !entry.deleted {
+                put(&capture.manifest, format!("hydrate/{}", entry.id).as_bytes(), &entry.id)?;
+            }
         }
         if entry.kind != EntryType::Blob {
             return self.capture_database(capture, DatabaseId::Entry(entry.id));
         }
         let address = EntryAddress { volume: volume.id, entry: entry.id };
+        self.capture_blob_history(capture, snapshot, access, address)
+    }
+
+    fn capture_blob_history(
+        &self,
+        capture: &Capture<'_>,
+        snapshot: &IndexSnapshot<'_, RedbStorage>,
+        access: &Access,
+        address: EntryAddress,
+    ) -> Result<()> {
         let mut after = None;
         loop {
             capture.cut.check()?;
-            let page = snapshot.revisions(entry.id, after, 64)?;
+            let page = snapshot.revisions(address.entry, after, 64)?;
             for revision in page.revisions {
-                match snapshot.retained_blob_kind(entry.id, Some(revision.revision)) {
+                match snapshot.retained_blob_kind(address.entry, Some(revision.revision)) {
                     Ok((revision, EntryKind::Blob { len_bytes, digest, encrypted_key, .. })) => {
                         self.capture_blob(
                             capture,
+                            access,
                             &BlobVersion { address, revision, len_bytes, digest, encrypted_key },
                         )?;
                     }
@@ -329,7 +423,12 @@ impl LocalStore {
         Ok(())
     }
 
-    fn capture_blob(&self, capture: &Capture, version: &BlobVersion) -> Result<()> {
+    fn capture_blob(
+        &self,
+        capture: &Capture<'_>,
+        access: &Access,
+        version: &BlobVersion,
+    ) -> Result<()> {
         let content_key = format!("content/{}", hex(&version.digest));
         match get::<u64>(&capture.manifest, content_key.as_bytes())? {
             Some(len) if len != version.len_bytes => {
@@ -345,9 +444,25 @@ impl LocalStore {
                     .0
                     .join(crate::paths::BLOBS)
                     .join(hex(&version.digest));
-                let (mut source, linked) = self.retain_snapshot_blob(&version.digest, &target)?;
-                if !linked {
-                    copy_file(&mut source, &target, &capture.cut)?;
+                match self.retain_snapshot_blob(&version.digest, &target) {
+                    Ok((mut source, false)) => copy_file(&mut source, &target, &capture.cut)?,
+                    Ok((_, true)) => {}
+                    Err(Error::NotFound(_)) if capture.cut.work.is_some() => {
+                        let (_, work) =
+                            capture.cut.work.expect("incognito capture has its observer");
+                        self.validate_blob_version(access, version)?;
+                        capture.cut.admit_file(&target, version.len_bytes)?;
+                        let mut file = fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .mode(0o600)
+                            .open(&target)
+                            .map_err(io)?;
+                        work.fetch_blob(access, version, &mut file)?;
+                        file.sync_all().map_err(io)?;
+                        self.validate_blob_version(access, version)?;
+                    }
+                    Err(error) => return Err(error),
                 }
                 verify_blob_file(&target, version, &capture.cut)?;
                 put(&capture.manifest, content_key.as_bytes(), &version.len_bytes)?;
@@ -377,8 +492,9 @@ impl LocalStore {
     }
 }
 
-fn copy_file(source: &mut fs::File, target: &Path, cut: &Cut) -> Result<()> {
+fn copy_file(source: &mut fs::File, target: &Path, cut: &Cut<'_>) -> Result<()> {
     let length = source.metadata().map_err(io)?.len();
+    cut.admit_file(target, length)?;
     let mut source = source.take(length);
     let mut target =
         fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(target).map_err(io)?;
@@ -392,6 +508,7 @@ fn copy_file(source: &mut fs::File, target: &Path, cut: &Cut) -> Result<()> {
         }
         target.write_all(&buffer[..count]).map_err(io)?;
         copied += count as u64;
+        cut.progress(count as u64)?;
     }
     if copied != length {
         return Err(Error::corrupt("snapshot blob copy length differs from its declaration"));
@@ -400,7 +517,7 @@ fn copy_file(source: &mut fs::File, target: &Path, cut: &Cut) -> Result<()> {
     cut.check()
 }
 
-fn verify_blob_file(path: &Path, version: &BlobVersion, cut: &Cut) -> Result<()> {
+fn verify_blob_file(path: &Path, version: &BlobVersion, cut: &Cut<'_>) -> Result<()> {
     let mut source = fs::File::open(path).map_err(io)?;
     if source.metadata().map_err(io)?.len() != version.len_bytes {
         return Err(Error::corrupt("snapshot blob file length differs from its declaration"));
@@ -414,6 +531,7 @@ fn verify_blob_file(path: &Path, version: &BlobVersion, cut: &Cut) -> Result<()>
             break;
         }
         hasher.update(&buffer[..count]);
+        cut.progress(count as u64)?;
     }
     if hasher.finalize().as_bytes() != &version.digest {
         return Err(Error::corrupt("snapshot blob digest differs from its declaration"));

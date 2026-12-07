@@ -12,6 +12,8 @@ use std::{
 };
 
 pub struct Replica {
+    #[cfg(any(feature = "ios", all(target_os = "ios", feature = "file-provider")))]
+    _reclamation: crate::engine::ios_reclamation::Reclamation,
     pub connected: Connected,
     local: Local,
 }
@@ -36,14 +38,18 @@ impl Replica {
             Err(error) => return Err(error.into()),
         }
         std::fs::create_dir(&references)?;
-        let store = connected.services.provider_store.clone();
-        *store.write() = Arc::downgrade(&connected.services.store);
+        let store = connected.services.store_lease();
         let local = Local {
             store,
             blobs: connected.blob_transport(),
             mutations: connected.provider_mutations.clone(),
         };
-        Ok(Self { connected, local })
+        Ok(Self {
+            #[cfg(any(feature = "ios", all(target_os = "ios", feature = "file-provider")))]
+            _reclamation: connected.start_ios_reclamation(),
+            connected,
+            local,
+        })
     }
 
     pub fn local(&self) -> Local {

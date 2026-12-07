@@ -31,7 +31,7 @@ const opfsQualification = `
             for(let phase=0;phase<3;phase++)for(let slot=0;slot<8;slot++)for(let method=0;method<this.names.length;method++){
                 const index=((phase*8+slot)*this.names.length+method)*3;
                 if(!this.counters[index])continue;
-                const key=['other','edit','query'][phase]+'.'+['unknown','slot1_policy_index','slot2_revocations','slot3_data','slot4_policy_index','slot5_revocations','slot6_data','other_slot'][slot]+'.'+this.names[method];
+                const key=['other','publish','execute'][phase]+'.'+['unknown','slot1_policy_index','slot2_revocations','slot3_data','slot4_policy_index','slot5_revocations','slot6_data','other_slot'][slot]+'.'+this.names[method];
                 result[key]={calls:this.counters[index],ms:this.counters[index+1],units:this.counters[index+2]};
             }
             return result;
@@ -95,7 +95,7 @@ const runtimeQualification = opfsQualification + `
         // Wasm exports are immutable. This is a separate plain method table,
         // used only by the actual async backend executor, never by guest imports.
         qualifiedExports = exports; qualifiedHost = {...exports};
-        for (const [operation,name,phase] of [['pb_web_object_edit','edit',1],['pb_web_object_query','query',2]]) {
+        for (const [operation,name,phase] of [['pb_web_file_publish','publish',1],['pb_web_file_execute','execute',2]]) {
             const original = exports[operation];
             if (typeof original !== 'function') throw new Error('Qualification backend boundary changed: '+operation);
             qualifiedHost[operation] = (...args) => {
@@ -110,7 +110,7 @@ const runtimeQualification = opfsQualification + `
     function beginInputQualification() {
         if (qualification) { qualification.inputs++; return; }
         qualification = {sequence:++qualificationSequence,inputs:1,started:performance.now(),admissionMs:0,guestMs:0,
-            queryMs:0,editMs:0,queryCount:0,editCount:0,readMs:0,readCount:0,writeMs:0,writeCount:0,flushMs:0,flushCount:0,truncateMs:0,truncateCount:0};
+            executeMs:0,publishMs:0,executeCount:0,publishCount:0,readMs:0,readCount:0,writeMs:0,writeCount:0,flushMs:0,flushCount:0,truncateMs:0,truncateCount:0};
         globalThis.pbQualification.reset();
     }
     async function enterGuest() {
@@ -131,7 +131,7 @@ const runtimeQualification = opfsQualification + `
 function profileRuntimeWorker(source) {
     source = replaceBoundary(source, 'return { ...storageBridge.imports,', 'return { ...qualificationImports(storageBridge.imports),');
     source = replaceBoundary(source, 'async function enterGuest() {', 'async function enterGuestRaw() {');
-    source = replaceBoundary(source, '\n    host: () => host.exports,', '\n    host: () => qualifyHost(host.exports),');
+    source = replaceBoundary(source, 'files = new FileBackend({ host: () => host.exports,', 'files = new FileBackend({ host: () => qualifyHost(host.exports),');
     source = replaceBoundary(source, 'if (scene) self.postMessage({ replicaScene: presentation() });', `
         if (scene) self.postMessage({ replicaScene: presentation() });
         const measured = completeInputQualification();
@@ -193,7 +193,7 @@ function installCommittedWait() {
 // Runs only in isolated control-check pages, installed by CDP before playbit.js.
 // At most one Click and one following text request are withheld. No request is
 // modified or retried, and the failed Click never reaches the runtime worker.
-function installCheckboxFailureHarness() {
+function installInputFailureHarness() {
     const original = Worker.prototype.postMessage;
     let armedTarget, heldClick, heldDraft, gateDraft = false, worker;
     let textCalls = 0, lastKind = 0, lastTarget = 0;
@@ -216,7 +216,7 @@ function installCheckboxFailureHarness() {
         }
         return original.call(this, message, ...options);
     };
-    globalThis.checkboxFailureHarness = {
+    globalThis.inputFailureHarness = {
         arm(target) {
             if (heldClick || heldDraft || armedTarget !== undefined) throw new Error("Failure fixture is occupied");
             armedTarget = target; gateDraft = true;
@@ -245,12 +245,12 @@ function installCheckboxFailureHarness() {
 
 function finishQualification(report) {
     report.functionalStatus = "passed";
-    const cohorts = [{ rows: 3, ...report.controls.toggle }, ...report.largerControls.reports];
+    const cohorts = report.draftEdits;
     report.localPerformance = {
         mode: report.profiling ? "intrusive_profile_diagnostic" : "local_admission_to_committed_layout_check",
         budgetMs: 8,
         asserted: !report.profiling,
-        cohorts: cohorts.map(({ rows, n, p99, max }) => ({ rows, n, p99, max, belowBudget: Number.isFinite(p99) && p99 < 8 })),
+        cohorts: cohorts.map(({ bytes, n, p99, max }) => ({ bytes, n, p99, max, belowBudget: Number.isFinite(p99) && p99 < 8 })),
         limitation: "These local cohorts exclude native event receipt, concurrent sessions/work, paint and physical presentation. They do not qualify Phase 3b or a supported platform. Profile timing is diagnostic and is never asserted.",
     };
     if (report.profiling) {
@@ -260,7 +260,7 @@ function finishQualification(report) {
     const failed = report.localPerformance.cohorts.filter(cohort => !cohort.belowBudget);
     if (failed.length) {
         report.status = "functional_passed_local_performance_failed";
-        assert.fail(`Local admission-to-committed-layout p99 must be below 8 ms: ${failed.map(cohort => `${cohort.rows} rows=${cohort.p99}ms`).join(', ')}`);
+        assert.fail(`Local admission-to-committed-layout p99 must be below 8 ms: ${failed.map(cohort => `${cohort.bytes} bytes=${cohort.p99}ms`).join(', ')}`);
     }
     report.status = "functional_and_local_checks_passed_phase_unverified";
 }
@@ -367,156 +367,66 @@ async function screenshot(page, filename) {
 async function key(page, key, type) {
     await page.tab.call("Input.dispatchKeyEvent", { type, key, code: key === "Enter" ? "Enter" : key, windowsVirtualKeyCode: ({ Enter: 13, ArrowUp: 38, ArrowRight: 39 })[key] ?? 0 });
 }
-async function todoPage(profile, initialization) {
-    const ui=await page(`${origin}/?app=todo&profile=${profile}`,initialization);
-    // These profiles start with a seeded task; wait for its committed checkbox.
-    await ui.evaluate("waitCommitted(() => document.querySelector('.guest-check input'))");
+async function notePage(profile, initialization) {
+    const ui = await page(`${origin}/?app=note&profile=${profile}`, initialization);
+    await ui.evaluate("waitCommitted(() => document.querySelector('main input[type=text]:not([readonly]):not(:disabled)'))");
     return ui;
 }
-async function checkboxFailureCheck() {
-    const ui = await todoPage("checkbox-failure", `(${installCheckboxFailureHarness.toString()})()`);
-    const cases = [];
+async function clickSave(ui) {
+    const point = await ui.evaluate(`(async () => {
+        const selector = 'main button[data-control="2"]:enabled';
+        await waitCommitted(() => document.querySelector(selector));
+        const rect = document.querySelector(selector).getBoundingClientRect();
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    })()`);
+    await ui.tab.call("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+    await ui.tab.call("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+}
+async function rejectedSaveCheck() {
+    const ui = await notePage("rejected-save", `(${installInputFailureHarness.toString()})()`);
     try {
-        // Use the real guest to create a row if this local fixture starts empty.
-        await ui.evaluate(`(async () => {
-            if (!document.querySelector('.guest-check input')) {
-                await window.playbit.input(3, 1, new TextEncoder().encode('Checkbox failure fixture'));
-                await waitCommitted(() => document.querySelector('.guest-check input'));
-                if(globalThis.waitQualification)await waitQualification();
-            }
-        })()`);
-        const rows = await ui.evaluate("document.querySelectorAll('.guest-check input').length");
-        for (const [name, initialState, newerState] of [["off", 0, null], ["newer-on", 0, 1], ["mixed", 2, null]]) {
-            // Scene injection exercises the existing adopted-presentation handler.
-            // Mixed state is a semantic fixture; the TODO guest does not emit it.
-            const initial = await ui.evaluate(`(async () => {
-                const opened = await window.playbit.ready, accepted = await window.playbit.input(14, 1, qualificationText.encodeTextInput('', null)), field = document.querySelector('.guest-field'), check = document.querySelector('.guest-check input');
-                globalThis.checkboxFailureElements = { field, check };
-                const fixture = structuredClone(accepted);
-                fixture.build_id = opened.identity.version;
-                const visit = node => { if (node.kind === 'checkbox') node.state = ${initialState}; if (node.kind === 'input') node.value = ''; node.children?.forEach(visit); };
-                visit(fixture.scene); globalThis.checkboxFailureScene = fixture;
-                document.querySelector('#error').textContent = '';
-                field.value = ''; field.focus();
-                const r = check.getBoundingClientRect();
-                return {target:Number(check.dataset.control),x:r.x+r.width/2,y:r.y+r.height/2};
-            })()`);
-            await ui.evaluate(`checkboxFailureHarness.acceptScene(checkboxFailureScene); checkboxFailureHarness.arm(${initial.target})`);
-            // Intercept the actual native checkbox Click after the accepted state is visible.
-            await ui.tab.call("Input.dispatchMouseEvent", { type: "mousePressed", x: initial.x, y: initial.y, button: "left", clickCount: 1 });
-            await ui.tab.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: initial.x, y: initial.y, button: "left", clickCount: 1 });
-            await waitFor(ui, "checkboxFailureHarness.state().clickHeld");
-            await ui.evaluate("checkboxFailureElements.field.focus()");
-            const draft = `Newer draft ${name}`;
-            await ui.tab.call("Input.insertText", { text: draft });
-            await ui.evaluate(`checkboxFailureElements.field.setSelectionRange(2, 8, 'backward')`);
-            if (newerState !== null) await ui.evaluate(`{
-                const visit = node => {if(node.kind==='checkbox')node.state=${newerState};node.children?.forEach(visit)};
-                visit(checkboxFailureScene.scene);checkboxFailureHarness.acceptScene(checkboxFailureScene);
-            }`);
-            const message = `Qualification rejected native checkbox: ${name}`;
-            await ui.evaluate(`checkboxFailureHarness.reject(${JSON.stringify(message)})`);
-            await waitFor(ui, `checkboxFailureHarness.state().draftHeld && document.querySelector('#error').textContent === ${JSON.stringify(message)}`);
-            const expected = newerState ?? initialState;
-            const restored = await ui.evaluate(`(() => {
-                const {field,check}=checkboxFailureElements;
-                if (document.querySelector('.guest-field')!==field || document.querySelector('.guest-check input')!==check) throw new Error('Rejected input replaced native controls');
-                if (check.checked!==${expected === 1} || check.indeterminate!==${expected === 2}) throw new Error('Rejected input did not restore latest accepted checkbox state');
-                if (field.value!==${JSON.stringify(draft)} || field.selectionStart!==2 || field.selectionEnd!==8 || field.selectionDirection!=='backward' || document.activeElement!==field) throw new Error('Rejected input damaged newer native editing');
-                return {checked:check.checked,mixed:check.indeterminate,draftAndSelectionRetained:true};
-            })()`);
-            await ui.evaluate(`checkboxFailureHarness.releaseDraft()`);
-            await ui.evaluate(`window.playbit.input(14, 1, qualificationText.encodeTextInput(checkboxFailureElements.field.value, null))`);
-            assert.equal(await ui.evaluate(`document.querySelector('#error').textContent`), message);
-            const before = await ui.evaluate("checkboxFailureElements.check.checked");
-            // Visible failure feedback above the guest can change its position.
-            const retry = await ui.evaluate("(()=>{const r=checkboxFailureElements.check.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()");
-            await ui.tab.call("Input.dispatchMouseEvent", { type: "mousePressed", ...retry, button: "left", clickCount: 1 });
-            await ui.tab.call("Input.dispatchMouseEvent", { type: "mouseReleased", ...retry, button: "left", clickCount: 1 });
-            await ui.evaluate(`window.playbit.input(14, 1, qualificationText.encodeTextInput(checkboxFailureElements.field.value, null))`);
-            assert.equal(await ui.evaluate("checkboxFailureElements.check.checked"), !before);
-            assert.equal(await ui.evaluate(`document.querySelector('#error').textContent`), '');
-            cases.push({ name, ...restored, subsequentRealToggleWorked: true, failureClearedAfterRetry: true });
-        }
-        await ui.evaluate("checkboxFailureHarness.restore()");
-        return { cases, rows, workload: "Three rejected native checkbox activations; one isolated local TODO session, first row only, one newer draft per rejection",
-            boundary: "Native HTML change → intercepted worker request → injected accepted scene/error → retained DOM checked/mixed state and editor selection; followed by an actual worker commit",
-            limitation: "Harness-injected rejection and mixed/updated scene are UI ordering fixtures, not proof of real storage failure or live-replication behavior. Excluded from performance cohorts." };
+        await ui.evaluate("inputFailureHarness.arm(2)");
+        await clickSave(ui);
+        await waitFor(ui, "inputFailureHarness.state().clickHeld");
+        await ui.evaluate("globalThis.draft = document.querySelector('.guest-field'); draft.focus()");
+        await ui.tab.call("Input.insertText", { text: "Newer draft" });
+        await ui.evaluate("draft.setSelectionRange(2, 8, 'backward'); inputFailureHarness.reject('Injected Save rejection')");
+        await waitFor(ui, "inputFailureHarness.state().draftHeld && document.querySelector('#error').textContent === 'Injected Save rejection'");
+        assert.equal(await ui.evaluate("document.activeElement === draft && draft.value === 'Newer draft' && draft.selectionStart === 2 && draft.selectionEnd === 8 && draft.selectionDirection === 'backward'"), true);
+        await ui.evaluate("inputFailureHarness.releaseDraft(); inputFailureHarness.restore()");
+        await clickSave(ui);
+        await waitFor(ui, "Array.from(document.querySelectorAll('main p')).some(node => node.textContent === 'Newer draft')");
+        assert.equal(await ui.evaluate("document.querySelector('#error').textContent"), "");
+        return { draftAndSelectionRetained: true, subsequentSaveCommitted: true };
     } finally { ui.tab.close(); }
 }
-
-
-// Functional fixture only, after all timing samples. Scenes are injected through
-// the existing worker-adoption handler; native controls and real commits remain
-// the production implementation. No DOM replacement or input replay is injected.
 async function siblingReconciliationCheck() {
-    const ui = await todoPage("sibling-reconciliation", `(${installCheckboxFailureHarness.toString()})()`);
-    const result = { status: "running", workload: "One isolated local TODO session; three rows, focused sibling reorder/insertion/removal, selected editor and one web browser engine composition",
-        boundary: "Accepted scene injection → native DOM state-preserving moves → actual native input and worker commit",
-        limitation: "Injected scene order is a UI fixture, not live-replication evidence. CDP engine composition does not qualify physical OS IME, accessibility, presentation, concurrent work or reconciliation heap usage. Excluded from timing cohorts." };
+    const ui = await notePage("sibling-reconciliation", `(${installInputFailureHarness.toString()})()`);
+    const result = { workload: "Reorder the Shared Note editor and Save button during selection and browser composition." };
     try {
-        result.moveBefore = await ui.evaluate("typeof Element.prototype.moveBefore");
-        assert.equal(result.moveBefore, "function");
-        await ui.evaluate(`(async () => {
-            while (document.querySelectorAll('.guest-check input').length < 3) {
-                const count=document.querySelectorAll('.guest-check input').length;
-                await window.playbit.input(3,1,new TextEncoder().encode('Reconciliation row '+count));
-                await waitCommitted(() => document.querySelectorAll('.guest-check input').length===count+1);
-            }
-            const accepted = await window.playbit.input(14, 1, qualificationText.encodeTextInput('', null));
-            accepted.build_id = (await window.playbit.ready).identity.version;
-            globalThis.reconciliation = { accepted, field: document.querySelector('.guest-field'), button: document.querySelector('.guest-button'), checks: Array.from(document.querySelectorAll('.guest-check input')) };
-            const q = reconciliation; q.checks[1].focus(); q.before = q.checks.map(check => check.checked);
-            const scene = structuredClone(accepted), rows = scene.scene.children.filter(node => node.kind === 'checkbox');
-            let index = 0; const order = [rows[1], rows[2], rows[0]];
-            scene.scene.children = scene.scene.children.map(node => node.kind === 'checkbox' ? order[index++] : node);
-            checkboxFailureHarness.acceptScene(scene);
-            if (document.querySelector('.guest-check input') !== q.checks[1] || document.activeElement !== q.checks[1]) throw new Error('Reordered checkbox lost native identity or focus');
-        })()`);
-        await screenshot(ui, "todo-siblings-focused.png");
-        const clickRetained = async () => {
-            const point = await ui.evaluate("(()=>{const r=reconciliation.checks[1].getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()");
-            await ui.tab.call("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
-            await ui.tab.call("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
-        };
-        await clickRetained();
-        await waitFor(ui, "document.querySelector('.guest-check input') === reconciliation.checks[0]");
-        await ui.evaluate(`{
-            const q = reconciliation, last = checkboxFailureHarness.state();
-            if (q.checks[1].checked === q.before[1] || q.checks[0].checked !== q.before[0] || q.checks[2].checked !== q.before[2] || document.activeElement !== q.checks[1]) throw new Error('Reordered checkbox committed to the wrong control or lost focus');
-            if (last.lastKind !== 2 || last.lastTarget !== Number(q.checks[1].dataset.control)) throw new Error('Moved checkbox emitted a different target');
-        }`);
-        result.checkboxReorder = { retainedDOMAndFocus: true, correctTargetCommitted: true, guestOrderRestored: true };
-        await ui.evaluate(`(async () => {
-            const q = reconciliation; q.accepted = await window.playbit.input(14, 1, qualificationText.encodeTextInput('', null)); q.accepted.build_id = (await window.playbit.ready).identity.version;
-            const scene = structuredClone(q.accepted), children = scene.scene.children;
-            const last = children.findIndex(node => node.id === Number(q.checks[2].dataset.control)); children.splice(last, 1);
-            const position = children.findIndex(node => node.id === Number(q.checks[1].dataset.control));
-            children.splice(position, 0, {kind:'checkbox',id:4294967294,label:'Inserted qualification control',state:0,disabled:false});
-            checkboxFailureHarness.acceptScene(scene);
-            if (!document.querySelector('main').contains(q.checks[1]) || document.activeElement !== q.checks[1] || document.querySelector('main').contains(q.checks[2])) throw new Error('Sibling insertion/removal damaged retained focus or failed removal');
-        })()`);
-        await clickRetained();
-        await waitFor(ui, "!document.querySelector('[data-control=\"4294967294\"]')");
-        await ui.evaluate(`{
-            const q = reconciliation;
-            if (q.checks[1].checked !== q.before[1] || document.activeElement !== q.checks[1]) throw new Error('Retained checkbox failed after sibling insertion/removal');
-        }`);
-        result.checkboxInsertionRemoval = { retainedDOMAndFocus: true, subsequentCommitWorked: true };
+        assert.equal(await ui.evaluate("typeof Element.prototype.moveBefore"), "function");
+        await ui.evaluate("globalThis.reconciliation = { field: document.querySelector('.guest-field'), button: document.querySelector('main button[data-control=\"2\"]') }");
         await ui.evaluate("reconciliation.field.focus()");
         await ui.tab.call("Input.insertText", { text: "Selected native draft" });
         await ui.evaluate(`(async () => {
             const q = reconciliation; q.accepted = await window.playbit.input(14, 1, qualificationText.encodeTextInput(q.field.value, null)); q.accepted.build_id = (await window.playbit.ready).identity.version;
             q.field.setSelectionRange(2, 8, 'backward');
-            const scene = structuredClone(q.accepted), row = scene.scene.children.find(node => node.kind === 'row'); row.children.reverse();
-            checkboxFailureHarness.acceptScene(scene);
-            if (document.querySelector('.guest-field') !== q.field || document.querySelector('.guest-button') !== q.button || document.activeElement !== q.field || q.field.selectionStart !== 2 || q.field.selectionEnd !== 8 || q.field.selectionDirection !== 'backward' || q.field.value !== 'Selected native draft' || q.field.previousElementSibling !== q.button) throw new Error('Reordered field/Add lost native identity, selection or focus');
+            const moveSaveBeforeField = presentation => {
+                const moved = structuredClone(presentation), children = moved.scene.children;
+                const field = children.findIndex(node => node.kind === 'input' && node.id === 1);
+                const save = children.findIndex(node => node.kind === 'button' && node.id === 2);
+                if (field < 0 || save !== field + 1) throw new Error('Expected adjacent Shared Note editor and Save controls');
+                children.splice(field, 2, children[save], children[field]);
+                inputFailureHarness.acceptScene(moved);
+            };
+            moveSaveBeforeField(q.accepted);
+            if (document.querySelector('.guest-field') !== q.field || document.querySelector('.guest-button') !== q.button || document.activeElement !== q.field || q.field.selectionStart !== 2 || q.field.selectionEnd !== 8 || q.field.selectionDirection !== 'backward' || q.field.value !== 'Selected native draft' || q.field.previousElementSibling !== q.button) throw new Error('Reordered field/Save lost native identity, selection or focus');
             q.accepted = await window.playbit.input(14, 1, qualificationText.encodeTextInput('', null)); q.accepted.build_id = (await window.playbit.ready).identity.version;
-            const reverse = structuredClone(q.accepted); reverse.scene.children.find(node => node.kind === 'row').children.reverse(); checkboxFailureHarness.acceptScene(reverse);
+            moveSaveBeforeField(q.accepted);
             q.composition = {starts:0,ends:0}; q.field.addEventListener('compositionstart', () => q.composition.starts++); q.field.addEventListener('compositionend', () => q.composition.ends++);
-            q.textCalls = checkboxFailureHarness.state().textCalls;
+            q.textCalls = inputFailureHarness.state().textCalls;
         })()`);
-        result.editorSelection = { retainedDOMFocusAndBackwardSelection: true, fieldAndAddOrderChanged: true };
+        result.editorSelection = { retainedDOMFocusAndBackwardSelection: true, fieldAndSaveOrderChanged: true };
         try {
             await ui.tab.call("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
         } catch (error) {
@@ -527,33 +437,32 @@ async function siblingReconciliationCheck() {
             await ui.evaluate(`{
                 const q = reconciliation;
                 if (q.composition.starts !== 1 || q.composition.ends !== 0 || q.field.value !== 'に') throw new Error('CDP did not establish native web browser composition');
-                checkboxFailureHarness.acceptScene(structuredClone(q.accepted));
-                if (document.querySelector('.guest-field') !== q.field || document.activeElement !== q.field || q.field.value !== 'に' || q.field.selectionStart !== 1 || q.field.selectionEnd !== 1 || q.composition.ends !== 0 || checkboxFailureHarness.state().textCalls !== q.textCalls || q.field.nextElementSibling !== q.button) throw new Error('Moving composed editor lost composition, native state, or emitted premature guest text');
+                inputFailureHarness.acceptScene(structuredClone(q.accepted));
+                if (document.querySelector('.guest-field') !== q.field || document.activeElement !== q.field || q.field.value !== 'に' || q.field.selectionStart !== 1 || q.field.selectionEnd !== 1 || q.composition.ends !== 0 || inputFailureHarness.state().textCalls !== q.textCalls || q.field.nextElementSibling !== q.button) throw new Error('Moving composed editor lost composition, native state, or emitted premature guest text');
             }`);
             await ui.tab.call("Input.imeSetComposition", { text: "日本", selectionStart: 1, selectionEnd: 2 });
             await ui.evaluate(`{
                 const q = reconciliation;
-                if(q.composition.starts !== 1 || q.composition.ends !== 0 || q.field.value !== '日本' || q.field.selectionStart !== 1 || q.field.selectionEnd !== 2 || checkboxFailureHarness.state().textCalls !== q.textCalls) throw new Error('Composition did not continue on the moved editor');
+                if(q.composition.starts !== 1 || q.composition.ends !== 0 || q.field.value !== '日本' || q.field.selectionStart !== 1 || q.field.selectionEnd !== 2 || inputFailureHarness.state().textCalls !== q.textCalls) throw new Error('Composition did not continue on the moved editor');
             }`);
-            await screenshot(ui, "todo-siblings-composition.png");
+            await screenshot(ui, "note-siblings-composition.png");
             await ui.tab.call("Input.insertText", { text: "日本語" });
-            await waitFor(ui, "reconciliation.composition.ends === 1 && checkboxFailureHarness.state().textCalls > reconciliation.textCalls");
+            await waitFor(ui, "reconciliation.composition.ends === 1 && inputFailureHarness.state().textCalls > reconciliation.textCalls");
             const textCalls = await ui.evaluate(`(() => {
-                const q = reconciliation, calls = checkboxFailureHarness.state();
+                const q = reconciliation, calls = inputFailureHarness.state();
                 if (document.activeElement !== q.field || q.field.value !== '日本語' || calls.lastKind !== 14 || calls.lastTarget !== 1) throw new Error('Composition commit lost its native control target');
                 return calls.textCalls - q.textCalls;
             })()`);
             await key(ui, "Enter", "keyDown"); await key(ui, "Enter", "keyUp");
-            await waitFor(ui, "reconciliation.field.value === '' && Array.from(document.querySelectorAll('.guest-check')).some(label => label.innerText === '日本語')");
-            assert.equal(await ui.evaluate("document.querySelector('.guest-field') === reconciliation.field && document.activeElement === reconciliation.field"), true);
-            result.composition = { status: "passed", source: "CDP Input.imeSetComposition + Input.insertText; real Chromium editing engine, not physical OS IME", continuedAfterNativeMove: true, emittedTextChangesAfterCommit: textCalls, returnCreatedTask: true };
+            await waitFor(ui, "Array.from(document.querySelectorAll('main p')).some(node => node.textContent === '日本語')");
+            await waitFor(ui, "document.querySelector('.guest-field') === reconciliation.field && !reconciliation.field.disabled && reconciliation.field.value === '日本語'");
+            result.composition = { status: "passed", source: "CDP Input.imeSetComposition + Input.insertText; real Chromium editing engine, not physical OS IME", continuedAfterNativeMove: true, emittedTextChangesAfterCommit: textCalls, returnSavedNote: true };
         }
-        await ui.evaluate("checkboxFailureHarness.restore()");
+        await ui.evaluate("inputFailureHarness.restore()");
         result.status = result.composition.status === "passed" ? "passed" : "partially_unverified";
         return result;
     } finally { ui.tab.close(); }
 }
-
 const report = { origin, evidence, status: "running", functionalStatus: "running", qualificationStatus: "unverified", profiling: process.argv.includes("--profile") };
 report.artifacts = {};
 for (const filename of (await readdir(output)).filter(name => /\.(js|wasm|pbapp|css|html|json|svg|ttf)$/.test(name)).sort()) {
@@ -562,119 +471,53 @@ for (const filename of (await readdir(output)).filter(name => /\.(js|wasm|pbapp|
 }
 try {
     await launch();
-    let todo = await todoPage("release-todo");
-    report.jspi = await todo.evaluate("({suspending:typeof WebAssembly.Suspending,promising:typeof WebAssembly.promising})");
-    assert.deepEqual(report.jspi,{suspending:"function",promising:"function"});
-    report.initial = { identity: todo.opened.identity, timing: todo.opened.timing, storageBytes: todo.opened.storageBytes };
-    await todo.tab.call("Network.enable");
-    await todo.tab.call("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-    await todo.evaluate("document.querySelector('input[type=text]').focus()");
-    await todo.tab.call("Input.insertText", { text: "Web release gate" });
-    await key(todo, "Enter", "keyDown"); await key(todo, "Enter", "keyUp");
-    await waitFor(todo, "document.body.innerText.includes('Web release gate')");
-    const point = await todo.evaluate("(()=>{const input=Array.from(document.querySelectorAll('label')).find(e=>e.innerText==='Web release gate').querySelector('input');const r=input.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()");
-    await todo.tab.call("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
-    await todo.tab.call("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
-    await waitFor(todo, "Array.from(document.querySelectorAll('label')).some(e=>e.innerText==='Web release gate'&&e.querySelector('input').checked)");
-    await todo.evaluate("document.querySelector('.guest-field').focus()");
-    await todo.tab.call("Input.insertText", { text: "Added by button" });
-    await waitFor(todo, "!document.querySelector('.guest-button').disabled");
-    const addPoint = await todo.evaluate("(()=>{const r=document.querySelector('.guest-button').getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()");
-    await todo.tab.call("Input.dispatchMouseEvent", { type: "mousePressed", ...addPoint, button: "left", clickCount: 1 });
-    await screenshot(todo, "todo-add-pressed.png");
-    await todo.tab.call("Input.dispatchMouseEvent", { type: "mouseReleased", ...addPoint, button: "left", clickCount: 1 });
-    await waitFor(todo, "Array.from(document.querySelectorAll('label')).some(e=>e.innerText==='Added by button')");
-    report.controls = await todo.evaluate(`(async () => {
+    let note = await notePage("release-note");
+    report.jspi = await note.evaluate("({suspending:typeof WebAssembly.Suspending,promising:typeof WebAssembly.promising})");
+    assert.deepEqual(report.jspi, {suspending:"function",promising:"function"});
+    report.initial = { identity: note.opened.identity, timing: note.opened.timing, storageBytes: note.opened.storageBytes };
+    await note.tab.call("Network.enable");
+    await note.tab.call("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await note.evaluate("document.querySelector('.guest-field').focus()");
+    await note.tab.call("Input.insertText", { text: "Web release gate" });
+    await clickSave(note);
+    const saved = "Array.from(document.querySelectorAll('main p')).some(node => node.textContent === 'Web release gate')";
+    await waitFor(note, saved);
+    if (report.profiling) {
+        report.fileSave = await note.evaluate("waitQualification()");
+        assert(report.fileSave.publishCount > 0 && report.fileSave.executeCount > 0);
+    }
+    await screenshot(note, "note-before-restart.png");
+    report.draftEdits = await note.evaluate(`(async () => {
         await document.fonts.ready;
         const field = document.querySelector('.guest-field');
-        const button = document.querySelector('.guest-button');
-        if (getComputedStyle(field).fontFamily.indexOf('Inter') < 0 || field.tagName !== 'INPUT' || button.tagName !== 'BUTTON') throw new Error('Styled semantic HTML controls missing');
-        const original = field;
-        field.focus(); field.value = 'Selected draft'; field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'Selected draft' }));
-        await window.playbit.input(14, 1, qualificationText.encodeTextInput(field.value, null));
-        field.setSelectionRange(2, 8, 'backward');
-        const checkbox = document.querySelector('.guest-check input');
-        const target = Number(checkbox.dataset.control);
-        const desired = !checkbox.checked;
-        await window.playbit.input(2, target, new Uint8Array());
-        await waitCommitted(() => checkbox.checked === desired && !checkbox.disabled);
-        if (document.querySelector('.guest-field') !== original || document.activeElement !== original
-            || field.selectionStart !== 2 || field.selectionEnd !== 8 || field.selectionDirection !== 'backward') throw new Error('Editor identity or selection lost');
-        field.value = ''; field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
-        await window.playbit.input(14, 1, qualificationText.encodeTextInput('', null));
-        const samples = [], admissions = [];
-        for (let i = 0; i < 1000; i++) {
-            const desired = !checkbox.checked, start = performance.now();
-            await window.playbit.input(2, target, new Uint8Array());
-            admissions.push(performance.now() - start);
-            await waitCommitted(() => checkbox.checked === desired && !checkbox.disabled);
-            document.querySelector('main').getBoundingClientRect();
-            samples.push(performance.now() - start);
-            if(globalThis.waitQualification)await waitQualification();
-        }
-        admissions.sort((a,b) => a-b);
-        samples.sort((a,b) => a-b);
-        return { retainedIdentitySelectionFocus: true, font: getComputedStyle(field).fontFamily,
-            fieldHeight: field.getBoundingClientRect().height, buttonHeight: button.getBoundingClientRect().height,
-            checks: Array.from(document.querySelectorAll('.guest-check input'), check => ({checked:check.checked, image:getComputedStyle(check).backgroundImage})),
-            toggle: { admission: {p50:admissions[499],p95:admissions[949],p99:admissions[989],max:admissions.at(-1)}, n: samples.length, p50: samples[499], p95: samples[949], p99: samples[989], max: samples.at(-1),
-                boundary: 'JS input dispatch to committed visible state and forced layout; admission ACK reported separately; excludes native event receipt, paint and physical presentation',
-                workload: '3 rows, one local offline session, headless Chrome; not device or concurrent-work qualification' } };
-    })()`);
-    await screenshot(todo, "todo-before-restart.png");
-    report.largerControls = await todo.evaluate(`(async () => {
-        const reports = [];
-        for (const rows of [32, 64]) {
-            let count = document.querySelectorAll('.guest-check').length;
-            while (count < rows) {
-                const before=count;
-                await window.playbit.input(3, 1, new TextEncoder().encode('Capacity task ' + count));
-                await waitCommitted(() => document.querySelectorAll('.guest-check').length === before + 1);
-                if(globalThis.waitQualification)await waitQualification();
-                count=document.querySelectorAll('.guest-check').length;
-            }
-            if (document.querySelectorAll('.guest-check').length !== rows) throw new Error('Creation count mismatch');
-            const checkbox = document.querySelector('.guest-check input');
-            const target = Number(checkbox.dataset.control), samples = [], admissions = [], phases = [];
+        if (!getComputedStyle(field).fontFamily.includes('Inter') || field.tagName !== 'INPUT') throw new Error('Styled native text field missing');
+        const cohorts = [];
+        for (const bytes of [32, 256]) {
+            const samples = [];
             for (let i = 0; i < 1000; i++) {
-                const desired=!checkbox.checked, start=performance.now();
-                const result=await window.playbit.input(2,target,new Uint8Array()), admitted=performance.now();
-                admissions.push(admitted-start);
-                await waitCommitted(() => checkbox.checked===desired && !checkbox.disabled);
-                const patched=performance.now(); document.querySelector('main').getBoundingClientRect();
-                const end=performance.now(); samples.push(end-start);
-                const measured=result.qualification ?? (globalThis.waitQualification ? await waitQualification() : undefined);
-                if (measured) {
-                    if(measured.failed)throw new Error('A measured input failed; it was not replayed');
-                    phases.push({...measured,admission:admitted-start,committedPatch:patched-start,layout:end-patched});
-                }
+                const value = String(i % 2).repeat(bytes);
+                const payload = qualificationText.encodeTextInput(value, null);
+                const start = performance.now();
+                await window.playbit.input(14, 1, payload);
+                if (field.value !== value) throw new Error('Guest draft did not reach the same native field');
+                field.getBoundingClientRect();
+                samples.push(performance.now() - start);
+                if (globalThis.waitQualification) await waitQualification();
             }
-            admissions.sort((a,b) => a-b);
-            samples.sort((a,b) => a-b);
-            reports.push({ rows, n:1000, p50:samples[499], p95:samples[949], p99:samples[989], max:samples.at(-1),
-                admission:{p50:admissions[499],p95:admissions[949],p99:admissions[989],max:admissions.at(-1)}, phases });
+            samples.sort((a, b) => a - b);
+            cohorts.push({ bytes, n: samples.length, p50: samples[499], p95: samples[949], p99: samples[989], max: samples.at(-1) });
         }
-        const field = document.querySelector('.guest-field'); field.value = 'Retained at capacity';
-        field.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:field.value}));
-        await window.playbit.input(14, 1, qualificationText.encodeTextInput(field.value, null));
-        if (!document.querySelector('.guest-button').disabled || field.disabled) throw new Error('Capacity controls incorrect');
-        await window.playbit.input(3, 1, new TextEncoder().encode(field.value));
-        if (field.value !== 'Retained at capacity' || document.querySelectorAll('.guest-check').length !== 64) throw new Error('Capacity discarded draft or added a row');
-        return { reports, capacityRetainsDraft:true, boundary:'JS dispatch to committed visible state and forced layout, separate admission ACK; one local session, no concurrent work' };
+        return cohorts;
     })()`);
-    // The untimed selection/focus check toggles the first sorted row once.
-    // Random object IDs can place any title first; retain the actual final cut.
-    const checkboxSnapshot = `Array.from(document.querySelectorAll('.guest-check'), label => ({title:label.innerText,checked:label.querySelector('input').checked})).sort((a,b)=>a.title.localeCompare(b.title))`;
-    const checksBeforeRestart = await todo.evaluate(checkboxSnapshot);
-    todo.tab.close(); await stop();
+    note.tab.close(); await stop();
     await launch();
-    todo = await todoPage("release-todo");
-    assert.deepEqual(todo.opened.identity, report.initial.identity);
-    await waitFor(todo, "document.querySelectorAll('.guest-check').length===64 && Array.from(document.querySelectorAll('.guest-check input')).every(check=>!check.disabled)");
-    assert.deepEqual(await todo.evaluate(checkboxSnapshot), checksBeforeRestart);
-    report.restart = { identity: todo.opened.identity, timing: todo.opened.timing, storageBytes: todo.opened.storageBytes, allRowsAndStatesRetained: true };
-    await screenshot(todo, "todo-after-restart.png");
-    report.checkboxFailure = await checkboxFailureCheck();
+    note = await notePage("release-note");
+    assert.deepEqual(note.opened.identity, report.initial.identity);
+    await waitFor(note, saved);
+    report.restart = { identity: note.opened.identity, timing: note.opened.timing, storageBytes: note.opened.storageBytes, retainedSavedNote: true };
+    await screenshot(note, "note-after-restart.png");
+    note.tab.close();
+    report.rejectedSave = await rejectedSaveCheck();
     report.siblingReconciliation = await siblingReconciliationCheck();
     const kart = await page(`${origin}/?app=kart&profile=release-kart`);
     await kart.evaluate("document.querySelector('canvas').focus()");

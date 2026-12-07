@@ -16,6 +16,8 @@ pub(crate) struct Synchronization {
     sessions: Vec<Session>,
     synchronized: Vec<usize>,
     unavailable_sessions: BTreeSet<String>,
+    // Captured reconnect scopes can fail before this pass selects its catalog.
+    denied_catalogs: Vec<(String, Id)>,
     next: usize,
     total: usize,
     scope: ClientScope,
@@ -56,6 +58,7 @@ impl Synchronization {
             sessions: Vec::new(),
             synchronized: Vec::new(),
             unavailable_sessions: BTreeSet::new(),
+            denied_catalogs: Vec::new(),
             next: 0,
             scope,
             first_error: None,
@@ -63,19 +66,27 @@ impl Synchronization {
         })
     }
 
-    pub(super) fn advance(&mut self, remote: &mut Remote, store: &Arc<LocalStore>) -> Result<bool> {
+    pub(super) fn advance(
+        &mut self,
+        remote: &mut Remote,
+        store: &Arc<LocalStore>,
+        active: &[String],
+    ) -> Result<bool> {
         match self.phase {
             Phase::Registrations => self.registrations(remote, store)?,
-            Phase::Owned => self.owned(remote, store)?,
-            Phase::Sessions => self.session(remote, store)?,
-            Phase::Files => self.files(remote, store)?,
+            Phase::Owned => self.owned(remote, store, active)?,
+            Phase::Sessions => self.session(remote, store, active)?,
+            Phase::Files => self.files(remote, store, active)?,
             Phase::Finish => {
-                let result = self.first_error.take().map_or(Ok(()), Err);
+                let result = self
+                    .completion_result(store, active)
+                    .and_then(|_| remote.pending_subscription(store));
                 remote.finish_synchronization(
                     store,
                     result,
                     &self.volumes,
                     &self.unavailable_sessions,
+                    active,
                 )?;
                 return Ok(true);
             }
@@ -87,7 +98,14 @@ impl Synchronization {
         // Account catch-up can overlap locally queued registrations. Preserve
         // the post-account pass before admitting this catalog's owner roots.
         let result = remote.connection.as_ref().ok_or_else(|| "AP disconnected".into()).and_then(
-            |connection| remote.sync_registrations(store, connection, self.scope.selected()),
+            |connection| {
+                remote.sync_registrations(
+                    store,
+                    connection,
+                    self.scope.selected(),
+                    WorldRegistrations::Publish,
+                )
+            },
         );
         match result {
             Ok(deferred) => {
@@ -114,7 +132,12 @@ impl Synchronization {
         Ok(())
     }
 
-    fn owned(&mut self, remote: &mut Remote, store: &Arc<LocalStore>) -> Result<()> {
+    fn owned(
+        &mut self,
+        remote: &mut Remote,
+        store: &Arc<LocalStore>,
+        active: &[String],
+    ) -> Result<()> {
         if let Some(volume) = self.volumes.get(self.next).copied() {
             remote.progress.set(
                 Some(TransferProgress::Volumes { current: self.next + 1, total: self.total }),
@@ -131,11 +154,13 @@ impl Synchronization {
                     Ok(())
                 }
             });
-            let deferred = result
-                .as_ref()
-                .is_err_and(|error| error.is::<wire::SharedServiceUpgradeRequired>());
+            let ready = match &result {
+                Ok(()) => true,
+                Err(error) if error.is::<wire::SharedServiceUpgradeRequired>() => false,
+                Err(_) => !store.is_publisher_world(volume)?,
+            };
             self.retain_error(result.map_err(|error| sync_failure::volume(store, volume, error)));
-            if !deferred && let Some(live) = &remote.live {
+            if ready && let Some(live) = &remote.live {
                 self.retain_error(
                     remote
                         .runtime
@@ -149,7 +174,7 @@ impl Synchronization {
         if self.scope.provider() {
             return self.begin_files(store);
         }
-        self.retain_error(remote.start_listeners(store));
+        self.retain_error(remote.start_listeners(store, active));
         let sessions = store.sessions()?;
         // Retain the same catalog snapshot as synchronous full sync. Successful
         // session indices add no second catalog or new sidebar/live-slot limit.
@@ -160,9 +185,14 @@ impl Synchronization {
         Ok(())
     }
 
-    fn session(&mut self, remote: &mut Remote, store: &Arc<LocalStore>) -> Result<()> {
+    fn session(
+        &mut self,
+        remote: &mut Remote,
+        store: &Arc<LocalStore>,
+        active: &[String],
+    ) -> Result<()> {
         let Some(session) = self.sessions.get(self.next) else {
-            self.retain_error(remote.checkpoint_pending_changes(store));
+            self.retain_error(remote.checkpoint_pending_changes(store, active));
             return self.begin_files(store);
         };
         let index = self.next;
@@ -171,11 +201,16 @@ impl Synchronization {
             Some(TransferProgress::Sessions { current: self.next, total: self.total }),
             &remote.completion,
         );
+        if !store.session_sync_requested(session, active)? {
+            return Ok(());
+        }
         match remote.sync_required_session(store, session) {
             Ok(()) => {
                 self.synchronized.push(index);
-                let world = remote.sync_optional_world(store, session);
-                self.retain_error(world);
+                let world = remote.sync_optional_world(store, session, false);
+                if let Err(error) = world {
+                    self.retain_session_failure(index, error);
+                }
             }
             Err(error) if error.is::<SessionBuildUnavailable>() => {
                 self.unavailable_sessions.insert(session.id.clone());
@@ -188,10 +223,36 @@ impl Synchronization {
                     listener.abort();
                 }
                 let error = sync_failure::volume(store, session.replica_volume(), error);
-                self.retain_error(Err(error));
+                self.retain_session_failure(index, error);
             }
         }
         Ok(())
+    }
+
+    fn retain_session_failure(&mut self, index: usize, error: sync_failure::Cause) {
+        if let Some(volume) = sync_failure::denied_catalog(error.as_ref()) {
+            if self.first_error.as_ref().is_none_or(|error| error.is::<initialization::Pending>()) {
+                self.denied_catalogs.push((self.sessions[index].id.clone(), volume));
+            }
+        } else {
+            self.retain_error(Err(error));
+        }
+    }
+
+    fn completion_result(&mut self, store: &LocalStore, active: &[String]) -> Result<()> {
+        if self.first_error.as_ref().is_some_and(|error| !error.is::<initialization::Pending>()) {
+            return self.first_error.take().map_or(Ok(()), Err);
+        }
+        let mut denied = Vec::new();
+        for (id, volume) in &self.denied_catalogs {
+            if store.session_sync_requested(&store.catalog_session(id)?, active)? {
+                denied.push((id.clone(), *volume));
+            }
+        }
+        if !denied.is_empty() {
+            return Err(sync_failure::session_catalog_denial(store, denied));
+        }
+        self.first_error.take().map_or(Ok(()), Err)
     }
 
     fn begin_files(&mut self, store: &LocalStore) -> Result<()> {
@@ -214,7 +275,7 @@ impl Synchronization {
         Ok(())
     }
 
-    fn files(&mut self, remote: &mut Remote, store: &LocalStore) -> Result<()> {
+    fn files(&mut self, remote: &mut Remote, store: &LocalStore, active: &[String]) -> Result<()> {
         let Some(volume) = self.volumes.get(self.next).copied() else {
             self.phase = Phase::Finish;
             return Ok(());
@@ -230,15 +291,29 @@ impl Synchronization {
                     store,
                     volume,
                     self.synchronized.iter().map(|index| &self.sessions[*index]),
+                    active,
                 )
                 .map_err(|error| sync_failure::volume(store, volume, error)),
         );
         Ok(())
     }
 
-    fn retain_error(&mut self, result: Result<()>) {
+    pub(super) fn retain_error(&mut self, result: Result<()>) {
         if let Err(error) = result {
-            initialization::retain_error(&mut self.first_error, error);
+            // A later unit can restore this subscription. Finish checks the
+            // live registry for the scopes that still have a scheduled retry.
+            if matches!(
+                error.downcast_ref::<initialization::Pending>(),
+                Some(initialization::Pending::Subscription(_))
+            ) {
+                return;
+            }
+            let scoped = sync_failure::denied_catalog_sessions(error.as_ref());
+            if scoped.is_empty() {
+                initialization::retain_error(&mut self.first_error, error);
+            } else {
+                self.denied_catalogs.extend_from_slice(scoped);
+            }
         }
     }
 }
@@ -307,7 +382,7 @@ mod tests {
         let completion = crate::engine::completion::Completion::unix().unwrap();
         let mut remote = Remote::open(directory.path(), completion.wake.clone()).unwrap();
         empty.phase = Phase::Owned;
-        assert!(!empty.advance(&mut remote, &store).unwrap());
+        assert!(!empty.advance(&mut remote, &store, &[]).unwrap());
         assert!(matches!(empty.phase, Phase::Files));
         assert!(empty.sessions.is_empty());
         assert!(empty.volumes.is_empty());
@@ -362,7 +437,7 @@ mod tests {
         state.retain_error(Err("later volume failed".into()));
         state.phase = Phase::Finish;
         assert_eq!(
-            state.advance(&mut remote, &store).unwrap_err().to_string(),
+            state.advance(&mut remote, &store, &[]).unwrap_err().to_string(),
             format!(
                 "Couldn’t sync volume \"first\\nwaiting for an authorized peer\" ({})\naccess denied: volume permission",
                 first.id

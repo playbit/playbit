@@ -62,6 +62,7 @@ pub(crate) fn store_error(error: crate::store::Error) -> Error {
     match error {
         E::AccessDenied(_) => Error::AccessDenied,
         E::NotFound(_) => Error::NotFound,
+        E::Unavailable(_) => Error::Unavailable,
         E::AlreadyExists(_) | E::LocalContention(_) => Error::Conflict,
         E::InvalidInput(_) => Error::InvalidArgument,
         E::LimitExceeded => Error::LimitExceeded,

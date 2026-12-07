@@ -190,6 +190,9 @@ impl AssetSource for Assets {
                 Some(Cow::Owned(bytes))
             }
             "volume-cell" => Some(Cow::Borrowed(include_bytes!("../../../assets/volume-cell.svg"))),
+            "volume-trash" => {
+                Some(Cow::Borrowed(include_bytes!("../../../assets/volume-trash.svg")))
+            }
             "menu-rename" => Some(Cow::Borrowed(include_bytes!("../../../assets/menu-rename.svg"))),
             "menu-delete" => Some(Cow::Borrowed(include_bytes!("../../../assets/menu-delete.svg"))),
             "menu-finder" => Some(Cow::Borrowed(include_bytes!("../../../assets/menu-finder.svg"))),
@@ -203,9 +206,6 @@ impl AssetSource for Assets {
             }
             "volume-owner" => {
                 Some(Cow::Borrowed(include_bytes!("../../../assets/volume-owner.svg")))
-            }
-            "entry-object-db" => {
-                Some(Cow::Borrowed(include_bytes!("../../../assets/entry-object-db.svg")))
             }
 
             "entry-kv-db" => Some(Cow::Borrowed(include_bytes!("../../../assets/entry-kv-db.svg"))),
@@ -238,6 +238,7 @@ impl AssetSource for Assets {
             "status-connection".into(),
             "sidebar-volume".into(),
             "volume-cell".into(),
+            "volume-trash".into(),
             "volume-owner".into(),
             "sidebar-session".into(),
             "app-browser-apps".into(),
@@ -281,7 +282,6 @@ impl AssetSource for Assets {
             "volume".into(),
             "little-list".into(),
             "football".into(),
-            "entry-object-db".into(),
             "entry-kv-db".into(),
             "entry-append-log".into(),
             "entry-type".into(),
@@ -370,6 +370,13 @@ pub enum SessionName {
     Unavailable(SharedString),
 }
 
+enum PopupPlacement {
+    Selected,
+    #[cfg(feature = "desktop")]
+    Above,
+    Below,
+}
+
 pub struct Control {
     sidebar_icon: Option<SidebarIcon>,
     sidebar_selected: bool,
@@ -409,7 +416,7 @@ pub struct Control {
     popup_context: Option<PopupContext>,
     popup_update_action: Option<u32>,
     popup_open: bool,
-    popup_below: bool,
+    popup_placement: PopupPlacement,
     bounds: Option<Bounds<Pixels>>,
     label: SharedString,
     accessibility_label: Option<SharedString>,
@@ -599,7 +606,7 @@ impl Control {
             popup_context: None,
             popup_update_action: None,
             popup_open: false,
-            popup_below: false,
+            popup_placement: PopupPlacement::Selected,
             bounds: None,
             label: label.to_owned().into(),
             accessibility_label: None,
@@ -745,7 +752,13 @@ impl Control {
     }
     /// Toolbar icon menus unfold below their button rather than above the sidebar footer.
     pub fn set_popup_below(&mut self) {
-        self.popup_below = true;
+        self.popup_placement = PopupPlacement::Below;
+    }
+
+    /// Put a long selector above a control near the bottom of the window.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_popup_above(&mut self) {
+        self.popup_placement = PopupPlacement::Above;
     }
     fn open_popup(&self, window: &Window, cx: &mut Context<Self>) {
         if self.disabled || self.popup_open || self.popup_items.is_empty() {
@@ -763,14 +776,20 @@ impl Control {
                 cx.entity().downgrade(),
                 cx,
             );
-            if self.popup_below {
-                request = request.below_button();
-                if self.sidebar_icon.is_some() {
-                    request = request.align_icon_to_button();
+            request = match self.popup_placement {
+                #[cfg(feature = "desktop")]
+                PopupPlacement::Above => request.above_select_button(),
+                PopupPlacement::Below => {
+                    let request = request.below_button();
+                    if self.sidebar_icon.is_some() {
+                        request.align_icon_to_button()
+                    } else {
+                        request
+                    }
                 }
-            } else if self.sidebar_icon.is_some() {
-                request = request.above_button();
-            }
+                PopupPlacement::Selected if self.sidebar_icon.is_some() => request.above_button(),
+                PopupPlacement::Selected => request,
+            };
             request.prepare_guest = self.prepare_guest_menu.clone();
             request.opening_press = self.press.pointer;
             request.update_action = self.popup_update_action;

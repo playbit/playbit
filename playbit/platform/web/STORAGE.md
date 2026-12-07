@@ -28,20 +28,19 @@ These conservative charges bound admission, not actual JavaScript engine RSS.
 The complete worker/tab must still pass the 256 MiB and responsiveness limits
 in the internal performance contract under actual web browser qualification.
 
-The diagnostic operator `qualify.mjs` waits for committed TODO initialization and
-visible updates; input acknowledgments can contain Pending scenes. It reports
-admission separately from committed DOM/layout timing. `--profile` instruments
-the actual async backend and OPFS phases through accepted-work completion, using
-a copied host method table and bounded diagnostic counters. Profile timings are
-intrusive diagnostics. Neither mode establishes physical presentation or loaded
-platform qualification. Failure deadlines never replay an uncertain mutation.
+The diagnostic operator `qualify.mjs` saves a Shared Note offline, checks it after
+restart, and measures guest draft edits through committed DOM layout. It also
+exercises native text selection, composition, and Micro Kart input. `--profile`
+instruments file execution, publication, and OPFS through accepted-work completion
+using a copied host method table and bounded counters. Profile timings are
+intrusive diagnostics. Physical presentation and loaded-platform qualification
+require separate measurements.
 
 Run the affected checks from the repository root:
 
 ```sh
 sh playbit/platform/web/build.sh release
 node --test playbit/platform/web/src/*.test.mjs
-node playbit/platform/web/tests/projected-query.mjs target/wasm32-unknown-unknown/release/playbit.wasm
 node playbit/platform/web/tests/opfs-stream.mjs
 node playbit/platform/web/tests/streaming-sync.mjs target/wasm32-unknown-unknown/release/playbit.wasm
 ```
@@ -181,6 +180,10 @@ Cancel keeps the saved data. Confirming removes the old account and reopens the
 current invitation at sign-in. The browser retains its installation identity
 and publisher trust history.
 
+An interrupted connection offers a retry and keeps the existing account. A
+saved account with expired credentials requires confirmation before clearing
+its local data to start a fresh sign-in.
+
 Explicit sign-out and a fresh email sign-in discard the previous web account,
 including unsynchronized data. `web-account.ts` coordinates document-lifetime
 shared Web Locks, reloads tabs, and deletes Playbit account IndexedDB databases, OPFS
@@ -194,7 +197,7 @@ Run `node --test playbit/platform/web/src/*.test.mjs`. For a real web browser ch
 `sh playbit/platform/web/build.sh` and serve `target/web` with `/s` mapped to
 `index.html` (as production does). Use a dedicated localhost origin with no valuable data.
 Open `/tests/browser-account.html`, prepare the four databases/10 MiB fixture,
-open `/?app=todo&profile=cleanup-todo` in a second tab, then select sign-out in
+open `/?app=note&profile=cleanup-note` in a second tab, then select sign-out in
 the fixture. It must report zero retained Playbit stores/files/caches and the
 other tab must return to the invitation/sign-in screen. Also run "Start fresh
 sign-in with invitation" in a single tab: it must reload the document, delete

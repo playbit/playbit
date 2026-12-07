@@ -28,6 +28,45 @@ fn input(length: u64) -> BoundedInput {
     BoundedInput { remaining: length, calls: 0, interrupt: true, fail_after: None }
 }
 
+#[test]
+fn collection_during_file_staging_fences_late_creates_and_writes() {
+    struct CollectAtEof<'a> {
+        store: &'a LocalStore,
+        volume: Id,
+    }
+    impl Read for CollectAtEof<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.store.delete_volume(self.volume).unwrap();
+            if !self.store.reclaim_volume_backings(self.volume).unwrap() {
+                assert!(self.store.reclaim_volume_backings(self.volume).unwrap());
+            }
+            Ok(0)
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let store = LocalStore::open(directory.path()).unwrap();
+    let access = Access::owner(store.account().id);
+    let body = b"prepared after collection";
+    for replace in [false, true] {
+        let volume = store.create_volume("Collect during import", false).unwrap().id;
+        let mut source = body.as_slice().chain(CollectAtEof { store: &store, volume });
+        let result = if replace {
+            let prior = store.create_blob(&access, volume, "file", b"original").unwrap();
+            store.write_blob_from_reader(&access, volume, prior.id, &mut source)
+        } else {
+            store.create_blob_from_reader(&access, volume, "file", &mut source)
+        };
+        assert!(matches!(result, Err(Error::NotFound(_))));
+        assert!(!store.blob_path(blake3::hash(body).as_bytes(), false).exists());
+        assert!(
+            scan::<BlobVersion>(&store.metadata, &format!("entry-upload/{volume}/"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.next_volume_reclamation(None).unwrap().is_none());
+    }
+}
+
 #[cfg(feature = "connected-engine")]
 #[test]
 fn private_entry_pulls_require_both_the_current_named_grant_and_entry_read() {

@@ -104,32 +104,30 @@ For device qualification, use the normal package and a received invitation. Veri
 
 ## Phase 1 execution checks
 
-The explicit `phase1-qualification` Cargo feature and `PHASE1_QUALIFICATION` Swift condition permit `--phase1-qualify` to create a fresh local account, ordinary root, and session from a packaged source-built starter. The fixture initializes TODO's named database, schema and seed records using `guests/todo/playbit-volumes.json`. It runs only on an empty qualification profile. No Mac profile or credential copy is used. Seeded control fixtures use an isolated offline transport. The `todo-sign-in` check instead launches an empty profile without the seed, connects to real AP TLS, and checks automatic sign-in and Back without sending mail.
+The explicit `phase1-qualification` Cargo feature and `PHASE1_QUALIFICATION` Swift condition permit `--phase1-qualify` to create a fresh local account, ordinary root, and session from a packaged source-built starter. Shared Note declares its `note.txt` file in `guests/shared-note/playbit-volumes.json`. It runs only on an empty qualification profile. No Mac profile or credential copy is used. Seeded control fixtures use an isolated offline transport. The `note-sign-in` check instead launches an empty profile without the seed, connects to real AP TLS, and checks automatic sign-in and Back without sending mail.
 
 ```sh
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-sign-in
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-controls
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-surface
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-sessions
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-consent
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-consent-pending
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-logs
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-logs-failure
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-text
-SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator todo-invitation
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator shared-note
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-sign-in
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-controls
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-surface
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-sessions
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-consent
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-consent-pending
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-logs
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-logs-failure
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator list-text
+SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator note-invitation
 SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator ui-gallery
 SIMULATOR_ID=<iPhone-simulator-UDID> playbit/platform/ios/qualify.sh simulator micro-kart
-IOS_DEVICE_ID=<connected-iPhone-UDID> ARCHIPELAGO_APP_ID=<registered-company-qualification-ID> playbit/platform/ios/qualify.sh device todo
+IOS_DEVICE_ID=<connected-iPhone-UDID> ARCHIPELAGO_APP_ID=<registered-company-qualification-ID> playbit/platform/ios/qualify.sh device shared-note
 IOS_DEVICE_ID=<connected-iPhone-UDID> ARCHIPELAGO_APP_ID=<registered-company-qualification-ID> playbit/platform/ios/qualify.sh device micro-kart
 ```
 
 Simulator runs generate a fresh identifier. Device runs require an explicitly
 selected, registered company qualification identifier; review any new identifier
 before registration. Use a fresh qualification app/profile for tests that need
-an empty store. Keep the phone connected and unlocked. TODO tests create and
-complete a task through actual UIKit input and Wasm execution, terminate the
-process, then verify the same session identity and completed task after relaunch.
+an empty store. Keep the phone connected and unlocked. Shared Note saves and replaces a UTF-8 file through UIKit and Wasm, then verifies the session identity and complete file after each relaunch.
 Micro Kart tests drive the actual Wasm simulation through native touch and timed
 frame events, checking its changing distance and saving before/after screenshots.
 This is a single-kart rendering/input experiment; multiplayer is Phase 9.
@@ -155,9 +153,8 @@ connected device to establish production synchronization.
 ### Database documents and native editing
 
 The database-browser fixture uses `--phase1-qualify --phase1-database-browser`.
-`testDatabaseBrowserEditsOfflineAndRetainsSavedValue` and
-`testDatabaseBrowserCreatesAndEditsObjectRecordOffline` exercise KV and typed
-object editing through UIKit, then reopen the saved data after process restart.
+`testDatabaseBrowserEditsOfflineAndRetainsSavedValue` edits a KV entry through
+UIKit and reopens the saved value after process restart.
 Use a fresh isolated app identifier when first creating this fixture.
 
 `testDatabaseReferenceOpensFromFilesCold` opens the fixture's real `Settings.pbdb`
@@ -201,8 +198,8 @@ flowchart LR
     D -->|Failure| F
 ```
 
-`qualify.sh simulator todo-account` checks name editing, recovery failure
-feedback, canceled/confirmed sign-out, retained TODO data and manual sign-in
+`qualify.sh simulator note-account` checks name editing, recovery failure
+feedback, canceled/confirmed sign-out, retained note and manual sign-in
 after restart. This synthetic offline profile is unenrolled; runtime bridge
 tests separately check enrolled credential removal and pending-write retention.
 It does not establish live account switching or physical-device latency.
@@ -220,27 +217,27 @@ requires assent, then accepts the agreement for that test account.
 `testLiveSessionsNavigation`, with runner variable `PLAYBIT_LIVE_SESSION`, checks
 an existing enrolled isolated account in the ordinary package. It opens Account
 and its recovery controls, returns, opens/cancels New Session, and opens
-the exact retained TODO. It neither exports a key nor changes recovery setup.
+the exact retained Little List item. It neither exports a key nor changes recovery setup.
 It launches into Sessions independently of the preceding test, and checks that
 the original session identities and order survive navigation while allowing new
 sessions to arrive from another device. Isolated fixture tests check exact lists.
 The `Sessions bottom layout` signpost measures only the added alignment/footer
 callback, excluding inherited UIKit layout and physical presentation.
 
-`SIMULATOR_ID=<UDID> playbit/platform/ios/qualify.sh simulator todo-session-editing`
+`SIMULATOR_ID=<UDID> playbit/platform/ios/qualify.sh simulator note-session-editing`
 checks native drag reordering, restart, actual session/app/root details, Live Share
 presentation and dismissal, canceled/confirmed Leave, and reopening another
 session. The fixture contains three retained sessions. Leave and order are local
 metadata operations; they do not delete account capabilities or shared volumes.
 
-`todo-consent-details` checks the same Editing Session screen with an available
+`note-consent-details` checks the same Editing Session screen with an available
 personal volume. It saves read-only access, discards an unsaved write grant,
 saves read/write, restarts, revokes access and restarts again. The displayed grant
 and full session identity must remain correct. It also runs XCTest's complete
 accessibility audit on the read-only details and populated chooser. These automated
 checks supplement actual VoiceOver navigation; they are not VoiceOver or latency
-measurements. Run with either `qualify.sh simulator todo-consent-details` or
-`qualify.sh device todo-consent-details`, using the device variables above.
+measurements. Run with either `qualify.sh simulator note-consent-details` or
+`qualify.sh device note-consent-details`, using the device variables above.
 
 For the ordinary app and a real isolated account, run
 `testSessionDetailsShowsSavedPersonalAccessAndRevocation` with runner variables
@@ -248,7 +245,7 @@ For the ordinary app and a real isolated account, run
 that exact retained session and eligible personal volume without seeding data.
 
 `testLiveSourceUpdateRequiresNewPersonalConsent` also takes
-`PLAYBIT_LIVE_RETAINED_TASK` (a completed TODO), `PLAYBIT_LIVE_INITIAL_HEADING`
+`PLAYBIT_LIVE_RETAINED_TASK` (a completed Little List item), `PLAYBIT_LIVE_INITIAL_HEADING`
 and `PLAYBIT_LIVE_UPDATED_HEADING`. Run the source watcher for that exact session.
 The test saves Read for the current build, then writes runner
 `Documents/playbit-live-consent-ready`. After observing that marker, change the
@@ -270,7 +267,7 @@ until selected.
 
 `testLiveLeaveAndRejoinRetainsSharedData` exercises the ordinary installed package
 with runner variables `PLAYBIT_LIVE_SESSION`, `PLAYBIT_LIVE_INVITATION`,
-`PLAYBIT_LIVE_RETAINED_TASK` (an already completed TODO), and `PLAYBIT_LIVE_TASK`
+`PLAYBIT_LIVE_RETAINED_TASK` (an already completed Little List item), and `PLAYBIT_LIVE_TASK`
 (a distinct task to create on the peer). The test leaves and restarts, then writes
 `Documents/playbit-live-left` in the test runner's container. After observing that
 marker, create the new task through another participant's actual UI and write
@@ -380,7 +377,7 @@ with `TEST_RUNNER_`; in an `.xctestrun`, use their unprefixed names.
   launching the already enrolled, recovered app independently with `devicectl
   device process launch`. Do not use XCTest `launch()` for that initial process:
   debugging can inhibit suspension. The test activates the existing process,
-  opens TODO, presses Home and requires `runningBackgroundSuspended`.
+  opens Little List, presses Home and requires `runningBackgroundSuspended`.
   Read runner `Documents/playbit-live-suspended`, add the new task on the Mac
   peer, then supply `Documents/playbit-live-resume`. The test rechecks suspension,
   activates the phone, observes the task, completes it and verifies restart
@@ -425,15 +422,14 @@ is separate.
 The runner builds optimized Rust and Swift artifacts. Starter preparation uses
 `pb init`, `pb build --release`, and `pb bundle --release`
 in an external temporary source directory using the complete packaged Mac kit
-and its installed SDK. TODO uses the installed starter; UI Gallery and Micro
+and its installed SDK. Little List uses the installed starter. The offline Shared Note fixture opens the seeder’s explicit Root. Published Shared Note opens the Session volume. UI Gallery and Micro
 Kart replace its `src/app.rs` entry point. Its isolated
 desktop engine has IP networking denied and is stopped afterward. Only the
 bundle enters the iOS package; no desktop profile or volume credentials do.
 
 Evidence stays under `target/phase1-ios/`: bundle identity, artifact hashes, XCTest results, screenshots, and runtime diagnostics. Initialization timings are emitted as `Playbit local initialization: … ms` in the app's diagnostic output. These measure local opening plus any fresh fixture initialization; they are not remote-bootstrap measurements or tuned capacity limits.
 
-The TODO control check exercises disabled Add, native typing, Add/Return,
-checkbox activation/cancellation, and draft/focus retention through scene replies.
+The note control check saves through UIKit, navigates with a draft, and checks the committed text after quitting. Little List covers checkbox and selection interaction.
 The consent checks seed four ordinary, empty personal volumes only in the explicit
 qualification build. They use real runtime requests to save Read, discard an
 unsaved Write escalation, revoke access and retain the guest draft. The pending
@@ -456,13 +452,13 @@ swiftc -target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -O playbit/pl
 /tmp/personal-volume-tests
 ```
 
-The log check creates real TODO messages, verifies repeated lines, returns to the
-retained draft and pastes the copied messages through UIKit. **App → Logs** uses a bounded native table
+The log check triggers real Shared Note size-limit messages, verifies repeated lines, returns to the
+retained draft and verifies the copied messages. **App → Logs** uses a bounded native table
 with complete wrapped messages, explicit overwritten-line counts and Copy. Local
 owner changes refresh the visible screen; it does not poll or request a remote
 database pull. Errors retain the previous snapshot and offer Retry. Maximum-size,
 live-peer, physical-device and scrolling performance remain separate qualification.
-The failure check writes 32 real TODO log messages, then stops that guest through
+The failure check triggers repeated size-limit messages in Shared Note, then stops that guest through
 the ordinary runtime after its snapshot arrives. It checks the visible pinned
 error footer, retained rows, failed retry and successful session reopening. The
 one-shot stop hook is present only in qualification builds; it does not replace
@@ -497,8 +493,8 @@ Its timings cover Foundation-decoded label construction, not UIKit or device
 presentation. `app.playbit` / `Session row labels` signposts cover the same
 callback boundary. Native Dynamic Type, VoiceOver, touch navigation and retained
 session reopening still require packaged qualification.
-The `todo-sessions` package check seeds three ordinary sessions using the same
-source-built TODO: two share Production and one uses Development. It checks
+The `note-sessions` package check seeds three ordinary sessions using the same
+source-built Shared Note: two share Production and one uses Development. It checks
 native labels, navigation by complete identity and retained sessions after restart.
 
 Invitation entry uses a native sheet. Invalid input stays editable, and Cancel
@@ -515,9 +511,9 @@ swiftc -target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -O playbit/pl
 ```
 
 These timings measure bounded input validation, not UIKit rendering or physical
-presentation. Run packaged `todo-invitation-entry` and `todo-invitation-cancel`
+presentation. Run packaged `note-invitation-entry` and `note-invitation-cancel`
 checks for invalid-input retention and cancellation during a delayed real preview.
-`todo-invitation` exercises native paste, successful preview and retained pause
+`note-invitation` exercises native paste, successful preview and retained pause
 after restart. Physical-device IME, VoiceOver and interactive dismissal remain
 separate qualification checks.
 
@@ -545,14 +541,14 @@ swiftc -target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -O playbit/pl
 /tmp/app-page-tests
 ```
 
-This verifies page capacity, unavailable states, complete identities and advancing cursors. `todo-new-session` checks native signed-out
+This verifies page capacity, unavailable states, complete identities and advancing cursors. `note-new-session` checks native signed-out
 navigation, its accessibility audit and retained local sessions. Also run
 `testNewSessionLargeTextScrollsAndClosePreservesSessions` for the largest native
 text size, Close and interactive sheet dismissal.
 
 `testLocalAPCatalogNamesArtworkRefreshAndDismissal` is an opt-in
 packaged test against a real loopback AP fixture: four published app identities, two named
-TODO, one disabled and one without artwork. It checks names, labels, disabled
+Shared Note, one disabled and one without artwork. It checks names, labels, disabled
 selection, refresh, retained sessions and native accessibility. Set runner
 `PLAYBIT_LOCAL_CATALOG=1`, set `PLAYBIT_CATALOG_PUBLISHER` from the fixture’s identity, and install the isolated authenticated fixture profile
 before running; it does not seed or authenticate an account itself. Qualification
@@ -582,19 +578,19 @@ and a wave. After `iPhone root record` appears and the wave count reaches three
 All certificates and account keys remain in the private fixture.
 
 Additional operator-run catalog checks use the same transport and installed
-profile. Set `PLAYBIT_CATALOG_ROOT_SESSION` to an existing initialized TODO
+profile. Set `PLAYBIT_CATALOG_ROOT_SESSION` to an existing initialized Shared Note
 session. With `PLAYBIT_LOCAL_CATALOG=8`,
 `testLocalAPCatalogEightPagesAndSessionLaunch` checks 256 published apps with
-ascending app IDs catalog-001–catalog-256, 32 entries per page, Refresh/First, disabled IDs 3 and 5, and a 256-byte last label. It launches ID 1 and verifies a new task after reopening
+ascending app IDs catalog-001–catalog-256, 32 entries per page, Refresh/First, disabled IDs 3 and 5, and a 256-byte last label. It launches ID 1 and verifies the saved note after reopening
 the new session, then records a suspension checkpoint. The fixture must
-initialize the schema/data before publication; this does not test CLI declarative root initialization.
+initialize the note file before publication; this does not test CLI declarative root initialization.
 With `PLAYBIT_LOCAL_CATALOG=stop`, `testLocalAPCatalogLossRetainsPreviousPage`
 waits for the live page, writes `catalog-stop-ready` to the test runner's
 Documents directory, and waits up to 120 seconds. Stop only the owned local AP,
 then write `catalog-stopped` in that directory. The test verifies failed Refresh
 retains all row/session identities and reachable feedback. Finally, with the
 same retained profile and stopped AP, `PLAYBIT_LOCAL_CATALOG=offline` enables
-`testLocalAPCatalogUnavailableKeepsSavedSessionUsable`: retry/Close, offline TODO
+`testLocalAPCatalogUnavailableKeepsSavedSessionUsable`: retry/Close, offline Shared Note
 editing and restart persistence. These tests are skipped without their explicit
 runner environment. Their orchestration deadlines are not performance budgets.
 
@@ -706,13 +702,13 @@ fields and local scenes. TextChanged payloads are capped at 265,220 bytes,
 including edit metadata; Submit values are capped at 256 KiB. The existing
 32-request/4-MiB aggregate host admission limit still applies.
 
-Run the actual TODO bridge and shared-reader regressions after building its Wasm:
+Run the actual Shared Note bridge and shared-reader regressions after building its Wasm:
 
 ```sh
 sh scripts/prepare-apps.sh
-cargo rustc --locked --lib --crate-type cdylib --release --target wasm32-unknown-unknown -p todo
-cargo test --locked -p playbit --lib platform::ios
-cargo test --locked -p playbit ui::embedded
+cargo rustc --locked --lib --crate-type cdylib --release --target wasm32-unknown-unknown -p shared-note
+cargo test --release --locked -p playbit --lib platform::ios
+cargo test --release --locked -p playbit ui::embedded
 ```
 
 The EngineHost fault fixture deliberately blocks main-thread callback delivery
@@ -720,24 +716,11 @@ while a real dispatch descriptor event runs on the worker. It also checks
 capacity rejection and a poisoned, still-readable completion channel. Its fake
 C bridge does not establish runtime/device behavior or latency.
 
-A reusable lower-level diagnostic exercises the actual TODO and bridge:
-
-```sh
-cargo test --locked --release -p playbit benchmark_todo_bridge -- --ignored --nocapture
-```
-
-It reports 1,000 inputs each at 1/32/64 rows, from FFI request entry through the
-parsed, correlated response. Caller encoding/descriptor setup, response-delivery
-acknowledgment, UIKit and display presentation are excluded. Running this on a
-Mac uses Engine's native execution backend and does not qualify iPhone Pulley
-performance. The separate `engine` ignored benchmark
-`benchmark_idle_embedded_owner_advance` measures only idle scheduler overhead.
-
-The `todo-profile` qualification case opens the production display-name form
+The `note-profile` qualification case opens the production display-name form
 with a synthetic unlocked offline profile. It verifies local validation, save,
 restart persistence and Back discarding an unsaved draft. This fixture does not
 prove email enrollment, recovery, live AP delivery or physical-device behavior.
-Run `SIMULATOR_ID=<installed-iPhone-UDID> sh playbit/platform/ios/qualify.sh simulator todo-profile`.
+Run `SIMULATOR_ID=<installed-iPhone-UDID> sh playbit/platform/ios/qualify.sh simulator note-profile`.
 A saved name syncs across devices through the encrypted account replica. The account publisher also sends the name to AP for its readable account profile.
 
 Session artwork uses the actual bundle icon, decoded by the same restricted
@@ -780,12 +763,9 @@ Opening/reloading and changing the resolved build reset the admitted value.
 Suspended, hidden, opening and quitting controllers do not send geometry.
 
 Row/column changes reuse the existing `UIStackView` and its identified controls.
-The shared TODO therefore changes composer orientation while preserving the
-native text field, first responder, selection and editor revision. The
-`todo-surface` qualifier rotates with a focused draft, continues typing without
-retapping, adds/completes a task and verifies it after process restart. It uses
-an isolated offline profile and the ordinary compiled TODO; no account or schema
-is copied from a Mac profile. Full-screen attachments avoid XCTest's clipped
+The `note-surface` qualifier rotates Shared Note with a focused draft, continues
+typing without retapping, and verifies the saved file after a process restart.
+Full-screen attachments avoid XCTest's clipped
 application screenshots during landscape rotation.
 
 Run the Foundation-only payload/admission tests with:

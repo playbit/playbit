@@ -4,13 +4,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { resolvedSession, prepareGuest } from "./updates.ts";
 const first = encodeId(new Uint8Array(32).fill(0x11)), second = encodeId(new Uint8Array(32).fill(0x22));
-const session = { id: encodeId(new Uint8Array(32).fill(0x33)), selector: { kind: "app", app: {publisher: encodeId(new Uint8Array(16).fill(0x7a)), app_id: "todo"} }, resolved_build_id: first, root_volume: encodeId(new Uint8Array(16).fill(0x55))};
+const session = { id: encodeId(new Uint8Array(32).fill(0x33)), selector: { kind: "app", app: {publisher: encodeId(new Uint8Array(16).fill(0x7a)), app_id: "shared-note"} }, resolved_build_id: first, root_volume: encodeId(new Uint8Array(16).fill(0x55))};
 test("AP resolution adopts only the session's named release and preserves identity", () => {
     const resolution = { revision: 2, selector: session.selector, resolved_build_id: second };
     const next = resolvedSession(session, resolution, { revision: 1, resolved_build_id: first });
     assert.deepEqual(next, { ...session, resolved_build_id: second });
     assert.equal(session.resolved_build_id, first);
-    assert.throws(() => resolvedSession(session, { ...resolution, selector: { kind: "app", app: {publisher: encodeId(new Uint8Array(16).fill(0x7b)), app_id: "todo"} } }), /Invalid/);
+    assert.throws(() => resolvedSession(session, { ...resolution, selector: { kind: "app", app: {publisher: encodeId(new Uint8Array(16).fill(0x7b)), app_id: "shared-note"} } }), /Invalid/);
     assert.throws(() => resolvedSession(session, { ...resolution, revision: 1 }, { revision: 1, resolved_build_id: first }), /backwards/);
     assert.throws(() => resolvedSession(session, { ...resolution, revision: 0 }, resolution), /backwards/);
 });
@@ -23,7 +23,7 @@ test("exact selection stays pinned unless AP returns an authorized exact advance
     assert.equal(next.id, exact.id); assert.equal(next.resolved_build_id, second);
 });
 test("candidate preparation runs no guest entry point and rejects corrupt bytes before replacement", async () => {
-    const bytes = new Uint8Array(await readFile(new URL("../../../../target/wasm32-unknown-unknown/release/todo.wasm", import.meta.url)));
+    const bytes = new Uint8Array(await readFile(new URL("../../../../target/wasm32-unknown-unknown/release/shared_note.wasm", import.meta.url)));
     let calls = 0;
     const current = await prepareGuest(bytes, { pb_log: () => { calls++; return -4; } });
     assert.equal(calls, 0);

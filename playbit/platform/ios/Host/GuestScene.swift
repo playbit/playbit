@@ -1,7 +1,7 @@
 import Foundation
 
 struct GuestScene: Equatable {
-    enum Kind: UInt32 { case column = 1, row, text, button, textField, checkbox, canvas }
+    enum Kind: UInt32 { case column = 1, row, text, button, textField, checkbox, canvas, scroll }
     struct Rect: Equatable {
         var x: UInt32, y: UInt32, width: UInt32, height: UInt32, color: UInt32
     }
@@ -18,6 +18,7 @@ struct GuestScene: Equatable {
     var disabled: Bool
     var multiline: Bool
     var readOnly: Bool
+    var complexBackground: Bool
     var text: String
     var placeholder: String
     var children: [GuestScene]
@@ -61,6 +62,7 @@ struct GuestScene: Equatable {
         }
         return GuestScene(kind: kind, id: node.id, windowInput: node.window_input, style: node.style, state: node.state,
             disabled: node.disabled != 0, multiline: node.multiline != 0, readOnly: node.read_only != 0,
+            complexBackground: node.complex_background != 0,
             text: String(decoding: UnsafeBufferPointer(start: node.text, count: node.text_len), as: UTF8.self),
             placeholder: String(decoding: UnsafeBufferPointer(start: node.placeholder, count: node.placeholder_len), as: UTF8.self),
             children: children, width: node.width, height: node.height, frames: node.frames,

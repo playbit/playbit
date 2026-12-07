@@ -1,6 +1,7 @@
 //! Native application menu commands.
 //! Editing uses the same actions as keyboard input, preserving native focus/IME.
 #![allow(unexpected_cfgs)] // objc's macros check their optional cargo-clippy feature.
+use super::schema_editor;
 use crate::ui::desktop::text_editor;
 use crate::ui::desktop::zoom;
 use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType};
@@ -19,6 +20,7 @@ gpui::actions!(
         Zoom,
         BringAllToFront,
         ShowSessions,
+        ShowSchemaEditor,
         Help
     ]
 );
@@ -40,7 +42,13 @@ pub fn install(cx: &mut App) {
         }) {
             return;
         }
-        defer_active_window_action(cx, |_, window, _| window.remove_window());
+        defer_active_window_action(cx, |root, window, cx| {
+            if let Ok(editor) = root.downcast::<schema_editor::Editor>() {
+                editor.update(cx, |editor, cx| editor.request_close(window, cx));
+            } else {
+                window.remove_window();
+            }
+        });
     });
     cx.on_action(|_: &Minimize, cx| {
         defer_active_window_action(cx, |_, window, _| window.minimize_window());
@@ -56,6 +64,7 @@ pub fn install(cx: &mut App) {
             cx.activate(true);
         });
     });
+    cx.on_action(|_: &ShowSchemaEditor, cx| cx.defer(schema_editor::show));
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", Hide, None),
@@ -63,6 +72,12 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-?", Help, None),
+        KeyBinding::new("cmd-n", schema_editor::New, Some("DocdbSchemaEditor")),
+        KeyBinding::new("cmd-o", schema_editor::Open, Some("DocdbSchemaEditor")),
+        KeyBinding::new("cmd-s", schema_editor::Save, Some("DocdbSchemaEditor")),
+        KeyBinding::new("cmd-shift-s", schema_editor::SaveAs, Some("DocdbSchemaEditor")),
+        KeyBinding::new("cmd-z", text_editor::Undo, Some("DocdbSchemaEditor")),
+        KeyBinding::new("cmd-shift-z", text_editor::Redo, Some("DocdbSchemaEditor")),
     ]);
     drop(registrations);
     let definitions_timing = crate::trace::Span::new("ui.menu.definitions");
@@ -140,6 +155,7 @@ fn definitions() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Bring All to Front", BringAllToFront),
                 MenuItem::action("Sessions", ShowSessions),
+                MenuItem::action("Schema Editor", ShowSchemaEditor),
             ],
         },
         Menu { name: "Help".into(), items: vec![MenuItem::action("Playbit Help", Help)] },

@@ -19,9 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod async_data;
 mod audio;
-mod authenticated;
 mod bloblog;
 #[cfg(test)]
 mod bloblog_tests;
@@ -35,10 +33,8 @@ mod kv;
 #[cfg(test)]
 mod kv_tests;
 mod memory;
-mod objects;
 mod pending;
 mod record;
-mod schema;
 
 struct Context {
     state: Mutex<State>,
@@ -187,9 +183,6 @@ impl NativeInstance {
         self.state().notify_data(generation, token)
     }
 
-    pub fn notify_creation(&mut self, generation: u64, token: u64) -> HostResult<()> {
-        self.state().notify_creation(generation, token)
-    }
     pub fn notify_file_copy(&mut self, generation: u64, token: u64) -> HostResult<()> {
         self.state().notify_file_copy(generation, token)
     }

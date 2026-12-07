@@ -8,8 +8,8 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class StarterBundleTests(unittest.TestCase):
     def test_contributor_kit_contains_three_distinct_compiled_guests(self):
-        # A stale src/lib.rs copy must not silently turn all three fixtures into TODO.
-        markers = {"todo": b"TODO", "ui-gallery": b"Regular button", "micro-kart": b"Micro Kart"}
+        # A stale src/lib.rs copy must not silently turn all three fixtures into Shared Note.
+        markers = {"shared-note": b"Shared Note", "ui-gallery": b"Regular button", "micro-kart": b"Micro Kart"}
         for guest, marker in markers.items():
             with self.subTest(guest=guest):
                 data = (ROOT / "target/debug" / (guest + ".pbapp")).read_bytes()
@@ -27,9 +27,9 @@ class StarterBundleTests(unittest.TestCase):
                 self.assertEqual(json.loads(entries["app/manifest.json"])["name"], guest)
                 initializers = json.loads(entries["app/volumes.json"])
                 self.assertIsInstance(initializers, dict)
-                if guest == "todo":
+                if guest == "shared-note":
                     self.assertEqual(initializers["session"], json.loads(
-                        (ROOT / "guests/todo/playbit-volumes.json").read_bytes())["session"])
+                        (ROOT / "guests/shared-note/playbit-volumes.json").read_bytes())["session"])
                 wasm = entries["app/main.wasm"]
                 self.assertTrue(wasm.startswith(b"\0asm\x01\0\0\0"))
                 self.assertIn(marker, wasm)

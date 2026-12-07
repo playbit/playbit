@@ -29,6 +29,10 @@ import supplies its initializer. Retained ordinary sessions alone do not supply
 that app-level import. Existing materialized scopes and session root overrides
 remain available under their existing permissions.
 
+On macOS, a recipient sees the publisher's World under **App data**. They can
+open it there while at least one retained session for that app admits the
+existing World, including when they joined through an invitation alone.
+
 New World roots enable AP database replication. First use publishes their
 registration and credentials. Root-backed sessions register with their original
 identity. AP can read these databases; public and participant permissions still
@@ -43,6 +47,11 @@ and explicit session binding atomically before publishing through ordinary
 encrypted replication. Authorized peers and recovered devices import that same
 backing; they never run its initializer. World stays a distinct address and is
 not created merely to share Shared data.
+
+Opening a World-backed session link on a native client also gives the guest a
+Local-session volume for the recipient’s account, local profile and session.
+Its first use initializes the recipient’s own storage under the current World
+admission. Reopening the link in that profile reuses the same volume.
 
 On native clients, once AP admits the original Shared invite, it can also attach
 the publisher’s existing World. AP verifies the session, app, build and World
@@ -75,12 +84,14 @@ Shared binding requires `shared-session.v1`, also enforced independently on
 account invitations. Older clients refuse unsupported profiles before writing
 them. Local creation, reopening and ordinary database edits do not wait for AP.
 
-Bloblogs are online-only. Their operations require completed registration and
+A bloblog append is queued durably in the client profile, including while offline. Upload requires completed registration and
 current authority. The first remote call for a volume/session on each connection
 waits on the bounded network worker for registration, initial replication and
 session admission. Preparation is cached for that connection; append still
-fences local publication before sending. A failed or uncertain append is never
-replayed automatically.
+fences local publication before sending. The account uploader retries with the
+original append ID after reconnect or restart, independent of the guest.
+The guest handle reports success after AP durably commits its batch or an error
+when AP explicitly refuses it.
 
 ```mermaid
 flowchart LR
@@ -102,14 +113,15 @@ flowchart LR
     Wait --> Prepare[Ensure required volume and session registrations]
     Prepare --> AP
     Admit --> Fence[Fence local publication]
-    Fence --> Commit[Send append once and return AP receipt]
+    Fence --> Stage[Stage up to 16 uploads]
+    Stage --> Commit[Finish in client order and report the AP outcome]
 ```
 
 ## Ordinary root lifecycle
 
-An app's root declaration describes initial data and the schema the app knows.
+An app's root declaration describes the entries to create on first use.
 It does not describe the current contents of a user's volume. The declaration
-is bounded to 64 KiB, 64 entries and 64 seeded objects. Declarations that control
+is bounded to 64 KiB and 64 entries. Declarations that control
 permissions use a closed JSON format; unknown fields must not be treated as
 optional metadata.
 
@@ -124,17 +136,7 @@ uses the same mechanism with a distinct purpose.
 `LocalStore::open_initialized_root` opens a root created by this profile. It
 requires the existing root, original receipt, expected owner and purpose, and
 current access. A different template fingerprint does not invalidate that
-historical receipt. Root names, entry names, permissions, object edits, deleted
-objects and blob contents remain user data.
-
-Opening establishes compatible schema declarations for existing object
-databases by stable entry, type and field IDs. Established names, value types
-and cardinalities cannot change. Deprecation is permanent; an older declaration
-can omit newer fields without removing them or reversing deprecation. All
-schema facts in a volume share its index database, so declarations for several
-databases commit atomically. A conflict or denied access leaves every schema
-unchanged. Changes use ordinary live replication without waiting for a remote
-acknowledgment.
+historical receipt. Root names, entry names, permissions, key-value pairs and blob contents remain user data.
 
 New databases and blobs require an explicit data operation. Opening neither
 creates a newly declared entry nor restores a deleted one. A declaration that
@@ -149,10 +151,8 @@ flowchart TD
     Create --> Publish[Atomically publish root, receipt and completed binding]
     Binding -->|Creation complete| Open[Require existing root and receipt]
     Open --> Admit[Validate ownership, access and all required entries]
-    Admit --> Stage[Stage compatible schema facts in one index transaction]
-    Stage --> Commit[Commit once and publish ordinary replication delta]
     Publish --> Run[Run app with existing data]
-    Commit --> Run
+    Admit --> Run
 ```
 
 The native wrapper uses `prepare_app_root` to keep the same saved root ID

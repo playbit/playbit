@@ -3,9 +3,9 @@ use super::{Completion, Context, Error, buffer, status};
 use crate::abi::{bloblog as ffi, data::EntryHandle, pending::OperationHandle};
 
 impl Context<'_> {
-    /// Append one batch to an existing log. Admission copies the payloads;
-    /// completion acknowledges AP's durable commit. Repeat an uncertain call with
-    /// the same ID and payload; a different ID is a new append.
+    /// Queue a batch even while offline. The host saves its ID and payload and
+    /// retries in order, including after the guest exits. Take the handle to
+    /// wait for AP's durable receipt. A different ID identifies a new append.
     pub fn begin_bloblog_append(
         &mut self,
         entry: EntryHandle,

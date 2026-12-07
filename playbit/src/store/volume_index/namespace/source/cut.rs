@@ -982,7 +982,7 @@ mod tests {
                     initial_permissions: EntryAcl::Inherit,
                     created_revision: numbered(number + 1000),
                     name: format!("object-{number}"),
-                    kind: EntryKind::ObjectDb { schema: Default::default() },
+                    kind: EntryKind::KvDb {},
                     protocol: Some(index::DatabaseProtocol::Kvdb),
                 },
             )

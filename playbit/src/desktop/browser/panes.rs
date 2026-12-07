@@ -6,6 +6,13 @@ use crate::ui::desktop::zoom::length as ui;
 // Fits a full 16-byte row, offset gutter, field padding and representation control.
 const BINARY_INSPECTOR_WIDTH: f32 = 352.;
 
+pub(in crate::desktop) fn upper_height(window: &Window, entry: bool, cx: &App) -> f32 {
+    let height = f32::from(window.viewport_size().height) / crate::ui::desktop::zoom::factor(cx);
+    // Retain the reference's 288-point root preview or 286-point entry navigator.
+    let upper = if entry { 286. } else { height - 288. };
+    upper.max(140.).min((height - 160.).max(0.))
+}
+
 impl Browser {
     pub(super) fn panes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let active = window.is_window_active();
@@ -19,12 +26,7 @@ impl Browser {
         let directories = self.directory_columns(window, active, cx);
         let metadata = self.permissions_column(active, cx).horizontal_focus_reveal_scope();
         let columns = self.scrolling.columns.read(cx).handle();
-        let height =
-            f32::from(window.viewport_size().height) / crate::ui::desktop::zoom::factor(cx);
-        // The reference keeps 288 points of root preview and a 286-point selected
-        // navigator. At small window sizes both regions retain usable space.
-        let upper_height = if self.selected.is_none() { height - 288. } else { 286. };
-        let upper_height = upper_height.max(140.).min((height - 160.).max(0.));
+        let upper_height = upper_height(window, self.selected.is_some(), cx);
         let upper = div()
             .debug_selector(|| "browser-upper".into())
             .relative()
@@ -38,6 +40,7 @@ impl Browser {
                     .flex()
                     .overflow_x_scroll()
                     .track_scroll(&columns)
+                    .children(self.trash.clone())
                     .children(directories)
                     .child(div().flex_1().min_w_0().h_full())
                     .child(metadata)
@@ -100,7 +103,7 @@ impl Browser {
                 .details
                 .as_ref()
                 .is_some_and(|details| !matches!(details.entry.info.kind, EntryKind::Blob { .. }));
-            let minimum = if self.records.type_id.is_some() { 480. } else { 300. };
+            let minimum = 300.;
             div()
                 .size_full()
                 .when(show_heading || self.show_entry_details, |panel| panel.min_w(ui(minimum)))
@@ -145,11 +148,14 @@ impl Browser {
     }
 
     pub(super) fn no_preview(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(self.text("no-preview", "No preview", cx).text_color(gpui::black().alpha(0.2)))
+        let note = if self.trash.is_some() {
+            super::super::application_browser::trash::RETENTION_NOTE
+        } else {
+            "No preview"
+        };
+        div().size_full().flex().items_center().justify_center().child(
+            self.text("no-preview", note, cx)
+                .text_color(gpui::black().alpha(if self.trash.is_some() { 0.44 } else { 0.2 })),
+        )
     }
 }

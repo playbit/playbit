@@ -19,7 +19,8 @@ pub(super) fn control(
     selector: Option<[u8; 16]>,
     clean: bool,
 ) -> Result<()> {
-    let status = trace::control::Status::decode(&request(profile, command, selector, clean)?)?;
+    let location = trace_profile(profile, selector)?;
+    let status = trace::control::Status::decode(&request(&location, command, selector, clean)?)?;
     println!(
         "{}",
         serde_json::json!({
@@ -108,9 +109,25 @@ pub(super) fn control_arguments(
 }
 pub(super) fn tail(profile: &Path, args: &[String]) -> Result<()> {
     let (selector, since) = tail_arguments(args).map_err(crate::usage_error)?;
-    let mut stream = trace::tail::connect(profile, since, selector)?;
+    let location = trace_profile(profile, selector)?;
+    let mut stream = trace::tail::connect(&location, since, selector)?;
     let mut output = io::stdout().lock();
     render(&mut stream, &mut output)
+}
+
+fn trace_profile(profile: &Path, selector: Option<[u8; 16]>) -> Result<std::path::PathBuf> {
+    let Some(bytes) = selector else {
+        return Ok(profile.to_owned());
+    };
+    let instance = playbit::store::Id::from_bytes(bytes);
+    let private = profile.join(playbit::paths::INCOGNITO_RUNS).join(instance.to_string());
+    // Recorder control must remain available even when the engine command loop is stalled.
+    match std::fs::symlink_metadata(&private) {
+        Ok(metadata) if metadata.is_dir() => Ok(private),
+        Ok(_) => Err("Invalid incognito run directory".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(profile.to_owned()),
+        Err(error) => Err(error.into()),
+    }
 }
 fn tail_arguments(args: &[String]) -> Result<(Option<[u8; 16]>, Option<u64>)> {
     let mut selector = None;
@@ -373,6 +390,23 @@ fn metadata(row: &mut serde_json::Value, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_trace_resolves_both_recorders_independently_of_engine_ipc() {
+        let profile = tempfile::tempdir_in("/tmp").expect("profile");
+        let socket = profile.path().join(playbit::paths::ENGINE_SOCKET);
+        std::fs::create_dir_all(socket.parent().expect("control directory")).expect("control");
+        let _unavailable = std::os::unix::net::UnixDatagram::bind(socket).expect("unusable engine");
+        let id = [1; 16];
+        assert_eq!(trace_profile(profile.path(), Some(id)).expect("ordinary"), profile.path());
+        let private = profile
+            .path()
+            .join(playbit::paths::INCOGNITO_RUNS)
+            .join(playbit::identifier::encode(&id));
+        std::fs::create_dir_all(&private).expect("run directory");
+        assert_eq!(trace_profile(profile.path(), Some(id)).expect("private"), private);
+        assert_eq!(trace_profile(profile.path(), None).expect("unscoped"), profile.path());
+    }
 
     #[test]
     fn run_trace_waits_for_registration_and_records_only_its_instance() {

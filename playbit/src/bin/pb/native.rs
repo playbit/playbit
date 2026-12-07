@@ -162,7 +162,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             source.join(playbit::package::VOLUME_INITIALIZERS_FILE),
-            include_bytes!("../../../../guests/todo/playbit-volumes.json"),
+            include_bytes!("../../../../guests/scorekeeper/playbit-volumes.json"),
         )
         .unwrap();
         std::fs::write(directory.join("libplaybit.a"), b"fixture").unwrap();

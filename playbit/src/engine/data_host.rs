@@ -2,12 +2,9 @@
 use crate::runtime::store_bridge::*;
 use crate::runtime::syscall::*;
 use crate::store::{Access, LocalStore};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Clone)]
@@ -23,10 +20,22 @@ impl Host for DataHost {
     fn bloblog_append(
         &mut self,
         entry: crate::runtime::host::EntryAddress,
-        _append_id: [u8; 16],
+        append_id: [u8; 16],
         blobs: &[Vec<u8>],
     ) -> HostResult<crate::store::bloblog::Cursor> {
         let entry = database_address(entry)?;
+        if self.store.is_incognito() {
+            return self
+                .store
+                .incognito_bloblog_append(
+                    &self.access,
+                    entry.volume,
+                    entry.entry,
+                    crate::store::Id::from_bytes(append_id),
+                    blobs,
+                )
+                .map_err(error);
+        }
         self.store
             .bloblog_prepare(&self.access, entry.volume, entry.entry, blobs)
             .map_err(error)?;
@@ -42,7 +51,7 @@ impl Host for DataHost {
             .store
             .bloblog_get(&self.access, entry.volume, entry.entry, cursor)
             .map_err(error)?;
-        if page.entries.is_empty() {
+        if page.entries.is_empty() && !self.store.is_incognito() {
             return Err(HostError::Unavailable);
         }
         Ok(page)
@@ -96,156 +105,6 @@ impl Host for DataHost {
             .map(|entry| *entry.id.as_bytes())
             .map_err(error)
     }
-    fn schema(&mut self, volume: crate::runtime::host::EntryAddress) -> HostResult<Schema> {
-        self.store.schema(&self.access, database_address(volume)?).map(from_schema).map_err(error)
-    }
-    fn establish_schema(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        schema: &Schema,
-    ) -> HostResult<()> {
-        self.store
-            .establish_schema(&self.access, database_address(volume)?, &to_schema(schema))
-            .map_err(error)?;
-        self.changed.store(true, Ordering::Release);
-        Ok(())
-    }
-    fn create_object(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        type_id: Id,
-        changes: &[FieldChange],
-    ) -> HostResult<Id> {
-        let mut fields = BTreeMap::new();
-        for change in changes {
-            let values = change
-                .values
-                .as_ref()
-                .map(|values| values.iter().map(to_value).collect::<HostResult<Vec<_>>>())
-                .transpose()?;
-            if fields.insert(sid(change.field_id), values).is_some() {
-                return Err(HostError::InvalidArgument);
-            }
-        }
-        let object = self
-            .store
-            .create_object_with_fields(
-                &self.access,
-                database_address(volume)?,
-                sid(type_id),
-                &fields,
-            )
-            .map_err(error)?;
-        self.changed.store(true, Ordering::Release);
-        Ok(*object.object_id.as_bytes())
-    }
-    fn read_object(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        object: Id,
-        fields: &[Id],
-    ) -> HostResult<ObjectRecord> {
-        let value = self
-            .store
-            .read_object_fields(
-                &self.access,
-                database_address(volume)?,
-                sid(object),
-                Some(&fields.iter().copied().map(sid).collect::<Vec<_>>()),
-            )
-            .map_err(error)?;
-        Ok(ObjectRecord {
-            id: object,
-            type_id: *value.type_id.as_bytes(),
-            fields: value
-                .fields
-                .into_iter()
-                .map(|(id, cell)| FieldChange {
-                    field_id: *id.as_bytes(),
-                    values: cell
-                        .values
-                        .map(|values| values.into_iter().map(from_owned_value).collect()),
-                })
-                .collect(),
-        })
-    }
-    fn edit_fields(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        object: Id,
-        changes: &[FieldChange],
-    ) -> HostResult<()> {
-        let fields = changes
-            .iter()
-            .map(|c| {
-                Ok((
-                    sid(c.field_id),
-                    c.values
-                        .as_ref()
-                        .map(|v| v.iter().map(to_value).collect::<HostResult<Vec<_>>>())
-                        .transpose()?,
-                ))
-            })
-            .collect::<HostResult<_>>()?;
-        self.store
-            .edit_fields(&self.access, database_address(volume)?, sid(object), &fields)
-            .map_err(error)?;
-        self.changed.store(true, Ordering::Release);
-        Ok(())
-    }
-    fn query_objects(
-        &mut self,
-        volume: crate::runtime::host::EntryAddress,
-        type_id: Id,
-        after: Option<Id>,
-        limit: u32,
-        projection: Option<&[Id]>,
-    ) -> HostResult<ObjectPage> {
-        if projection.is_some_and(|fields| fields.is_empty()) {
-            return Err(HostError::InvalidArgument);
-        }
-        if !(1..=playbit_api::abi::syscall::MAX_PAGE_OBJECTS).contains(&limit)
-            || projection
-                .is_some_and(|fields| fields.len() > playbit_api::abi::syscall::MAX_FIELDS as usize)
-        {
-            return Err(HostError::LimitExceeded);
-        }
-        let fields: Vec<_> = projection.unwrap_or_default().iter().map(|id| sid(*id)).collect();
-        let page = self
-            .store
-            .query_object_fields(
-                &self.access,
-                database_address(volume)?,
-                sid(type_id),
-                after.map(sid),
-                limit as usize,
-                &fields,
-            )
-            .map_err(error)?;
-        Ok(ObjectPage {
-            objects: page.objects.iter().map(|o| *o.object_id.as_bytes()).collect(),
-            next: page.next.map(|id| *id.as_bytes()),
-            records: projection.map(|_| {
-                page.objects
-                    .into_iter()
-                    .map(|object| ObjectRecord {
-                        id: *object.object_id.as_bytes(),
-                        type_id: *object.type_id.as_bytes(),
-                        fields: object
-                            .fields
-                            .into_iter()
-                            .map(|(id, cell)| FieldChange {
-                                field_id: *id.as_bytes(),
-                                values: cell.values.map(|values| {
-                                    values.into_iter().map(from_owned_value).collect()
-                                }),
-                            })
-                            .collect(),
-                    })
-                    .collect()
-            }),
-        })
-    }
     fn file_metadata(
         &mut self,
         address: crate::runtime::host::EntryAddress,
@@ -287,6 +146,3 @@ impl Host for DataHost {
         Ok(())
     }
 }
-
-#[cfg(all(test, feature = "app-host"))]
-mod tests;

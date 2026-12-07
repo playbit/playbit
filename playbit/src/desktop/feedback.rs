@@ -36,11 +36,43 @@ impl Shell {
         cx.notify();
     }
 
+    fn feedback_session(&self) -> Option<&str> {
+        // Navigation can retain a session's selection and in-flight opening.
+        // The invitation form presents its own submitted join's result.
+        if self.sidebar_volumes
+            || self.browser.is_some()
+            || self.personal.is_some()
+            || self.new_session.is_some()
+            || self.invitation.is_some()
+            || self.join_dialog.is_some()
+            || self.joining
+        {
+            return None;
+        }
+        self.opening.as_deref().or_else(|| self.selected_session_id())
+    }
+
+    pub(super) fn visible_opening_error(&self) -> Option<&str> {
+        let (session, message) = self.opening_error.as_ref()?;
+        (self.feedback_session() == Some(session.as_str())).then_some(message)
+    }
+
+    pub(super) fn visible_transfer(&self) -> Option<&TransferStatus> {
+        if self.last_transfer.kind == TransferKind::Failed
+            && let Some(session) = self.last_transfer.session.as_deref()
+            && self.feedback_session() != Some(session)
+        {
+            return None;
+        }
+        Some(&self.last_transfer)
+    }
+
     pub(super) fn present_feedback(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let error = visible_error(&self.error, &self.last_transfer)
-            .or(window.accessibility_error())
-            .unwrap_or_default()
-            .to_owned();
+        let error =
+            visible_error(&self.error, self.visible_opening_error(), self.visible_transfer())
+                .or(window.accessibility_error())
+                .unwrap_or_default()
+                .to_owned();
         if error.is_empty() {
             self.alerted_error.clear();
         } else if error != self.alerted_error {
@@ -52,9 +84,12 @@ impl Shell {
                 cx,
             );
         }
-        let update = self.selected_details().and_then(|prepared| {
-            prepared.update.clone().map(|update| (prepared.session.id.clone(), update))
-        });
+        let update = self
+            .selected_details()
+            .filter(|prepared| self.feedback_session() == Some(prepared.session.id.as_str()))
+            .and_then(|prepared| {
+                prepared.update.clone().map(|update| (prepared.session.id.clone(), update))
+            });
         if update != self.update_notice {
             if let Some((_, status)) = &update {
                 match status.kind {
@@ -83,10 +118,18 @@ impl Shell {
 
 // Transfer errors belong to the transfer state, not the independently retained
 // local operation error. Retrying a transfer must not clear another error.
-fn visible_error<'a>(local: &'a str, transfer: &'a TransferStatus) -> Option<&'a str> {
+fn visible_error<'a>(
+    local: &'a str,
+    opening: Option<&'a str>,
+    transfer: Option<&'a TransferStatus>,
+) -> Option<&'a str> {
     if !local.is_empty() {
         return Some(local);
     }
+    if opening.is_some() {
+        return opening;
+    }
+    let transfer = transfer?;
     (transfer.kind == TransferKind::Failed)
         .then(|| transfer.message.as_deref().unwrap_or("Transfer failed"))
 }
@@ -268,6 +311,115 @@ mod tests {
         assert!(long.len() <= 1024);
     }
 
+    #[gpui::test]
+    fn failed_open_is_presented_only_for_its_session(cx: &mut gpui::TestAppContext) {
+        let (host, window, requests, responses) = test_support::host_with_responses(cx);
+        let session = crate::identifier::encode(&[2; 32]);
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let failed = TransferStatus {
+            kind: TransferKind::Failed,
+            session: Some(session.clone()),
+            message: Some("World index access denied".into()),
+            ..Default::default()
+        };
+        let check = |visual: &mut gpui::VisualTestContext, visible| {
+            visual.run_until_parked();
+            let warning = visual.update(|window, _| {
+                window
+                    .accessibility_nodes_for_test()
+                    .any(|(_, node)| node.value() == Some("Synchronization failed"))
+            });
+            assert_eq!(warning, visible);
+            let alerts = visual.update(|_, cx| crate::ui::desktop::alert::take_presented(cx));
+            if visible {
+                assert_eq!(
+                    alerts,
+                    [(
+                        crate::ui::desktop::alert::Kind::Recoverable,
+                        "World index access denied".into()
+                    )]
+                );
+            } else {
+                assert!(alerts.is_empty());
+            }
+        };
+        let reply = || WorkerResponse::from_reply(Ok(Reply::Transfer { transfer: failed.clone() }));
+        // The launcher first observes an older opener's raw result.
+        responses.try_send(reply()).unwrap();
+        check(&mut visual, false);
+        host.update(&mut visual, |host, cx| host.open_retained(session.clone(), cx).unwrap());
+        let Message::Request(prepare) = requests.try_recv().unwrap() else { panic!("prepare") };
+        assert!(
+            matches!(&prepare.request, Request::PrepareSession { session: id } if id == &session)
+        );
+        let mut account = WorkerResponse::new(Ok(()));
+        account.account_transfer = Some(failed.clone());
+        responses.try_send(account).unwrap();
+        check(&mut visual, false);
+        let mut failure = reply();
+        failure.session = Some(session.clone());
+        failure.credit = prepare.credit;
+        responses.try_send(failure).unwrap();
+        check(&mut visual, true);
+
+        // Retry, then browse a different volume before PrepareSession answers.
+        host.update(&mut visual, |host, cx| host.open_retained(session.clone(), cx).unwrap());
+        let Message::Request(retry) = requests.try_recv().unwrap() else { panic!("retry") };
+        assert!(
+            matches!(&retry.request, Request::PrepareSession { session: id } if id == &session)
+        );
+        host.update(&mut visual, |host, cx| {
+            let volume = crate::store::Volume {
+                id: crate::store::Id::from_bytes([3; 16]),
+                name: "Personal".into(),
+                owner: host.account.id,
+                personal: true,
+                share_key_with_service: false,
+            };
+            assert!(host.select_volume(volume, cx));
+            assert_eq!(host.selected_session_id(), Some(session.as_str()));
+        });
+        let mut direct = WorkerResponse::new(Err("This session was removed".into()));
+        direct.session = Some(session.clone());
+        direct.credit = retry.credit;
+        responses.try_send(direct).unwrap();
+        check(&mut visual, false);
+        host.read_with(&visual, |host, _| {
+            assert_eq!(
+                host.opening_error,
+                Some((session.clone(), "This session was removed".into()))
+            );
+            assert!(host.error.is_empty());
+        });
+
+        // Further raw opener results cannot overwrite unrelated account work.
+        for (kind, message) in
+            [(TransferKind::Running, "Connecting…"), (TransferKind::Failed, "Account sync failed")]
+        {
+            let status =
+                TransferStatus { kind, message: Some(message.into()), ..Default::default() };
+            let mut account = WorkerResponse::new(Ok(()));
+            account.account_transfer = Some(status.clone());
+            responses.try_send(account).unwrap();
+            visual.run_until_parked();
+            responses.try_send(reply()).unwrap();
+            visual.run_until_parked();
+            host.read_with(&visual, |host, _| {
+                assert_eq!(host.visible_transfer(), Some(&status));
+                assert!(host.visible_opening_error().is_none());
+            });
+            let alerts = visual.update(|_, cx| crate::ui::desktop::alert::take_presented(cx));
+            if kind == TransferKind::Failed {
+                assert_eq!(
+                    alerts,
+                    [(crate::ui::desktop::alert::Kind::Recoverable, message.to_owned())]
+                );
+            } else {
+                assert!(alerts.is_empty());
+            }
+        }
+    }
+
     struct BellFixture(Entity<Shell>);
 
     impl Render for BellFixture {
@@ -319,9 +471,15 @@ mod tests {
             ..Default::default()
         };
         let complete = TransferStatus { kind: TransferKind::Complete, ..Default::default() };
-        assert_eq!(super::visible_error("", &failed), Some("AP timed out"));
-        assert_eq!(super::visible_error("", &complete), None);
-        assert_eq!(super::visible_error("Invalid app view", &failed), Some("Invalid app view"));
-        assert_eq!(super::visible_error("Invalid app view", &complete), Some("Invalid app view"));
+        assert_eq!(super::visible_error("", None, Some(&failed)), Some("AP timed out"));
+        assert_eq!(super::visible_error("", None, Some(&complete)), None);
+        assert_eq!(
+            super::visible_error("Invalid app view", None, Some(&failed)),
+            Some("Invalid app view")
+        );
+        assert_eq!(
+            super::visible_error("Invalid app view", None, Some(&complete)),
+            Some("Invalid app view")
+        );
     }
 }

@@ -18,50 +18,14 @@ const REQUEST: FileCopyRequest = FileCopyRequest {
 #[derive(Default)]
 struct Records {
     copies: Vec<(u64, FileCopyRequest, u64)>,
-    creations: Vec<u64>,
     polls: Vec<(EventKind, u64)>,
     results: BTreeMap<u64, HostResult<[u8; 15]>>,
-    creation_results: BTreeMap<u64, HostResult<Id>>,
     begin_error: Option<HostError>,
 }
 struct CopyHost(Arc<Mutex<Records>>);
 impl Host for CopyHost {
     fn supported_operations(&self) -> &[Opcode] {
-        &[
-            Opcode::ObjectCreateBegin,
-            Opcode::ObjectCreatePoll,
-            Opcode::FileCopyBegin,
-            Opcode::FileCopyPoll,
-        ]
-    }
-    fn begin_data(
-        &mut self,
-        _generation: u64,
-        call: std::sync::Arc<crate::runtime::host::DataCall>,
-    ) -> HostResult<u64> {
-        let crate::runtime::host::DataOperation::Create { type_id, fields, .. } = &call.operation
-        else {
-            return Err(HostError::Unsupported);
-        };
-        let _ = call.volume;
-        let _ = type_id;
-        let _ = fields;
-
-        let mut records = self.0.lock().unwrap();
-        let token = FIRST_TOKEN + records.creations.len() as u64;
-        records.creations.push(token);
-        Ok(token)
-    }
-    fn peek_data(
-        &mut self,
-        token: u64,
-    ) -> HostResult<std::sync::Arc<crate::runtime::host::DataResult>> {
-        let result: HostResult<[u8; 16]> = {
-            let mut records = self.0.lock().unwrap();
-            records.polls.push((EventKind::ObjectCreationReady, token));
-            records.creation_results.get(&token).copied().unwrap_or(Err(HostError::WouldBlock))
-        };
-        result.map(|id| std::sync::Arc::new(crate::runtime::host::DataResult::Created(id)))
+        &[Opcode::FileCopyBegin, Opcode::FileCopyPoll]
     }
     fn begin_file_copy(&mut self, generation: u64, request: FileCopyRequest) -> HostResult<u64> {
         let mut records = self.0.lock().unwrap();
@@ -157,17 +121,10 @@ fn begin(guest: &mut GuestInstance) -> OperationHandle {
     assert_eq!(begin_status(guest, &references), 0);
     operation_handle(guest, 4200)
 }
-fn create(guest: &mut GuestInstance) -> OperationHandle {
-    let volume = guest.volume_handle(DESTINATION).unwrap();
-    let (_entry, _stale_entry) = super::test_support::entry_pointers(guest, volume);
-    write(guest, 4096, &[7; 16]);
-    assert_eq!(call(guest, "create_begin", (_entry, 4096u32, 4200u32)), 0);
-    operation_handle(guest, 4200)
-}
 fn poll(guest: &mut GuestInstance, name: &str, handle: OperationHandle) -> (i32, Vec<u8>) {
     write(guest, 4300, &[0xa5; 16]);
     let status = call(guest, name, (u64::from(handle.generation), handle.slot, 4300u32));
-    (status, read(guest, 4300, if name == "create_poll" { 16 } else { 15 }))
+    (status, read(guest, 4300, 15))
 }
 fn event_handle(event: &Event) -> OperationHandle {
     Reader::new(&event.data).unwrap().operation_handle().unwrap()
@@ -260,43 +217,6 @@ fn copy_admits_fixed_records_and_both_scopes_before_host_effects() {
         }
         assert!(records.lock().unwrap().polls.is_empty());
         assert_eq!(poll(&mut guest, "poll", handle), (0, REQUEST.destination.entry_id.to_vec()));
-    }
-}
-
-#[test]
-fn creation_and_copy_share_sixty_four_slots_with_separate_host_token_kinds() {
-    for backend in [ExecutionBackend::Native, ExecutionBackend::Pulley] {
-        let (mut guest, records) = guest(backend);
-        let mut handles = Vec::new();
-        for index in 0..abi::MAX_PENDING_OPERATIONS {
-            handles.push(if index % 2 == 0 { create(&mut guest) } else { begin(&mut guest) });
-        }
-        let valid = references(&guest);
-        assert_eq!(begin_status(&mut guest, &valid), HostError::LimitExceeded as i32);
-        {
-            let records = records.lock().unwrap();
-            assert_eq!((records.copies.len(), records.creations.len()), (32, 32));
-        }
-        assert_eq!(poll(&mut guest, "poll", handles[0]).0, HostError::StaleHandle as i32);
-        assert_eq!(poll(&mut guest, "create_poll", handles[1]).0, HostError::StaleHandle as i32);
-        assert!(records.lock().unwrap().polls.is_empty());
-        let generation = guest.generation();
-        guest.notify_creation(generation, FIRST_TOKEN).unwrap();
-        guest.notify_file_copy(generation, FIRST_TOKEN).unwrap();
-        assert_eq!(event_handle(&guest.store.data().app.events[1].event), handles[0]);
-        assert_eq!(event_handle(&guest.store.data().app.events[2].event), handles[1]);
-        records.lock().unwrap().creation_results.insert(FIRST_TOKEN, Ok([9; 16]));
-        assert_eq!(poll(&mut guest, "create_poll", handles[0]).0, 0);
-        assert_eq!(guest.notify_creation(generation, FIRST_TOKEN), Err(HostError::StaleHandle));
-        guest.notify_file_copy(generation, FIRST_TOKEN).unwrap();
-        let later = begin(&mut guest);
-        assert_eq!(later.slot, handles[0].slot);
-        assert_ne!(later.generation, handles[0].generation);
-        assert_eq!(poll(&mut guest, "poll", handles[0]).0, HostError::StaleHandle as i32);
-        assert_eq!(
-            guest.store.data().app.capabilities.count(crate::runtime::capabilities::OPERATION),
-            64
-        );
     }
 }
 
@@ -400,7 +320,10 @@ fn copy_ready_queue_pressure_stale_generations_and_forged_handles_are_safe() {
             guest.notify_file_copy(generation, FIRST_TOKEN + 1),
             Err(HostError::StaleHandle)
         );
-        assert_eq!(guest.notify_creation(generation, FIRST_TOKEN), Err(HostError::StaleHandle));
+        assert_eq!(
+            guest.notify_file_selection(generation, FIRST_TOKEN),
+            Err(HostError::StaleHandle)
+        );
         assert_eq!(
             guest.queue_event(
                 generation,
@@ -457,7 +380,7 @@ fn managed_replacement_rejects_old_copy_notifications_even_when_tokens_repeat() 
         managed.replace(&wasm(), None, BTreeSet::new(), Box::new(CopyHost(next.clone()))).unwrap();
         assert_eq!(managed.notify_file_copy(generation, FIRST_TOKEN), Err(HostError::StaleHandle));
         assert_eq!(
-            managed.notify_creation(managed.generation(), FIRST_TOKEN),
+            managed.notify_file_selection(managed.generation(), FIRST_TOKEN),
             Err(HostError::StaleHandle)
         );
         assert!(managed.logs().is_empty());

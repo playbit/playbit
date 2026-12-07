@@ -4,7 +4,7 @@
 use super::{Request, ipc, reply::Reply, session_instance::Context};
 use crate::runtime::{
     host::{DataCall, DataKind, DataOperation, DataResult, Host, HostResult},
-    syscall::{EventKind, HostError, Opcode},
+    syscall::{HostError, Opcode},
 };
 use std::{
     collections::BTreeSet,
@@ -62,6 +62,8 @@ struct Entry {
     result: Option<HostResult<Arc<DataResult>>>,
     notified: bool,
     abandoned: bool,
+    append_socket: Option<std::os::unix::net::UnixStream>,
+    drain_append: bool,
 }
 #[derive(Default)]
 struct State {
@@ -165,7 +167,6 @@ struct Exchange {
 pub struct Ready {
     pub generation: u64,
     pub token: u64,
-    pub kind: EventKind,
 }
 
 /// The local guest owner drains this inbox after a readiness wake. No polling
@@ -209,15 +210,7 @@ impl Inbox {
                     return None;
                 }
                 entry.notified = true;
-                Some(Ready {
-                    generation: entry.generation,
-                    token,
-                    kind: if entry.kind == DataKind::Create {
-                        EventKind::ObjectCreationReady
-                    } else {
-                        EventKind::DataReady
-                    },
-                })
+                Some(Ready { generation: entry.generation, token })
             })
             .collect();
         files::ready(&mut state, &mut ready);
@@ -406,18 +399,6 @@ impl Host for GuestHost {
             Opcode::KvDeleteTake,
             Opcode::EntryResolveBegin,
             Opcode::EntryResolveTake,
-            Opcode::SchemaReadBegin,
-            Opcode::SchemaReadTake,
-            Opcode::SchemaEstablishBegin,
-            Opcode::SchemaEstablishTake,
-            Opcode::ObjectCreateBegin,
-            Opcode::ObjectCreatePoll,
-            Opcode::ObjectReadBegin,
-            Opcode::ObjectReadTake,
-            Opcode::ObjectEditBegin,
-            Opcode::ObjectEditTake,
-            Opcode::ObjectQueryBegin,
-            Opcode::ObjectQueryTake,
             Opcode::FileReadBegin,
             Opcode::FileReadTake,
             Opcode::FileWriteBegin,
@@ -425,7 +406,7 @@ impl Host for GuestHost {
         ]
     }
     fn begin_data(&mut self, generation: u64, call: Arc<DataCall>) -> HostResult<u64> {
-        call.operation.validate(Default::default())?;
+        call.operation.validate()?;
         let result_limit = call.completion_bytes();
         // The I/O lane temporarily owns the encoded request and a copied DTO.
         // Count those separately from the runtime's retained original input.
@@ -511,6 +492,8 @@ impl Host for GuestHost {
                     result: None,
                     notified: false,
                     abandoned: false,
+                    append_socket: None,
+                    drain_append: false,
                 })),
             )
             .expect("sent operation retains its reservation");
@@ -563,12 +546,27 @@ impl Host for GuestHost {
     ) -> HostResult<()> {
         files::discard(self, file, list, retention)
     }
+    fn drain_bloblog_append(&mut self, token: u64) {
+        let mut state = self.shared.state.lock().expect("guest completion lock poisoned");
+        if let Some(entry) = state.data_entry_mut(token)
+            && !entry.drain_append
+        {
+            entry.drain_append = true;
+            if let Some(stream) = &entry.append_socket {
+                drain_append(stream);
+            }
+        }
+    }
+
     fn release_data(&mut self, token: u64) {
         let mut state = self.shared.state.lock().expect("guest completion lock poisoned");
         if let Some(entry) = state.data_entry_mut(token) {
             if entry.result.is_none() {
                 // Disposal releases delivery, not accepted execution or credit.
                 entry.abandoned = true;
+                if let Some(socket) = entry.append_socket.take() {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
             } else {
                 remove(&mut state, token);
             }
@@ -594,6 +592,9 @@ impl Drop for GuestHost {
         state.entries.retain(|_, entry| match entry {
             Completion::Data(entry) => {
                 entry.abandoned = true;
+                if let Some(socket) = entry.append_socket.take() {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
                 entry.result.is_none()
             }
             Completion::File(_) => true,
@@ -649,18 +650,26 @@ fn lane(
         while let Ok(work) = receive.recv() {
             match work {
                 LaneWork::ChannelConsumed(account, sender, message) => {
-                    channels::send_control(&profile, &shared, Request::InstanceChannelsAck {
-                        context,
-                        delivery: Box::new(super::ChannelDelivery {
-                            account: crate::store::Id::from_bytes(account),
-                            sender: crate::store::Id::from_bytes(sender),
-                            message: crate::store::Id::from_bytes(message),
-                        }),
-                    });
+                    channels::send_control(
+                        &profile,
+                        &shared,
+                        Request::InstanceChannelsAck {
+                            context,
+                            delivery: Box::new(super::ChannelDelivery {
+                                account: crate::store::Id::from_bytes(account),
+                                sender: crate::store::Id::from_bytes(sender),
+                                message: crate::store::Id::from_bytes(message),
+                            }),
+                        },
+                    );
                     continue;
                 }
                 LaneWork::ChannelsClose => {
-                    channels::send_control(&profile, &shared, Request::InstanceChannelsClose { context });
+                    channels::send_control(
+                        &profile,
+                        &shared,
+                        Request::InstanceChannelsClose { context },
+                    );
                     continue;
                 }
                 LaneWork::RootCapacity => {
@@ -683,63 +692,144 @@ fn lane(
             }
             let LaneWork::Data(work) = work else { unreachable!() };
 
-            let _span = crate::trace::Span::new("guest.data.exchange");
-
-            let frozen = shared.state.lock().expect("guest completion lock poisoned").failure.is_some();
-            let Exchange { mut result, revision, failure } = if frozen {
-                Exchange { result: Err(HostError::Unavailable), revision: None, failure: None }
+            if work.call.operation.kind() == DataKind::BloblogAppend {
+                let (admitted, receive) = mpsc::sync_channel(1);
+                let owner = shared.clone();
+                let profile = profile.clone();
+                let work = Arc::new(work);
+                let pending = work.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("guest-append-receipt".into())
+                    .spawn(move || {
+                        execute_exchange(&profile, context, &owner, &pending, |stream| {
+                            let mut state =
+                                owner.state.lock().expect("guest completion lock poisoned");
+                            if let Some(entry) = state.data_entry_mut(pending.token)
+                                && !entry.abandoned
+                                && let Ok(socket) = stream.try_clone()
+                            {
+                                if entry.drain_append {
+                                    drain_append(&socket);
+                                }
+                                entry.append_socket = Some(socket);
+                            } else {
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }
+                            let _ = admitted.send(());
+                        });
+                    });
+                if spawned.is_err() {
+                    let mut state = shared.state.lock().expect("guest completion lock poisoned");
+                    record_failure(&mut state, Failure::Exchange);
+                    if let Some(entry) = state.data_entry_mut(work.token) {
+                        entry.result = Some(Err(HostError::Unavailable));
+                    }
+                    drop(state);
+                    (shared.wake)();
+                }
+                // A terminal refusal or a lost exchange also releases the sender.
+                let _ = receive.recv();
             } else {
-                exchange(&profile, context, &work)
-            };
-
-            let mut state = shared.state.lock().expect("guest completion lock poisoned");
-            if let Some(failure) = failure {
-                record_failure(&mut state, failure);
+                execute_exchange(&profile, context, &shared, &work, |_| {});
             }
-            if result.is_ok() && !work.call.operation.is_mutation() && matches!((revision, state.revision), (Some((epoch, _)), Some((applied_epoch, _))) if epoch != applied_epoch) {
-                result = Err(HostError::Internal);
-                record_failure(&mut state, Failure::Exchange);
-            }
-            if failure.is_none() && !frozen && !work.call.operation.network() {
-                state.acknowledged.insert(work.operation);
-                while let Some(next) = state.frontier.checked_add(1) {
-                    if !state.acknowledged.remove(&next) {
-                        break;
-                    }
-                    state.frontier = next;
-                }
-            }
-            if let Some(entry) = state.data_entry_mut(work.token) {
-                let result = result.and_then(|result| {
-                    if result.retained_bytes().is_none_or(|bytes| bytes > entry.result_limit) {
-                        Err(HostError::LimitExceeded)
-                    } else {
-                        Ok(Arc::new(result))
-                    }
-                });
-                if entry.abandoned {
-                    remove(&mut state, work.token);
-                } else {
-
-                    entry.revision = revision;
-                    entry.result = Some(result);
-
-                }
-            }
-            drop(state);
-            (shared.wake)();
         }
     })?;
     Ok(send)
 }
-fn exchange(profile: &std::path::Path, context: Context, work: &Work) -> Exchange {
+fn drain_append(stream: &std::os::unix::net::UnixStream) {
+    // Only one control byte is sent after admission. Guest teardown cannot block on IPC.
+    if !matches!(
+        socket2::SockRef::from(stream)
+            .send_with_flags(&[ipc::AppendControl::Drain as u8], libc::MSG_DONTWAIT),
+        Ok(1)
+    ) {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn execute_exchange(
+    profile: &std::path::Path,
+    context: Context,
+    shared: &Shared,
+    work: &Work,
+    admitted: impl FnOnce(&std::os::unix::net::UnixStream),
+) {
+    let _span = crate::trace::Span::new("guest.data.exchange");
+
+    let frozen = shared.state.lock().expect("guest completion lock poisoned").failure.is_some();
+    let mut admission_received = false;
+    let Exchange { mut result, revision, failure } = if frozen {
+        Exchange { result: Err(HostError::Unavailable), revision: None, failure: None }
+    } else {
+        exchange(profile, context, work, |stream| {
+            admission_received = true;
+            admitted(stream);
+        })
+    };
+
+    let mut state = shared.state.lock().expect("guest completion lock poisoned");
+    let abandoned_append = admission_received
+        && state
+            .data_entry(work.token)
+            .is_some_and(|entry| entry.abandoned && entry.kind == DataKind::BloblogAppend);
+    if let Some(failure) = failure
+        && !abandoned_append
+    {
+        record_failure(&mut state, failure);
+    }
+    if result.is_ok()
+        && !work.call.operation.is_mutation()
+        && matches!((revision, state.revision), (Some((epoch, _)), Some((applied_epoch, _))) if epoch != applied_epoch)
+    {
+        result = Err(HostError::Internal);
+        record_failure(&mut state, Failure::Exchange);
+    }
+    if (failure.is_none() || abandoned_append) && !frozen && !work.call.operation.network() {
+        state.acknowledged.insert(work.operation);
+        while let Some(next) = state.frontier.checked_add(1) {
+            if !state.acknowledged.remove(&next) {
+                break;
+            }
+            state.frontier = next;
+        }
+    }
+    if let Some(entry) = state.data_entry_mut(work.token) {
+        entry.append_socket = None;
+        let result = result.and_then(|result| {
+            if result.retained_bytes().is_none_or(|bytes| bytes > entry.result_limit) {
+                Err(HostError::LimitExceeded)
+            } else {
+                Ok(Arc::new(result))
+            }
+        });
+        if entry.abandoned {
+            remove(&mut state, work.token);
+        } else {
+            entry.revision = revision;
+            entry.result = Some(result);
+        }
+    }
+    drop(state);
+    (shared.wake)();
+}
+
+fn exchange(
+    profile: &std::path::Path,
+    context: Context,
+    work: &Work,
+    admitted: impl FnOnce(&std::os::unix::net::UnixStream),
+) -> Exchange {
     let request = Request::Syscall {
         context: context.into(),
         operation: work.operation,
         mutation: work.mutation,
         call: Box::new(work.call.as_ref().clone()),
     };
-    let response = ipc::call_archive(profile, &request).and_then(|response| response.into_owned());
+    let response =
+        std::os::unix::net::UnixStream::connect(profile.join(crate::paths::ENGINE_SOCKET))
+            .map_err(Into::into)
+            .and_then(|mut stream| ipc::call_stream_admitted(&mut stream, &request, admitted))
+            .and_then(|response| response.into_owned());
     let Ok(Reply::Syscall(outcome)) = response else {
         return Exchange {
             result: Err(HostError::Unavailable),

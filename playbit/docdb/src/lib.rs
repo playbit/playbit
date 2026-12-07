@@ -8,8 +8,16 @@ use std::io::Write;
 use std::mem;
 
 mod blob;
+mod history_import;
 mod integer;
+mod pieces;
+use pieces::Pieces;
 mod tests;
+mod visibility;
+use std::sync::OnceLock;
+use visibility::Visibility;
+
+pub use history_import::HistoryImport;
 
 #[cfg(test)]
 mod types;
@@ -37,12 +45,15 @@ pub struct Range {
 }
 
 struct Object {
-    data: Vec<u8>,
+    data: Vec<u8>, // Application-visible bytes. Sequence anchors use physical offsets.
 
     // Any portion of the object data not covered by a Range for a given range_key
     // by default has all zeroes for its range_data in that portion, for that range_key.
     ranges: Vec<Range>,
 
+    hidden: Visibility,
+    pieces: Pieces,
+    visible_ranges: OnceLock<Vec<Range>>,
     applied_actions: u32,
 }
 
@@ -54,12 +65,14 @@ pub enum ModKind {
     Set = 3,
     ReplaceAll = 4,
     Range = 5,
+    Hide = 6,
+    Show = 7,
 }
 
 #[derive(Copy, Clone)]
 pub struct Modification {
-    pub key_len: u32,
-    pub offset: u32, // For ReplaceAll, stores the len pushed to undo_data
+    pub key_len: u32, // On the wire, zero reuses the preceding style entry.
+    pub offset: u32,  // For ReplaceAll, stores the len pushed to undo_data
     pub count: u32,
     pub range_key: u16,
     pub kind: ModKind,
@@ -72,12 +85,44 @@ pub struct ModGroup {
     modifications: Vec<Modification>,
     data: Vec<u8>,
     has_bytes: bool,
+    // Only edits whose application-visible coordinates or payload differ.
+    view: Vec<(usize, VisibleEdit)>,
     local: Option<usize>, // Index into undo_data. Not saved.
 }
 
+#[derive(Clone)]
+struct VisibleEdit {
+    modification: Modification,
+    bytes: Option<Vec<u8>>,
+}
+
+// A split style still has one packed key and one 16-byte payload across every
+// rebase of its transaction. A zero key length continues that packed entry.
+#[derive(Default)]
+struct PackedCursor {
+    key_start: usize,
+    payload: usize,
+    next: usize,
+}
+
+impl PackedCursor {
+    fn advance(&mut self, m: Modification, has_bytes: bool) {
+        if m.key_len != 0 {
+            self.key_start = self.next;
+            self.payload = self.next + m.key_len as usize;
+            self.next = self.payload + if has_bytes { m.has_bytes() } else { 0 };
+        }
+    }
+
+    fn key<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        &data[self.key_start..self.payload]
+    }
+}
+
 pub struct ModGroupIterator<'a> {
+    view: &'a [(usize, VisibleEdit)],
     m: &'a ModGroup,
-    offset: usize,
+    cursor: PackedCursor,
     index: usize,
 }
 
@@ -89,6 +134,7 @@ pub struct Doc {
     empty_ranges: Vec<Range>,
     transaction: ModGroup,
     undo_data: Vec<u8>,
+    inverse: HashMap<usize, usize>, // Local history index -> its undo transaction.
     history: Vec<ModGroup>,
 }
 
@@ -108,16 +154,25 @@ impl<'a> Iterator for ModGroupIterator<'a> {
         } else {
             let m = self.m.modifications[self.index];
             self.index += 1;
-            let key = &self.m.data[self.offset..self.offset + m.key_len as usize];
-            self.offset += m.key_len as usize;
-
-            let s = m.has_bytes();
-            let bytes = &self.m.data[self.offset..self.offset + s];
-            self.offset += s;
+            self.cursor.advance(m, self.m.has_bytes);
+            let key = self.cursor.key(&self.m.data);
+            let size = if self.m.has_bytes { m.has_bytes() } else { 0 };
+            let bytes = &self.m.data[self.cursor.payload..self.cursor.payload + size];
+            let edit = if let Some(((index, edit), rest)) = self.view.split_first()
+                && *index == self.index - 1
+            {
+                self.view = rest;
+                Some(edit)
+            } else {
+                None
+            };
             Some(ModIterated {
-                modification: m,
+                modification: Modification {
+                    key_len: key.len() as u32,
+                    ..edit.map_or(m, |edit| edit.modification)
+                },
                 object_key: key,
-                bytes,
+                bytes: edit.and_then(|edit| edit.bytes.as_deref()).unwrap_or(bytes),
                 local: self.m.local.is_some(),
             })
         }
@@ -301,7 +356,9 @@ impl Modification {
         let count = read_u32(read)?;
         let range_key = read_u16(read)?;
         let kind = read_u16(read)?;
-        if offset.checked_add(count).is_none() || key_len == 0 {
+        if offset.checked_add(count).is_none()
+            || (count == 0 && (kind == ModKind::Hide as u16 || kind == ModKind::Show as u16))
+        {
             return Err(Error::other("Invalid data"));
         }
         Ok(Modification {
@@ -320,12 +377,40 @@ impl Modification {
                     ModKind::ReplaceAll
                 } else if kind == ModKind::Range as u16 {
                     ModKind::Range
+                } else if kind == ModKind::Hide as u16 {
+                    ModKind::Hide
+                } else if kind == ModKind::Show as u16 {
+                    ModKind::Show
                 } else {
                     /* fallback */
                     ModKind::Nop
                 }
             },
         })
+    }
+
+    fn action_mask(self) -> u32 {
+        match self.kind {
+            ModKind::Hide | ModKind::Show | ModKind::Insert | ModKind::Range | ModKind::Remove => 1,
+            ModKind::ReplaceAll => 2,
+            ModKind::Set => 4,
+            ModKind::Nop => 0,
+        }
+    }
+
+    fn fits_object(self, len: usize, actions: u32, limit: u32) -> bool {
+        let mask = self.action_mask();
+        if mask != 0 && actions & !mask != 0 {
+            return false;
+        }
+        match self.kind {
+            ModKind::Insert => {
+                self.offset as usize <= len && self.count <= limit.saturating_sub(len as u32)
+            }
+            ModKind::Remove | ModKind::Range => self.end() as usize <= len,
+            ModKind::Hide | ModKind::Show => self.count > 0 && self.end() as usize <= len,
+            _ => true,
+        }
     }
 
     fn has_bytes(&self) -> usize {
@@ -335,7 +420,7 @@ impl Modification {
             ModKind::ReplaceAll => self.count as usize,
             ModKind::Nop => self.count as usize,
             ModKind::Range => RANGE_DATA_LEN,
-            ModKind::Remove => 0,
+            ModKind::Remove | ModKind::Hide | ModKind::Show => 0,
         }
     }
 }
@@ -348,6 +433,29 @@ enum WithBytes {
 }
 
 impl ModGroup {
+    // Splitting an applied range changes its span records, never the number
+    // or order of entries in the transaction's separately stored payload.
+    fn packed_entries(&self) -> impl Iterator<Item = &Modification> {
+        self.modifications.iter().filter(|m| m.key_len != 0)
+    }
+
+    fn edits_with_offsets(&self) -> impl Iterator<Item = (usize, ModIterated<'_>)> {
+        let mut iter = self.iter(false);
+        std::iter::from_fn(move || {
+            let item = iter.next()?;
+            Some((iter.cursor.payload, item))
+        })
+    }
+
+    fn iter(&self, visible: bool) -> ModGroupIterator<'_> {
+        ModGroupIterator {
+            m: self,
+            view: if visible { &self.view } else { &[] },
+            cursor: PackedCursor::default(),
+            index: 0,
+        }
+    }
+
     fn new_transaction(undo_data_len: usize) -> ModGroup {
         ModGroup {
             z_base: UUID::zero(),
@@ -355,6 +463,7 @@ impl ModGroup {
             modifications: Vec::new(),
             data: Vec::new(),
             has_bytes: true,
+            view: Vec::new(),
             local: Some(undo_data_len),
         }
     }
@@ -366,7 +475,7 @@ impl ModGroup {
         let mut offset1 = 0;
         let mut offset2 = 0;
 
-        for modification in &self.modifications {
+        for modification in self.packed_entries() {
             let key = &self.data[offset1..offset1 + modification.key_len as usize];
             data.extend_from_slice(key);
             offset1 += modification.key_len as usize;
@@ -383,6 +492,7 @@ impl ModGroup {
             modifications: self.modifications.clone(),
             data,
             has_bytes: true,
+            view: Vec::new(),
             local: None,
         }
     }
@@ -392,7 +502,7 @@ impl ModGroup {
             let mut data = Vec::new();
             let mut offset = 0;
 
-            for modification in &self.modifications {
+            for modification in self.packed_entries() {
                 let key = &self.data[offset..offset + modification.key_len as usize];
                 data.extend_from_slice(key);
                 offset += modification.key_len as usize;
@@ -405,6 +515,7 @@ impl ModGroup {
                 modifications: self.modifications.clone(),
                 data,
                 has_bytes: false,
+                view: Vec::new(),
                 local: None,
             }
         } else {
@@ -416,26 +527,41 @@ impl ModGroup {
         let z_base = UUID::deserialize(read)?;
         let abstract_id = UUID::deserialize(read)?;
         let data_len = read_u32(read)?;
-        let mut data = vec![0u8; data_len as usize];
-        read.read_exact(&mut data)?;
+        let mut data = Vec::new();
+        if read.take(u64::from(data_len)).read_to_end(&mut data)? != data_len as usize {
+            return Err(Error::other("Truncated transaction data"));
+        }
         let has_bytes = read_u32(read)? == 1;
         let modifications_len = read_u32(read)?;
-        let mut modifications = Vec::with_capacity(modifications_len as usize);
+        let mut modifications = Vec::new();
 
         if modifications_len == 0 {
             return Err(Error::other("Invalid data"));
         }
 
         let mut needed_data = 0;
+        let mut style_key = None;
 
         for _i in 0..modifications_len {
             match Modification::deserialize(read) {
                 Ok(modification) => {
-                    if has_bytes {
-                        needed_data += modification.has_bytes();
+                    if modification.key_len == 0 {
+                        if style_key != Some(modification.range_key)
+                            || !(modification.kind == ModKind::Range && modification.count != 0
+                                || modification.kind == ModKind::Nop && modification.count == 0)
+                        {
+                            return Err(Error::other("Invalid style continuation"));
+                        }
+                    } else {
+                        style_key = (modification.kind == ModKind::Range
+                            || (modification.kind == ModKind::Nop
+                                && modification.has_bytes() == RANGE_DATA_LEN))
+                            .then_some(modification.range_key);
+                        needed_data += modification.key_len as usize;
+                        if has_bytes {
+                            needed_data += modification.has_bytes();
+                        }
                     }
-
-                    needed_data += modification.key_len as usize;
 
                     modifications.push(modification);
                 }
@@ -450,7 +576,65 @@ impl ModGroup {
             return Err(Error::other("Invalid data"));
         }
 
-        Ok(ModGroup { z_base, abstract_id, modifications, data, has_bytes, local: None })
+        Ok(ModGroup {
+            z_base,
+            abstract_id,
+            modifications,
+            data,
+            has_bytes,
+            view: Vec::new(),
+            local: None,
+        })
+    }
+
+    // Snapshots retain the visible offsets at the time of each edit. A Show
+    // has no wire payload but its visible Insert carries the restored bytes.
+    fn serialize_view(&self, write: &mut impl Write) -> Result<()> {
+        write.write_all(&(self.view.len() as u32).to_le_bytes())?;
+        for (index, edit) in &self.view {
+            write.write_all(&(*index as u32).to_le_bytes())?;
+            Modification { key_len: self.modifications[*index].key_len, ..edit.modification }
+                .serialize(write)?;
+            if let Some(bytes) = &edit.bytes {
+                write.write_all(bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn deserialize_view(&mut self, read: &mut impl Read) -> Result<()> {
+        let count = read_u32(read)? as usize;
+        if count > self.modifications.len() {
+            return Err(Error::other("Invalid snapshot edit count"));
+        }
+        for _ in 0..count {
+            let index = read_u32(read)? as usize;
+            let Some(raw) = self.modifications.get(index) else {
+                return Err(Error::other("Invalid snapshot edit index"));
+            };
+            let modification = Modification::deserialize(read)?;
+            let restored = raw.kind == ModKind::Show && modification.kind == ModKind::Insert;
+            if modification.key_len != raw.key_len
+                || modification.range_key != raw.range_key
+                || modification.count > raw.count
+                || self.view.last().is_some_and(|(last, _)| *last >= index)
+                || !(modification.kind == raw.kind
+                    || modification.kind == ModKind::Nop
+                    || (raw.kind == ModKind::Hide && modification.kind == ModKind::Remove)
+                    || restored)
+            {
+                return Err(Error::other("Invalid snapshot visible edit"));
+            }
+            let bytes = if restored {
+                let mut bytes = vec![0; modification.count as usize];
+                read.read_exact(&mut bytes)?;
+                Some(bytes)
+            } else {
+                None
+            };
+            self.view.push((index, VisibleEdit { modification, bytes }));
+        }
+        Ok(())
     }
 
     fn serialize(&self, write: &mut impl Write, with_bytes: WithBytes) -> Result<()> {
@@ -459,7 +643,7 @@ impl ModGroup {
             let mut data = Vec::new();
             let mut offset = 0;
 
-            for modification in &self.modifications {
+            for modification in self.packed_entries() {
                 offset += modification.key_len as usize;
 
                 let s = modification.has_bytes();
@@ -479,7 +663,7 @@ impl ModGroup {
                 let mut data = Vec::new();
                 let mut offset = 0;
 
-                for modification in &self.modifications {
+                for modification in self.packed_entries() {
                     let key = &self.data[offset..offset + modification.key_len as usize];
                     data.extend_from_slice(key);
                     offset += modification.key_len as usize;
@@ -513,7 +697,18 @@ impl ModGroup {
 
 impl Object {
     fn new() -> Object {
-        Object { data: Vec::new(), ranges: Vec::new(), applied_actions: 0 }
+        Object {
+            data: Vec::new(),
+            ranges: Vec::new(),
+            hidden: Visibility::default(),
+            pieces: Pieces::default(),
+            visible_ranges: OnceLock::new(),
+            applied_actions: 0,
+        }
+    }
+
+    fn physical_len(&self) -> usize {
+        if self.applied_actions <= 1 { self.pieces.len() as usize } else { self.data.len() }
     }
 
     fn range_array_merge(&mut self, m: Modification, data: [u8; 16]) {
@@ -564,8 +759,25 @@ impl Object {
     }
 }
 
-fn rebase<'a>(mut xg: &'a mut ModGroup, mut yg: &'a mut ModGroup) {
-    assert_ne!(xg.abstract_id, yg.abstract_id);
+fn rebase_visibility(span: &mut Modification, insert: Modification, max_end: u32) -> Result<()> {
+    let mut end = span.end();
+    if insert.offset < end && end.checked_add(insert.count).is_none_or(|n| n > max_end) {
+        return Err(Error::other("Rebased hide exceeds the size limit"));
+    }
+    visibility::after_insert(&mut span.offset, &mut end, insert.offset, insert.count);
+    span.count = end - span.offset;
+    Ok(())
+}
+
+fn rebase<'a>(
+    mut xg: &'a mut ModGroup,
+    mut yg: &'a mut ModGroup,
+    max_end: u32,
+    mut budget: Option<&mut usize>,
+) -> Result<()> {
+    if xg.abstract_id == yg.abstract_id {
+        return Err(Error::other("Conflicting transaction identities"));
+    }
 
     if xg.abstract_id.p0 > yg.abstract_id.p0
         || (xg.abstract_id.p0 == yg.abstract_id.p0 && xg.abstract_id.p1 > yg.abstract_id.p1)
@@ -573,146 +785,210 @@ fn rebase<'a>(mut xg: &'a mut ModGroup, mut yg: &'a mut ModGroup) {
         mem::swap(&mut xg, &mut yg);
     }
 
-    let mut x_offset = 0;
-
-    for x in &mut xg.modifications {
-        let x_key = &xg.data[x_offset..x_offset + x.key_len as usize];
-        x_offset += x.key_len as usize;
-        if xg.has_bytes {
-            x_offset += x.has_bytes();
-        }
-
-        let mut y_offset = 0;
-
+    let mut x_cursor = PackedCursor::default();
+    let mut splits = Vec::new();
+    for (index, x) in xg.modifications.iter_mut().enumerate() {
+        x_cursor.advance(*x, xg.has_bytes);
+        let mut y_cursor = PackedCursor::default();
+        let mut extra = Vec::new();
         for y in &mut yg.modifications {
-            let y_key = &yg.data[y_offset..y_offset + y.key_len as usize];
-            y_offset += y.key_len as usize;
-            if yg.has_bytes {
-                y_offset += y.has_bytes();
+            y_cursor.advance(*y, yg.has_bytes);
+            if x_cursor.key(&xg.data) != y_cursor.key(&yg.data) {
+                continue;
             }
-
-            if x_key != y_key {
-                // Different objects.
-            } else {
-                match (x.kind, y.kind) {
-                    (ModKind::Remove, ModKind::Insert) => {
-                        if x.end() <= y.offset {
-                            y.offset -= x.count;
-                        } else if x.offset < y.offset {
-                            x.count += y.count;
-                            y.kind = ModKind::Nop;
-                        } else {
-                            x.offset += y.count;
-                        }
-                    }
-
-                    (ModKind::Insert, ModKind::Remove) => {
-                        if y.end() <= x.offset {
-                            x.offset -= y.count;
-                        } else if y.offset < x.offset {
-                            y.count += x.count;
-                            x.kind = ModKind::Nop;
-                        } else {
-                            y.offset += x.count;
-                        }
-                    }
-
-                    (ModKind::Remove, ModKind::Remove) => {
-                        if y.offset >= x.end() {
-                            y.offset -= x.count;
-                        } else if x.offset >= y.end() {
-                            x.offset -= y.count;
-                        } else if y.offset >= x.offset && y.end() <= x.end() {
-                            x.count -= y.count;
-                            y.count = 0;
-                            y.kind = ModKind::Nop;
-                        } else if x.offset >= y.offset && x.end() <= y.end() {
-                            y.count -= x.count;
-                            x.count = 0;
-                            x.kind = ModKind::Nop;
-                        } else if x.offset >= y.offset {
-                            let d = y.end() - x.offset;
-                            y.count -= d;
-                            x.count -= d;
-                            x.offset = y.offset;
-                        } else {
-                            let d = x.end() - y.offset;
-                            x.count -= d;
-                            y.count -= d;
-                            y.offset = x.offset;
-                        }
-                    }
-
-                    (ModKind::Insert, ModKind::Insert) => {
-                        // Asymmetric if x.offset==y.offset.
-                        if x.offset < y.offset {
-                            y.offset += x.count;
-                        } else {
-                            x.offset += y.count;
-                        }
-                    }
-
-                    (ModKind::Range, ModKind::Range) => {
-                        if x.range_key != y.range_key || x.offset >= y.end() || y.offset >= x.end()
-                        {
-                        } else if x.offset >= y.offset && x.end() <= y.end() {
-                            x.kind = ModKind::Nop;
-                        } else if y.offset >= x.offset && y.end() <= x.end() {
-                            y.kind = ModKind::Nop;
-                        } else if y.offset >= x.offset {
-                            x.count -= x.end() - y.offset;
-                        } else {
-                            y.count -= y.end() - x.offset;
-                        }
-                    }
-
-                    (ModKind::Range, ModKind::Insert) => {
-                        fix_against_insert(&mut x.offset, &mut x.count, *y);
-                    }
-                    (ModKind::Insert, ModKind::Range) => {
-                        fix_against_insert(&mut y.offset, &mut y.count, *x);
-                    }
-                    (ModKind::Range, ModKind::Remove) => {
-                        if !fix_against_remove(&mut x.offset, &mut x.count, *y) {
-                            x.kind = ModKind::Nop;
-                        }
-                    }
-                    (ModKind::Remove, ModKind::Range) => {
-                        if !fix_against_remove(&mut y.offset, &mut y.count, *x) {
-                            y.kind = ModKind::Nop;
-                        }
-                    }
-
-                    (ModKind::Set, ModKind::Set) => {
-                        if x.offset == y.offset {
-                            assert_eq!(x.count, y.count);
-                            // Asymmetric.
-                            x.kind = ModKind::Nop;
-                        } else {
-                            assert!(x.offset + x.count < y.offset || y.offset + y.count < x.offset);
-                        }
-                    }
-
-                    (ModKind::ReplaceAll, ModKind::ReplaceAll) => {
-                        // Asymmetric.
-                        x.kind = ModKind::Nop;
-                    }
-
-                    // Trivial case
-                    (ModKind::Nop, _) => {}
-                    (_, ModKind::Nop) => {}
-
-                    // Disallowed mixing of actions on a single object.
-                    _ => {
-                        panic!();
-                    }
+            // Only the lower-ID group's style can split. Its fragments do not
+            // change y's coordinates, and cross only the remaining edits in y.
+            if let Some(budget) = budget.as_deref_mut() {
+                history_import::charge(budget, extra.len() * size_of::<Modification>())?;
+            }
+            let old_len = extra.len();
+            if let Some(right) = rebase_pair(x, y, max_end)? {
+                extra.push(right);
+            }
+            for i in 0..old_len {
+                if let Some(right) = rebase_pair(&mut extra[i], y, max_end)? {
+                    extra.push(right);
                 }
+            }
+        }
+        extra.retain(|m| m.kind == ModKind::Range);
+        if !extra.is_empty() {
+            extra.sort_unstable_by_key(|m| m.offset);
+            splits.push((index, extra));
+        }
+    }
+    if !splits.is_empty() {
+        let mut splits = splits.into_iter().peekable();
+        let original = mem::take(&mut xg.modifications);
+        xg.modifications.reserve(original.len());
+        for (i, m) in original.into_iter().enumerate() {
+            xg.modifications.push(m);
+            if let Some((_, fragments)) = splits.next_if(|(index, _)| *index == i) {
+                xg.modifications.extend(fragments);
             }
         }
     }
 
     xg.z_base = xg.z_base.mix(yg.abstract_id);
     yg.z_base = yg.z_base.mix(xg.abstract_id);
+    Ok(())
+}
+
+// x belongs to the lower-ID transaction. On overlap y wins byte by byte.
+fn rebase_pair(
+    x: &mut Modification,
+    y: &mut Modification,
+    max_end: u32,
+) -> Result<Option<Modification>> {
+    let mut suffix = None;
+    let (old_x, old_y) = (*x, *y);
+    match (x.kind, y.kind) {
+        (ModKind::Hide | ModKind::Show, ModKind::Insert) => {
+            rebase_visibility(x, *y, max_end)?;
+        }
+        (ModKind::Insert, ModKind::Hide | ModKind::Show) => {
+            rebase_visibility(y, *x, max_end)?;
+        }
+        (ModKind::Hide | ModKind::Show, ModKind::Hide | ModKind::Show | ModKind::Range)
+        | (ModKind::Range, ModKind::Hide | ModKind::Show) => {}
+        (ModKind::Remove, ModKind::Hide | ModKind::Show)
+        | (ModKind::Hide | ModKind::Show, ModKind::Remove) => {
+            return Err(Error::other("Cannot rebase legacy removal against visibility edits"));
+        }
+        (ModKind::Remove, ModKind::Insert) => {
+            if x.end() <= y.offset {
+                y.offset -= x.count;
+            } else if x.offset < y.offset {
+                x.count += y.count;
+                y.kind = ModKind::Nop;
+            } else {
+                x.offset += y.count;
+            }
+        }
+
+        (ModKind::Insert, ModKind::Remove) => {
+            if y.end() <= x.offset {
+                x.offset -= y.count;
+            } else if y.offset < x.offset {
+                y.count += x.count;
+                x.kind = ModKind::Nop;
+            } else {
+                y.offset += x.count;
+            }
+        }
+
+        (ModKind::Remove, ModKind::Remove) => {
+            if y.offset >= x.end() {
+                y.offset -= x.count;
+            } else if x.offset >= y.end() {
+                x.offset -= y.count;
+            } else if y.offset >= x.offset && y.end() <= x.end() {
+                x.count -= y.count;
+                y.count = 0;
+                y.kind = ModKind::Nop;
+            } else if x.offset >= y.offset && x.end() <= y.end() {
+                y.count -= x.count;
+                x.count = 0;
+                x.kind = ModKind::Nop;
+            } else if x.offset >= y.offset {
+                let d = y.end() - x.offset;
+                y.count -= d;
+                x.count -= d;
+                x.offset = y.offset;
+            } else {
+                let d = x.end() - y.offset;
+                x.count -= d;
+                y.count -= d;
+                y.offset = x.offset;
+            }
+        }
+
+        (ModKind::Insert, ModKind::Insert) => {
+            // Asymmetric if x.offset==y.offset.
+            if x.offset < y.offset {
+                y.offset += x.count;
+            } else {
+                x.offset += y.count;
+            }
+        }
+
+        (ModKind::Range, ModKind::Range) => {
+            let from = x.offset.max(y.offset);
+            let to = x.end().min(y.end());
+            if x.range_key == y.range_key && from < to {
+                if x.offset < from {
+                    if to < x.end() {
+                        suffix = Some(Modification {
+                            key_len: 0,
+                            offset: to,
+                            count: x.end() - to,
+                            ..*x
+                        });
+                    }
+                    x.count = from - x.offset;
+                } else if to < x.end() {
+                    x.count = x.end() - to;
+                    x.offset = to;
+                } else {
+                    x.kind = ModKind::Nop;
+                }
+            }
+        }
+
+        (ModKind::Range, ModKind::Insert) => {
+            fix_against_insert(&mut x.offset, &mut x.count, *y);
+        }
+        (ModKind::Insert, ModKind::Range) => {
+            fix_against_insert(&mut y.offset, &mut y.count, *x);
+        }
+        (ModKind::Range, ModKind::Remove) => {
+            if !fix_against_remove(&mut x.offset, &mut x.count, *y) {
+                x.kind = ModKind::Nop;
+            }
+        }
+        (ModKind::Remove, ModKind::Range) => {
+            if !fix_against_remove(&mut y.offset, &mut y.count, *x) {
+                y.kind = ModKind::Nop;
+            }
+        }
+
+        (ModKind::Set, ModKind::Set) => {
+            if x.offset == y.offset {
+                if x.count != y.count {
+                    return Err(Error::other("Conflicting scalar widths"));
+                }
+                // Asymmetric.
+                x.kind = ModKind::Nop;
+            } else if x.end() > y.offset && y.end() > x.offset {
+                return Err(Error::other("Overlapping scalar fields"));
+            }
+        }
+
+        (ModKind::ReplaceAll, ModKind::ReplaceAll) => {
+            // Asymmetric.
+            x.kind = ModKind::Nop;
+        }
+
+        // Trivial case
+        (ModKind::Nop, _) => {}
+        (_, ModKind::Nop) => {}
+
+        // Disallowed mixing of actions on a single object.
+        _ => {
+            return Err(Error::other("Incompatible modifications on one object"));
+        }
+    }
+    // Rebasing may turn a change into a no-op, but its serialized
+    // payload still occupies the same bytes in the transaction.
+    for (new, old) in [(&mut *x, old_x), (&mut *y, old_y)] {
+        if new.kind == ModKind::Nop && old.kind != ModKind::Nop {
+            new.count = if old.key_len == 0 { 0 } else { old.has_bytes() as u32 };
+        }
+        if new.offset.checked_add(new.count).is_none_or(|end| end > max_end) {
+            return Err(Error::other("Rebased modification exceeds the size limit"));
+        }
+    }
+    Ok(suffix)
 }
 
 impl Doc {
@@ -726,6 +1002,7 @@ impl Doc {
             transaction: ModGroup::new_transaction(0),
             history: Vec::new(),
             undo_data: Vec::new(),
+            inverse: HashMap::new(),
         }
     }
 
@@ -734,28 +1011,53 @@ impl Doc {
     }
 
     fn resolve(&mut self, m: &mut ModGroup) -> bool {
+        self.resolve_history(m, None, false).expect("valid transaction")
+    }
+
+    fn resolve_history(
+        &mut self,
+        m: &mut ModGroup,
+        mut budget: Option<&mut usize>,
+        apply_remote: bool,
+    ) -> Result<bool> {
         if !self.can_reach_head_from(m.z_base) {
-            return false; // Missing the base state!
+            return Ok(false); // Missing the base state!
         }
 
+        // A later hop can fail. Publish the new routes together once they
+        // connect to a known state, including when another peer applied m first.
+        let mut routes = Vec::new();
         while m.z_base != self.z_head {
             let z_applied = m.z_base.mix(m.abstract_id);
 
             // Return if we've already applied this ModGroup.
             if self.can_reach_head_from(z_applied) {
-                return false; // TODO Is it possible to reach this after the first iteration? Add a unit test if so.
+                break;
             }
 
-            let mut d2 = self.down[&m.z_base].clone();
-            rebase(&mut d2, m);
-            self.down.insert(d2.z_base, d2); // This state cannot have more mods than the head, but on the last iteration they'll equal in number.
+            let route = &self.down[&m.z_base];
+            if let Some(budget) = budget.as_deref_mut() {
+                history_import::charge_rebase(budget, route, m)?;
+            }
+            let mut d2 = route.clone();
+            let max_end = if budget.is_some() { history_import::OBJECT_BYTES } else { u32::MAX };
+            rebase(&mut d2, m, max_end, budget.as_deref_mut())?;
+            routes.push(d2);
         }
 
         let z_applied = m.z_base.mix(m.abstract_id);
-        assert!(!self.can_reach_head_from(z_applied)); // Since nothing in self.down has more mods than the head.
+        let known =
+            self.can_reach_head_from(z_applied) || routes.iter().any(|r| r.z_base == z_applied);
+        if apply_remote && !known {
+            self.apply_group(m)?;
+        }
+        self.down.extend(routes.into_iter().map(|route| (route.z_base, route)));
+        if known {
+            return Ok(false);
+        }
         self.down.insert(m.z_base, m.clone_removing_bytes());
         self.z_head = z_applied; // Now the head has strictly more mods than everything in self.down.
-        true
+        Ok(true)
     }
 
     pub fn commit_transaction(&mut self, rng: &mut impl RNG) {
@@ -773,8 +1075,7 @@ impl Doc {
     pub fn serialize_all(&mut self, write: &mut impl Write, rng: &mut impl RNG) -> Result<()> {
         self.commit_transaction(rng);
 
-        let magic = 0xef7c2ea3u32;
-        write.write_all(&magic.to_le_bytes())?;
+        write.write_all(&0xef7c2ea5u32.to_le_bytes())?;
 
         write.write_all(&(self.objects.len() as u32).to_le_bytes())?;
 
@@ -793,6 +1094,10 @@ impl Doc {
                 write.write_all(&(range.key).to_le_bytes())?;
                 write.write_all(&range.data)?;
             }
+            write.write_all(&object.applied_actions.to_le_bytes())?;
+            write.write_all(&(object.physical_len() as u32).to_le_bytes())?;
+            object.hidden.serialize(write)?;
+            object.pieces.serialize(write)?;
         }
 
         write.write_all(&(self.down.len() as u32).to_le_bytes())?;
@@ -808,6 +1113,7 @@ impl Doc {
 
         for m in &self.history {
             m.serialize(write, WithBytes::AsIs)?;
+            m.serialize_view(write)?;
         }
 
         Ok(())
@@ -821,13 +1127,15 @@ impl Doc {
         }
     }
 
+    /// Changes as applied to the visible document, in visible byte coordinates.
+    /// History packets retain the physical Hide/Show operations used for merging.
     pub fn read_mod_group(
         &mut self,
         history_index: usize,
         rng: &mut impl RNG,
     ) -> ModGroupIterator<'_> {
         self.commit_transaction(rng);
-        ModGroupIterator { m: &self.history[history_index], offset: 0, index: 0 }
+        self.history[history_index].iter(true)
     }
 
     pub fn serialize_history2(
@@ -875,7 +1183,10 @@ impl Doc {
 
         match magic {
             /* from serialize_all */
-            0xef7c2ea3u32 => {
+            0xef7c2ea3..=0xef7c2ea5 => {
+                let compact = magic == 0xef7c2ea5;
+                let legacy = magic == 0xef7c2ea3;
+                let mut snapshot = Self::new();
                 let object_count = read_u32(read)?;
 
                 for _i in 0..object_count {
@@ -900,7 +1211,27 @@ impl Doc {
                             data: range_data,
                         });
                     }
-                    self.objects.insert(key, Object { data, ranges, applied_actions: 0 });
+                    let mut object = Object { data, ranges, ..Object::new() };
+                    if !legacy {
+                        object.applied_actions = read_u32(read)?;
+                        let physical = if compact { read_u32(read)? } else { data_len };
+                        object.hidden = Visibility::deserialize(read, physical)?;
+                        if !matches!(object.applied_actions, 0 | 1 | 2 | 4)
+                            || (!object.hidden.is_empty() && object.applied_actions != 1)
+                        {
+                            return Err(Error::other("Invalid snapshot object actions"));
+                        }
+                        if compact {
+                            object.pieces = Pieces::deserialize(read, &object.hidden, physical)?;
+                            let expected = if object.applied_actions <= 1 { physical } else { 0 };
+                            if object.hidden.visible(physical) != data_len
+                                || object.pieces.len() != expected
+                            {
+                                return Err(Error::other("Invalid snapshot sequence length"));
+                            }
+                        }
+                    }
+                    snapshot.objects.insert(key, object);
                 }
 
                 let down_count = read_u32(read)?;
@@ -908,7 +1239,7 @@ impl Doc {
                 for _i in 0..down_count {
                     match ModGroup::deserialize(read) {
                         Ok(m) => {
-                            self.down.insert(m.z_base, m);
+                            snapshot.down.insert(m.z_base, m);
                         }
                         Err(e) => {
                             return Err(e);
@@ -916,14 +1247,17 @@ impl Doc {
                     }
                 }
 
-                self.z_head = UUID::deserialize(read)?;
+                snapshot.z_head = UUID::deserialize(read)?;
 
                 let history_count = read_u32(read)?;
 
                 for _i in 0..history_count {
                     match ModGroup::deserialize(read) {
-                        Ok(m) => {
-                            self.history.push(m);
+                        Ok(mut m) => {
+                            if !legacy {
+                                m.deserialize_view(read)?;
+                            }
+                            snapshot.history.push(m);
                         }
                         Err(e) => {
                             return Err(e);
@@ -931,6 +1265,36 @@ impl Doc {
                     }
                 }
 
+                if compact {
+                    let inserts: Vec<_> = snapshot
+                        .history
+                        .iter()
+                        .map(|group| {
+                            if !group.has_bytes {
+                                return Vec::new();
+                            }
+                            group
+                                .edits_with_offsets()
+                                .filter_map(|(offset, item)| {
+                                    (item.modification.kind == ModKind::Insert).then_some((
+                                        offset,
+                                        offset + item.bytes.len(),
+                                        item.object_key,
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    for (key, object) in &mut snapshot.objects {
+                        object.pieces.validate_sources(key, &inserts, self.history.len())?;
+                    }
+                } else {
+                    snapshot.index_legacy_sequences(self.history.len());
+                }
+                self.objects.extend(snapshot.objects);
+                self.down.extend(snapshot.down);
+                self.z_head = snapshot.z_head;
+                self.history.extend(snapshot.history);
                 Ok(())
             }
 
@@ -941,20 +1305,7 @@ impl Doc {
                 for _i in 0..count {
                     match ModGroup::deserialize(read) {
                         Ok(mut m) => {
-                            if self.resolve(&mut m) {
-                                let mut offset = 0;
-
-                                for modification in &m.modifications {
-                                    let key =
-                                        &m.data[offset..offset + modification.key_len as usize];
-                                    offset += modification.key_len as usize;
-
-                                    let s = modification.has_bytes();
-                                    let bytes = &m.data[offset..offset + s];
-                                    offset += s;
-                                    self.apply(*modification, key, bytes);
-                                }
-
+                            if self.resolve_history(&mut m, None, true)? {
                                 self.history.push(m);
                             }
                         }
@@ -971,6 +1322,45 @@ impl Doc {
                 // Invalid data.
                 Err(Error::other("Invalid data"))
             }
+        }
+    }
+
+    // Older snapshots contain physical bytes but no insertion-source index.
+    // Account for any baseline bytes that predate the available history, then
+    // replay sequence lengths to locate surviving portions of each insertion.
+    fn index_legacy_sequences(&mut self, base: usize) {
+        let mut edits: HashMap<&[u8], Vec<_>> = HashMap::new();
+        for (group_index, group) in self.history.iter().enumerate() {
+            if group.has_bytes {
+                for (offset, item) in group.edits_with_offsets() {
+                    if matches!(item.modification.kind, ModKind::Insert | ModKind::Remove) {
+                        edits.entry(item.object_key).or_default().push((
+                            group_index,
+                            offset,
+                            item.modification,
+                        ));
+                    }
+                }
+            }
+        }
+        for (key, object) in &mut self.objects {
+            if object.applied_actions > 1 {
+                continue;
+            }
+            let physical = object.data.len() as u32;
+            let edits = edits.get(key.as_slice()).map_or(&[][..], Vec::as_slice);
+            let mut pieces = Pieces::from_legacy(&object.data, edits, &self.history, base);
+            if !object.hidden.is_empty() {
+                for span in object.hidden.hidden_runs() {
+                    pieces.hide(span, &Visibility::default(), &object.data);
+                }
+                let mut data = Vec::with_capacity(object.hidden.visible(physical) as usize);
+                object.hidden.for_visible(0..physical, |r| {
+                    data.extend_from_slice(&object.data[r.start as usize..r.end as usize])
+                });
+                object.data = data;
+            }
+            object.pieces = pieces;
         }
     }
 
@@ -1002,29 +1392,17 @@ impl Doc {
             groups.push(group);
         }
 
-        while let Some(mut m) = groups.pop() {
+        while let Some(m) = groups.pop() {
             let Some(b) = blob::get(&format!("bytes-{}-{}", m.abstract_id.p0, m.abstract_id.p1))
             else {
                 return;
             };
 
-            if self.resolve(&mut m) {
-                let mut offset1 = 0;
-                let mut offset2 = 0;
-
-                for modification in &m.modifications {
-                    let key = &m.data[offset1..offset1 + modification.key_len as usize];
-                    offset1 += modification.key_len as usize;
-
-                    let s = modification.has_bytes();
-                    let bytes = &b[offset2..offset2 + s];
-                    offset2 += s;
-                    self.apply(*modification, key, bytes);
-                }
-
-                self.history.push(m.clone_merging_bytes(&b));
-            } else {
-                break;
+            let mut group = m.clone_merging_bytes(&b);
+            match self.resolve_history(&mut group, None, true) {
+                Ok(true) => self.history.push(group),
+                Ok(false) => break,
+                Err(_) => return,
             }
         }
 
@@ -1053,38 +1431,173 @@ impl Doc {
         }
     }
 
-    fn apply(&mut self, modification: Modification, object_key: &[u8], bytes: &[u8]) {
+    fn apply_group(&mut self, group: &mut ModGroup) -> Result<()> {
+        if !group.has_bytes {
+            return Err(Error::other("Missing transaction bytes"));
+        }
+        // Validate multi-edit packets against their successive object states
+        // before publishing any edits. Only Show needs to inspect prior hides.
+        let needs_hides = group.modifications.iter().any(|m| m.kind == ModKind::Show);
+        let mut shapes = HashMap::new();
+        for item in group.iter(false) {
+            let m = item.modification;
+            let (len, actions, hidden) = shapes.entry(item.object_key).or_insert_with(|| {
+                let obj = self.objects.get(item.object_key);
+                (
+                    obj.map_or(0, Object::physical_len),
+                    obj.map_or(0, |o| o.applied_actions),
+                    needs_hides.then(|| obj.map_or_else(Visibility::default, |o| o.hidden.clone())),
+                )
+            });
+            if !m.fits_object(*len, *actions, u32::MAX) {
+                return Err(Error::other("Invalid modification for the current object"));
+            }
+            *actions |= m.action_mask();
+            match m.kind {
+                ModKind::Insert => *len += m.count as usize,
+                ModKind::Remove => *len -= m.count as usize,
+                ModKind::ReplaceAll => *len = m.count as usize,
+                ModKind::Set => *len = (*len).max(m.end() as usize),
+                _ => {}
+            }
+            if let Some(hidden) = hidden {
+                match m.kind {
+                    ModKind::Insert => hidden.insert(m.offset, m.count),
+                    ModKind::Remove => hidden.legacy_remove(m),
+                    ModKind::Hide => hidden.hide(m.offset..m.end()),
+                    ModKind::Show => hidden.show(m.offset..m.end())?,
+                    _ => {}
+                }
+            }
+        }
+        let mut view = Vec::new();
+        for (i, (offset, item)) in group.edits_with_offsets().enumerate() {
+            if let Some(edit) = Self::apply(
+                &mut self.objects,
+                &self.history,
+                &group.data,
+                offset,
+                item.modification,
+                item.object_key,
+            )? {
+                view.push((i, edit));
+            }
+        }
+        group.view = view;
+        Ok(())
+    }
+
+    fn apply(
+        objects: &mut HashMap<Vec<u8>, Object>,
+        history: &[ModGroup],
+        current: &[u8],
+        payload: usize,
+        modification: Modification,
+        object_key: &[u8],
+    ) -> Result<Option<VisibleEdit>> {
+        let bytes = &current[payload..payload + modification.has_bytes()];
         assert_eq!(object_key.len(), modification.key_len as usize);
 
-        let object = match self.objects.get_mut(object_key) {
+        let object = match objects.get_mut(object_key) {
             None => {
-                self.objects.insert(object_key.to_vec(), Object::new());
-                self.objects.get_mut(object_key).unwrap()
+                objects.insert(object_key.to_vec(), Object::new());
+                objects.get_mut(object_key).unwrap()
             }
 
             Some(x) => x,
         };
 
-        // TODO Protection against broken clients: check range okay.
+        let mut visible = modification;
+        let mut view_bytes = None;
+        match modification.kind {
+            ModKind::Hide | ModKind::Show | ModKind::Insert | ModKind::Range => {
+                visible.offset = object.hidden.visible(modification.offset);
+            }
+            _ => {}
+        }
 
         match modification.kind {
             ModKind::Insert => {
                 assert_eq!(bytes.len(), modification.count as usize);
-                let mut tail = object.data.split_off(modification.offset as usize);
-                object.data.extend_from_slice(bytes);
-                object.data.append(&mut tail);
+                if object
+                    .physical_len()
+                    .checked_add(bytes.len())
+                    .is_none_or(|n| n > u32::MAX as usize)
+                {
+                    return Err(Error::other("Retained sequence exceeds the size limit"));
+                }
+                object.pieces.insert(
+                    modification.offset,
+                    modification.count,
+                    history.len(),
+                    payload,
+                );
+                object.hidden.insert(modification.offset, modification.count);
+                if object.hidden.visible(modification.end()) == visible.offset {
+                    visible.kind = ModKind::Nop;
+                } else {
+                    object.data.splice(
+                        visible.offset as usize..visible.offset as usize,
+                        bytes.iter().copied(),
+                    );
+                }
+                object.visible_ranges.take();
                 assert_eq!((object.applied_actions & !(1 << 0)), 0);
                 object.applied_actions |= 1 << 0;
                 for r in object.ranges.iter_mut() {
                     fix_against_insert(&mut r.offset, &mut r.count, modification)
                 }
             }
+            ModKind::Hide | ModKind::Show => {
+                let span = modification.offset..modification.end();
+                if span.is_empty()
+                    || span.end as usize > object.physical_len()
+                    || object.applied_actions & !1 != 0
+                {
+                    return Err(Error::other("Invalid visibility interval"));
+                }
+                if modification.kind == ModKind::Hide {
+                    visible.kind = ModKind::Remove;
+                    visible.count = object.hidden.visible(span.end) - visible.offset;
+                    object.pieces.hide(span.clone(), &object.hidden, &object.data);
+                    object.data.drain(visible.offset as usize..visible.end() as usize);
+                    // Release large deletions without reallocating on every keystroke.
+                    if object.data.capacity() > 4096
+                        && object.data.len() <= object.data.capacity() / 4
+                    {
+                        object.data.shrink_to_fit();
+                    }
+                    object.hidden.hide(span);
+                } else {
+                    object.hidden.show(span.clone())?;
+                    let mut bytes = Vec::with_capacity(
+                        (object.hidden.visible(span.end) - visible.offset) as usize,
+                    );
+                    object.hidden.for_visible(span, |run| {
+                        object.pieces.reveal(run, history, current, &mut bytes)
+                    });
+                    visible.kind = ModKind::Insert;
+                    visible.count = bytes.len() as u32;
+                    object.data.splice(
+                        visible.offset as usize..visible.offset as usize,
+                        bytes.iter().copied(),
+                    );
+                    view_bytes = Some(bytes);
+                }
+                if visible.count == 0 {
+                    visible.kind = ModKind::Nop;
+                }
+                object.visible_ranges.take();
+                object.applied_actions |= 1;
+            }
             ModKind::Remove => {
+                visible.offset = object.hidden.visible(modification.offset);
+                visible.count = object.hidden.visible(modification.end()) - visible.offset;
+                object.hidden.legacy_remove(modification);
+                object.pieces.remove(modification.offset..modification.end());
+                object.visible_ranges.take();
                 assert_eq!(bytes.len(), 0);
-                object.data.drain(
-                    modification.offset as usize
-                        ..(modification.offset + modification.count) as usize,
-                );
+                object.data.drain(visible.offset as usize..visible.end() as usize);
                 assert_eq!((object.applied_actions & !(1 << 0)), 0);
                 object.applied_actions |= 1 << 0;
                 object
@@ -1093,18 +1606,25 @@ impl Doc {
             }
             ModKind::Range => {
                 assert_eq!(bytes.len(), 16);
+                visible.count = object.hidden.visible(modification.end()) - visible.offset;
+                if visible.count == 0 {
+                    visible.kind = ModKind::Nop;
+                }
+                object.visible_ranges.take();
                 object.range_array_merge(modification, bytes.try_into().unwrap());
                 assert_eq!((object.applied_actions & !(1 << 0)), 0);
                 object.applied_actions |= 1 << 0;
             }
             ModKind::ReplaceAll => {
                 assert_eq!(bytes.len(), modification.count as usize);
+                object.pieces = Pieces::default();
                 object.data.clear();
                 object.data.extend_from_slice(bytes);
                 assert_eq!((object.applied_actions & !(1 << 1)), 0);
                 object.applied_actions |= 1 << 1;
             }
             ModKind::Set => {
+                object.pieces = Pieces::default();
                 let offset = modification.offset as usize;
                 assert_eq!(bytes.len(), modification.count as usize);
                 let end = offset + bytes.len();
@@ -1117,29 +1637,26 @@ impl Doc {
             }
             ModKind::Nop => {}
         }
+        Ok((visible.kind != modification.kind
+            || visible.offset != modification.offset
+            || visible.count != modification.count)
+            .then_some(VisibleEdit { modification: visible, bytes: view_bytes }))
     }
 
     fn push_undo_data(&mut self, modification: &mut Modification, object_key: &[u8]) {
         match modification.kind {
-            ModKind::Remove => {
-                if modification.count > 0 {
-                    self.undo_data.extend_from_slice(
-                        &self.objects.get(object_key).unwrap().data[modification.offset as usize
-                            ..(modification.offset + modification.count) as usize],
-                    );
-                }
-            }
+            ModKind::Remove => unreachable!("physical removals are only replayed from history"),
             ModKind::Set => {
-                if ((modification.offset + modification.count) as usize)
-                    < self.get_data(object_key).len()
+                let count = modification.count as usize;
+                let undo_end = self.undo_data.len() + count;
+                if let Some(previous) = self
+                    .objects
+                    .get(object_key)
+                    .and_then(|object| object.data.get(modification.offset as usize..))
                 {
-                    self.undo_data.extend_from_slice(
-                        &self.objects.get(object_key).unwrap().data[modification.offset as usize
-                            ..(modification.offset + modification.count) as usize],
-                    );
-                } else {
-                    self.undo_data.resize(self.undo_data.len() + modification.count as usize, 0u8);
+                    self.undo_data.extend_from_slice(&previous[..count.min(previous.len())]);
                 }
+                self.undo_data.resize(undo_end, 0);
             }
             ModKind::ReplaceAll => {
                 let deleted = self.get_data(object_key).len();
@@ -1171,7 +1688,7 @@ impl Doc {
                     self.undo_data.extend_from_slice(&intersecting_ranges.to_le_bytes());
                 }
             }
-            ModKind::Insert => {}
+            ModKind::Insert | ModKind::Hide | ModKind::Show => {}
             ModKind::Nop => {}
         }
     }
@@ -1179,16 +1696,32 @@ impl Doc {
     fn apply_local(&mut self, mut modification: Modification, object_key: &[u8], bytes: &[u8]) {
         assert!(!object_key.is_empty());
         self.push_undo_data(&mut modification, object_key);
-        self.apply(modification, object_key, bytes);
-        self.transaction.modifications.push(modification);
         self.transaction.data.extend_from_slice(object_key);
+        let payload = self.transaction.data.len();
         self.transaction.data.extend_from_slice(bytes);
+        if let Some(edit) = Self::apply(
+            &mut self.objects,
+            &self.history,
+            &self.transaction.data,
+            payload,
+            modification,
+            object_key,
+        )
+        .expect("valid local edit")
+        {
+            self.transaction.view.push((self.transaction.modifications.len(), edit));
+        }
+        self.transaction.modifications.push(modification);
     }
 
     pub fn mod_insert(&mut self, object_key: &[u8], offset: u32, bytes: &[u8]) {
         assert!(object_key.len() <= u32::MAX as usize && bytes.len() <= u32::MAX as usize);
 
         if !bytes.is_empty() {
+            let offset = self
+                .objects
+                .get(object_key)
+                .map_or(offset, |object| object.hidden.physical(offset));
             self.apply_local(
                 Modification {
                     key_len: object_key.len() as u32,
@@ -1203,17 +1736,28 @@ impl Doc {
         }
     }
 
+    fn physical_span(&self, key: &[u8], offset: u32, count: u32) -> (u32, u32) {
+        let object = self.objects.get(key).expect("selection requires existing bytes");
+        let visible_end = offset.checked_add(count).expect("visible span fits");
+        assert!(visible_end as usize <= object.data.len());
+        let start = object.hidden.physical(offset);
+        // Use the end of the last selected byte, excluding trailing tombstones.
+        let end = object.hidden.physical(visible_end - 1) + 1;
+        (start, end - start)
+    }
+
     pub fn mod_remove(&mut self, object_key: &[u8], offset: u32, count: u32) {
         assert!(object_key.len() <= u32::MAX as usize);
 
         if count > 0 {
+            let (offset, count) = self.physical_span(object_key, offset, count);
             self.apply_local(
                 Modification {
                     key_len: object_key.len() as u32,
                     offset,
                     count,
                     range_key: 0,
-                    kind: ModKind::Remove,
+                    kind: ModKind::Hide,
                 },
                 object_key,
                 &[],
@@ -1266,6 +1810,7 @@ impl Doc {
         assert!(object_key.len() <= u32::MAX as usize);
 
         if count > 0 {
+            let (offset, count) = self.physical_span(object_key, offset, count);
             self.apply_local(
                 Modification {
                     key_len: object_key.len() as u32,
@@ -1283,8 +1828,20 @@ impl Doc {
     pub fn mod_undo(&mut self, index: usize, rng: &mut impl RNG) {
         self.commit_transaction(rng);
 
+        // Each undo can itself be undone. Following the chain prevents a
+        // repeated undo from lifting another writer's identical hide.
+        let mut index = index;
+        let mut undone = false;
+        while let Some(&next) = self.inverse.get(&index) {
+            index = next;
+            undone = !undone;
+        }
+        if undone {
+            return;
+        }
+
         // Only local modifications can be undone
-        let mut undo_data_pos = self.read_mod_group(index, rng).m.local.unwrap();
+        let mut undo_data_pos = self.history[index].local.unwrap();
 
         let mut group = ModGroup {
             z_base: self.history[index].z_base.mix(self.history[index].abstract_id),
@@ -1292,13 +1849,14 @@ impl Doc {
             modifications: Vec::new(),
             data: Vec::new(),
             has_bytes: true,
+            view: Vec::new(),
             local: Some(self.undo_data.len()),
         };
 
-        for m in (ModGroupIterator { m: &self.history[index], offset: 0, index: 0 }) {
+        for m in self.history[index].iter(false) {
             match m.modification.kind {
                 ModKind::Nop => {}
-                ModKind::Insert => {}
+                ModKind::Insert | ModKind::Hide | ModKind::Show => {}
                 ModKind::Range => {
                     undo_data_pos +=
                         (extract_u32(&self.undo_data[..], undo_data_pos) as usize) * 24 + 8;
@@ -1315,12 +1873,22 @@ impl Doc {
             }
         }
 
-        let iterator = ModGroupIterator { m: &self.history[index], offset: 0, index: 0 };
+        let iterator = self.history[index].iter(false);
 
-        for m in iterator.collect::<Vec<_>>().into_iter().rev() {
+        let items = iterator.collect::<Vec<_>>();
+        let mut earliest_later_insert = u32::MAX;
+        for (i, m) in items.iter().enumerate().rev() {
+            let first = group.modifications.len();
             match m.modification.kind {
                 ModKind::Nop => {
-                    panic!(); // Not allowed in local mod groups
+                    // A rebased inverse may already be a no-op. Give its inverse
+                    // a wire entry even when the entire transaction was suppressed.
+                    group.data.extend_from_slice(m.object_key);
+                    group.modifications.push(Modification {
+                        offset: 0,
+                        count: 0,
+                        ..m.modification
+                    });
                 }
                 ModKind::Range => {
                     undo_data_pos -= 4;
@@ -1356,14 +1924,15 @@ impl Doc {
                     }
                     undo_data_pos -= 4;
                 }
-                ModKind::Insert => {
+                ModKind::Insert | ModKind::Hide | ModKind::Show => {
                     group.data.extend_from_slice(m.object_key);
                     group.modifications.push(Modification {
-                        key_len: m.object_key.len() as u32,
-                        offset: m.modification.offset,
-                        count: m.modification.count,
-                        range_key: 0,
-                        kind: ModKind::Remove,
+                        kind: if m.modification.kind == ModKind::Hide {
+                            ModKind::Show
+                        } else {
+                            ModKind::Hide
+                        },
+                        ..m.modification
                     });
                 }
                 ModKind::Remove => {
@@ -1410,24 +1979,60 @@ impl Doc {
                     });
                 }
             }
+            // Undo retains inserted bytes. Earlier inverse edits therefore use
+            // the coordinates after the transaction's later inserts.
+            for op in &mut group.modifications[first..] {
+                if !matches!(op.kind, ModKind::Hide | ModKind::Show | ModKind::Range) {
+                    continue;
+                }
+                if op.end() < earliest_later_insert
+                    || (op.end() == earliest_later_insert && op.kind != ModKind::Range)
+                {
+                    continue;
+                }
+                for later in &items[i + 1..] {
+                    if later.object_key != m.object_key
+                        || later.modification.kind != ModKind::Insert
+                    {
+                        continue;
+                    }
+                    if op.kind == ModKind::Range {
+                        fix_against_insert(&mut op.offset, &mut op.count, later.modification);
+                    } else {
+                        rebase_visibility(op, later.modification, u32::MAX)
+                            .expect("undo span fits");
+                    }
+                }
+            }
+            if m.modification.kind == ModKind::Insert {
+                earliest_later_insert = earliest_later_insert.min(m.modification.offset);
+            }
         }
 
         assert!(self.resolve(&mut group));
 
-        let mut offset = 0;
-
-        for modification in &mut group.modifications {
-            let key = &group.data[offset..offset + modification.key_len as usize];
-            offset += modification.key_len as usize;
-
-            self.push_undo_data(modification, key);
-
-            let s = modification.has_bytes();
-            let bytes = &group.data[offset..offset + s];
-            offset += s;
-            self.apply(*modification, key, bytes);
+        let mut cursor = PackedCursor::default();
+        for (i, raw) in group.modifications.iter_mut().enumerate() {
+            cursor.advance(*raw, true);
+            let key = cursor.key(&group.data);
+            let mut modification = Modification { key_len: key.len() as u32, ..*raw };
+            self.push_undo_data(&mut modification, key);
+            raw.offset = modification.offset;
+            if let Some(edit) = Self::apply(
+                &mut self.objects,
+                &self.history,
+                &group.data,
+                cursor.payload,
+                modification,
+                key,
+            )
+            .expect("valid undo")
+            {
+                group.view.push((i, edit));
+            }
         }
 
+        self.inverse.insert(index, self.history.len());
         self.history.push(group);
         self.transaction.local = Some(self.undo_data.len());
     }
@@ -1439,8 +2044,23 @@ impl Doc {
         }
     }
 
+    pub fn object_keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.objects.keys().map(Vec::as_slice)
+    }
+
     pub fn get_ranges<'a>(&'a self, object_key: &[u8]) -> &'a [Range] {
         match self.objects.get(object_key) {
+            Some(object) if !object.hidden.is_empty() => object.visible_ranges.get_or_init(|| {
+                object
+                    .ranges
+                    .iter()
+                    .filter_map(|r| {
+                        let offset = object.hidden.visible(r.offset);
+                        let count = object.hidden.visible(r.end()) - offset;
+                        (count != 0).then_some(Range { offset, count, ..*r })
+                    })
+                    .collect()
+            }),
             Some(object) => &object.ranges,
             None => &self.empty_ranges,
         }
@@ -1652,10 +2272,12 @@ impl RichTextDocument {
         let mut ranges = Vec::new();
 
         for range in doc.get_ranges(&self.object_key()) {
-            if cmp::max(start as u32, range.offset) < cmp::min(end as u32, range.end()) {
+            let from = cmp::max(start as u32, range.offset);
+            let to = cmp::min(end as u32, range.end());
+            if from < to {
                 ranges.push(Range {
-                    offset: range.offset - (start as u32),
-                    count: range.count,
+                    offset: from - start as u32,
+                    count: to - from,
                     key: range.key,
                     data: range.data,
                 });
@@ -1865,6 +2487,10 @@ pub struct ListOfInteger<T: Integer> {
 }
 
 impl<T: Integer> ListOfInteger<T> {
+    pub fn new(prefix: &'static [u8], link: Option<[u8; 16]>, secondary: &'static [u8]) -> Self {
+        Self { prefix, link, secondary, _phantom: std::marker::PhantomData }
+    }
+
     fn object_key(&self) -> Vec<u8> {
         let mut object_key = self.prefix.to_owned();
         if let Some(link) = self.link {
@@ -1953,27 +2579,59 @@ impl SyncHelper {
         }
     }
 
-    pub fn query(&mut self, doc: &mut Doc, rng: &mut impl RNG) -> Option<Vec<u8>> {
+    /// Resume after packets through `sent` have been retained by the caller.
+    /// Every later group in this snapshot must have been imported from this peer.
+    pub fn resume_with_peer_tail(doc: &Doc, sent: usize) -> Result<Self> {
+        let tail = doc.history.get(sent..).ok_or_else(|| Error::other("Invalid sync position"))?;
+        Ok(Self {
+            range_from: sent,
+            range_to: None,
+            peer_known_to_have: tail.iter().map(|group| group.abstract_id).collect(),
+        })
+    }
+
+    /// Prepare whole groups up to the transport's packet limit. Even a group
+    /// whose bytes the peer has may describe a new route through concurrent edits.
+    pub fn query_bounded(
+        &mut self,
+        doc: &mut Doc,
+        rng: &mut impl RNG,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
         if self.range_to.is_some() {
-            None
-        } else {
-            doc.commit_transaction(rng);
-            let range_to = doc.get_history_len();
-            if self.range_from != range_to {
-                let mut v = Vec::new();
-                let _ = doc.serialize_history2(
-                    &mut v,
-                    self.range_from,
-                    range_to,
-                    rng,
-                    &self.peer_known_to_have,
-                );
-                self.range_to = Some(range_to);
-                Some(v)
-            } else {
-                None
-            }
+            return Ok(None);
         }
+        doc.commit_transaction(rng);
+        if self.range_from == doc.history.len() {
+            return Ok(None);
+        }
+        let mut packet = Vec::from(0x88a5a221u32.to_le_bytes());
+        packet.extend_from_slice(&0u32.to_le_bytes());
+        let mut end = self.range_from;
+        for group in &doc.history[self.range_from..] {
+            let start = packet.len();
+            let mode = if self.peer_known_to_have.contains(&group.abstract_id) {
+                WithBytes::WithoutBytes
+            } else {
+                WithBytes::AsIs
+            };
+            group.serialize(&mut packet, mode)?;
+            if packet.len() > limit {
+                if end == self.range_from {
+                    return Err(Error::other("A transaction exceeds the sync packet limit"));
+                }
+                packet.truncate(start);
+                break;
+            }
+            end += 1;
+        }
+        packet[4..8].copy_from_slice(&((end - self.range_from) as u32).to_le_bytes());
+        self.range_to = Some(end);
+        Ok(Some(packet))
+    }
+
+    pub fn query(&mut self, doc: &mut Doc, rng: &mut impl RNG) -> Option<Vec<u8>> {
+        self.query_bounded(doc, rng, usize::MAX).expect("writing history to a Vec")
     }
 
     pub fn confirm(&mut self, success: bool) {

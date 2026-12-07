@@ -19,12 +19,14 @@ mod file_backend;
 pub mod file_provider;
 pub mod initialization;
 pub mod key_value;
+mod legacy_object;
+pub use legacy_object::track_legacy_object;
+#[cfg(any(target_arch = "wasm32", feature = "local-store"))]
+pub(crate) use legacy_object::validate_all as validate_legacy_backing;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
 mod local;
 pub mod object_contract;
-pub mod object_database;
 pub mod profile;
-pub mod query;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
 pub mod recovery;
 mod replica_delta;
@@ -38,15 +40,14 @@ pub use blob::{
 pub use blob::{open_blob_to, seal_blob_to};
 pub use catalog::*;
 pub use initialization::{
-    InitialBlob, InitialDatabase, InitialDatabaseKind, InitialObject, MAX_ROOT_INITIAL_OBJECTS,
-    MAX_ROOT_INITIALIZATION_BYTES, RootInitialization,
+    InitialBlob, InitialDatabase, InitialDatabaseKind, MAX_ROOT_INITIALIZATION_BYTES,
+    RootInitialization,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
 pub use local::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
 mod session_reference;
 pub use profile::Account;
-pub use query::ObjectPage;
 pub use replica_delta::{
     MAX_REPLICA_DELTA_BYTES, authorize_publication_delta, project_replica_delta,
 };
@@ -103,6 +104,19 @@ fn random_array<const N: usize>() -> Result<[u8; N]> {
 #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
 pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "local-store", any(feature = "app-host", test)))]
+pub(crate) const VOLUME_TRASH_MINIMUM_MILLIS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
+pub(crate) fn now_millis() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::System("system clock precedes Unix epoch".into()))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| Error::LimitExceeded)
 }
 
 #[cfg(test)]

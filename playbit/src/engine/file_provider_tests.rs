@@ -24,6 +24,80 @@ fn enroll_socket_profile(profile: &Path, store: &LocalStore, account: Id) {
     identity.save(&profile.join("instance.json")).unwrap();
 }
 
+#[test]
+fn finder_watch_delivers_snapshots_and_eof_without_an_engine_client() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path();
+    let services = crate::engine::Services::open(profile, || {}).unwrap();
+    let (wake, completed) = mpsc::channel();
+    let server = Server::start(profile, &services, BlobTransport::local(), move || {
+        wake.send(()).unwrap();
+    })
+    .unwrap();
+    let (output, mut input) = UnixStream::pair().unwrap();
+    let socket = socket2::SockRef::from(&output);
+    socket.set_send_buffer_size(4096).unwrap();
+    let send_buffer = socket.send_buffer_size().unwrap();
+    let timeout = Duration::from_secs(5);
+    input.set_read_timeout(Some(timeout)).unwrap();
+    // Stand in for the coordinator executable; this test drives its real
+    // private socket and provider workers. The packaged check exercises Swift.
+    let mut drives = Coordinator {
+        child: std::process::Command::new("/usr/bin/true").spawn().unwrap(),
+        stream: output.try_clone().unwrap(),
+        watch: DriveWatch::new(output, &server),
+    };
+    drives.retry();
+    assert!(drives.watch.dirty, "a late-starting reader has no write deadline");
+    assert!(completed.try_recv().is_err());
+
+    let lease = services.store_lease();
+    let blocked = lease.write();
+    input.write_all(&[SNAPSHOT_REQUEST]).unwrap();
+    assert!(drives.reader_ready());
+    assert!(!drives.watch.dirty);
+    drives.changed();
+    assert!(drives.watch.dirty, "a change during a snapshot needs a later refresh");
+    assert!(!server.busy(), "a blocked Finder snapshot holds no idle lease");
+    drop(blocked);
+    let first: Value = serde_json::from_slice(&read_reply(&mut input).unwrap()).unwrap();
+    assert_eq!(first["volumes"], json!([]));
+    completed.recv_timeout(timeout).unwrap();
+
+    enroll_socket_profile(profile, &services.store, services.store.account().id);
+    let label = "W".repeat(256);
+    for _ in 0..64 {
+        services.store.create_volume(&label, true).unwrap();
+    }
+    drives.retry();
+    assert!(drives.watch.dirty, "wait until the watcher has forwarded the previous frame");
+    input.write_all(&[SNAPSHOT_REQUEST]).unwrap();
+    assert!(drives.reader_ready());
+    let frame = read_reply(&mut input).unwrap();
+    assert!(frame.len() > send_buffer, "exercise a catalog larger than the socket");
+    let second: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(second["volumes"].as_array().unwrap().len(), 64);
+    completed.recv_timeout(timeout).unwrap();
+
+    input.write_all(&[SNAPSHOT_REQUEST]).unwrap();
+    assert!(drives.reader_ready());
+    assert!(completed.try_recv().is_err(), "a waiting reader needs a change to refresh");
+    drives.changed();
+    let third: Value = serde_json::from_slice(&read_reply(&mut input).unwrap()).unwrap();
+    assert!(third["volumes"].is_null());
+    completed.recv_timeout(timeout).unwrap();
+    drop(drives);
+    assert_eq!(input.read(&mut [0; 1]).unwrap(), 0);
+}
+
+#[test]
+fn finder_snapshot_stream_requires_the_owning_engine() {
+    let (_output, input) = UnixStream::pair().unwrap();
+    let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+    verify_watch_input(&input, &executable).unwrap();
+    assert!(verify_watch_input(&input, &executable.with_file_name("different-engine")).is_err());
+}
+
 fn request(store: &Arc<LocalStore>, value: Value) -> Value {
     execute(store, &BlobTransport::local(), &serde_json::to_vec(&value).unwrap()).unwrap()
 }

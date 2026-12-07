@@ -1,5 +1,6 @@
 //! Re-submit only a locally authored KV birth while a World grants Append.
 //! A full backing may also contain values written by other players.
+use super::key_value::KvAccess;
 use super::*;
 use crate::store::key_value::{KV_APPEND, kv_append_key, kv_append_parts};
 use crate::store::{DatabasePolicy, ReplicaReader};
@@ -33,8 +34,10 @@ fn backing(host: &Host, volume: Id, entry: EntryId) -> Result<Rc<Database>> {
     if !host.is_projected_world(&volume) {
         return Err(Error::AccessDenied);
     }
-    let db = match host.kv_backing(&volume, entry, Permission::Append) {
-        Err(Error::AccessDenied) => host.kv_backing(&volume, entry, Permission::Write)?,
+    let db = match host.kv_backing(&volume, entry, KvAccess::Replicate(Permission::Append)) {
+        Err(Error::AccessDenied) => {
+            host.kv_backing(&volume, entry, KvAccess::Replicate(Permission::Write))?
+        }
         other => other?,
     };
     let policy =

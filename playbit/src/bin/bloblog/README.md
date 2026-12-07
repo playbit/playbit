@@ -36,8 +36,9 @@ target/debug/bloblog put-file "$VOLUME" "$LOG" "$FILE_APPEND_ID" edit.bin
 ```
 
 `watch` waits on local engine notifications; it does not poll the AP. It prints
-JSON pages when entries arrive. `put-file ... -` reads stdin. Each put waits for remote durable acceptance. Failed or uncertain puts require an
-explicit repeat with the same ID and payload; restarting the CLI does not retry them. `PLAYBIT_PROFILE` selects an isolated profile
+JSON pages when entries arrive. `put-file ... -` reads stdin. A running put can
+wait offline and completes after remote durable acceptance. Once the engine
+persists a put, it continues uploading even if the command exits. `PLAYBIT_PROFILE` selects an isolated profile
 whose `playbit-engine` is already running. Run `bloblog` without arguments
 for help.
 
@@ -65,7 +66,7 @@ The installed `pb` utility also supports every operation:
 
 Use `pb help bloblog` for log command help. These commands use pb's normal
 profile selection and engine startup, with the same payload bounds, cursor
-semantics and explicit append retries as the standalone utility.
+semantics and durable append queue as the standalone utility.
 
 ## Rust API
 
@@ -112,7 +113,15 @@ runs IPC off the Tokio executor, with at most eight admitted calls per process.
   the original batch, including on a duplicate-ID call; it may replay earlier entries.
   Same account/volume/log/ID and ordered payloads return the same logical success.
   Different payloads with that ID conflict. Different IDs create distinct appends.
-  Timeout or disconnection can be uncertain: repeat the same ID to resolve it.
+  The account uploader retries disconnected or unacknowledged writes automatically.
+- Each client profile saves up to 1,024 pending batches per account and uploads
+  up to 16 payloads concurrently. Each log commits fresh batches in local
+  admission order. Independent clients may interleave. An explicit AP refusal
+  returns an error. A permission denial keeps the batch queued for retry. A
+  conflicting ID is final and releases the next batch on that log. The profile
+  keeps the rejected payloads under their original append ID for recovery.
+- The pending payload survives guest exit, handle disposal and client restart.
+  A live handle can wait for remote durability throughout an offline interval.
 - `get` returns nonempty cached pages offline. The next call beyond the cache reports
   `Unavailable` if AP cannot be reached. Online empty reads require a bounded remote
   observation. `more=false` means no further locally available page.
@@ -154,10 +163,10 @@ Publications share the existing volume subscription, sequence/gap detection,
 authorization and queue budgets. Up to 2,048 bytes including the catch-up cursor
 are sent inline; larger batches send a volume bloblog hint and recipients fetch
 bounded pages. Bootstrap/reconnect catch up committed entries after subscription
-establishment; they never submit appends. No freshness timer or per-log subscription is added.
+establishment. Live append handles resume on a usable connection.
 Native, Wasm and browser guests can append and read through the
 [bloblog syscalls](../../../../playbit-api/syscalls.md#append-only-blob-logs) and
-Rust `Context` helpers. Browser append owns one bounded online request, independently of local edits.
+Rust `Context` helpers. Browser appends share the account connection and keep local edits responsive.
 
 This is a testbed, with the existing AP admission/fanout limits (including 16
 subscriptions per volume). It requires service-readable volumes. Private-volume
@@ -167,16 +176,17 @@ retention and optimized small-edit packing remain outside this playground. Read 
 ## Verification and budgets
 
 The changed journey is CLI append/read/watch across signed-in engines. There
-are no new graphical controls or startup workers. Cached reads and local
+is an account-owned background uploader. Cached reads and local
 interaction retain the under-8-ms/next-frame budget; append completion includes
-remote storage and network time. Native log calls have eight admission slots
-and a 60-second deadline. Network waits run outside local storage workers and
-unrelated editing can proceed. Qualification measures remote append completion separately from local responsiveness.
+remote storage and network time. Native log calls share eight admission slots.
+After local admission the uploader retains the batch until AP confirms it. Reads have a 60-second
+deadline. Network waits run outside local storage workers so unrelated editing
+can proceed. Qualification measures remote completion and local responsiveness separately.
 
 ```sh
 cargo test -p playbit
 cargo build -p playbit --release --bin bloblog
-cargo build -p todo --release --target wasm32-unknown-unknown
+cargo build -p shared-note --release --target wasm32-unknown-unknown
 # From service/ap/:
 cargo test --test bloblog
 # Operator-only, optimized 1,000-sample IPC measurement:

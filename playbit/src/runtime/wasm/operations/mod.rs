@@ -7,9 +7,6 @@ use crate::runtime::{
 };
 use wasmtime::{Caller, Extern, Linker};
 mod audio;
-mod authenticated;
-#[cfg(test)]
-mod authenticated_tests;
 mod bloblog;
 #[cfg(test)]
 mod bloblog_tests;
@@ -24,19 +21,11 @@ mod kv;
 #[cfg(test)]
 mod kv_tests;
 use crate::runtime::linear_memory::output;
-mod async_data;
 mod pending;
 #[cfg(test)]
 mod pending_tests;
-mod query;
-#[cfg(test)]
-mod query_tests;
-mod read;
 #[cfg(test)]
 mod result_tests;
-mod schema;
-#[cfg(test)]
-mod schema_tests;
 #[cfg(test)]
 mod tests;
 mod volumes;
@@ -86,26 +75,12 @@ fn dispatch_operation(
     arguments: [u64; 6],
 ) -> i64 {
     use playbit_api::abi::syscall::Opcode;
-    let [a, b, c, d, e, _f] = arguments;
+    let [a, b, ..] = arguments;
     let (generation, slot) = playbit_api::abi::dispatch::unpack_handle(a);
     match opcode {
         operation if playbit_api::abi::audio::OPCODES.contains(&operation) => {
             audio::dispatch(caller, operation, arguments)
         }
-        Opcode::ObjectReadBegin => {
-            async_data::read_begin(caller, a as u32, b as u32, c as u32, d as u32)
-        }
-        Opcode::ObjectEditBegin => {
-            async_data::edit_begin(caller, a as u32, b as u32, c as u32, d as u32, e as u32)
-        }
-        Opcode::ObjectQueryBegin => async_data::query_begin(caller, a as u32, b as u32),
-        Opcode::ObjectReadTake => async_data::read_take(caller, generation, slot, b as u32),
-        Opcode::ObjectEditTake => async_data::edit_take(caller, generation, slot),
-        Opcode::ObjectQueryTake => async_data::query_take(caller, generation, slot, b as u32),
-        Opcode::ObjectCreateBegin => {
-            pending::create_begin(caller, a as u32, b as u32, c as u32, d as u32, e as u32)
-        }
-        Opcode::ObjectCreatePoll => pending::create_poll(caller, generation, slot, b as u32),
         Opcode::FileCopyBegin => pending::copy_begin(caller, a as u32, b as u32),
         Opcode::FileCopyPoll => pending::copy_poll(caller, generation, slot, b as u32),
         Opcode::FileSelectBegin => pending::select_begin(caller),
@@ -127,20 +102,10 @@ fn dispatch_operation(
         | Opcode::FileListClose
         | Opcode::FileDispose
         | Opcode::OperationDispose => files::dispatch(caller, opcode, arguments),
-        Opcode::SchemaReadBegin
-        | Opcode::SchemaReadTake
-        | Opcode::SchemaEstablishBegin
-        | Opcode::SchemaEstablishTake
-        | Opcode::EntryResolveBegin
+        Opcode::EntryResolveBegin
         | Opcode::EntryResolveTake
         | Opcode::AvailableVolumes
         | Opcode::VolumesObserve => volume_dispatch(caller, opcode, arguments),
-        Opcode::ObjectFieldReadAuthenticatedBegin => {
-            authenticated::begin(caller, a as u32, b as u32, c as u32)
-        }
-        Opcode::ObjectFieldReadAuthenticatedTake => {
-            authenticated::take(caller, generation, slot, b as u32)
-        }
         _ => storage_dispatch(caller, opcode, arguments),
     }
 }
@@ -151,15 +116,9 @@ fn volume_dispatch(
     arguments: [u64; 6],
 ) -> i64 {
     use playbit_api::abi::syscall::Opcode;
-    let [a, b, c, d, _e, _] = arguments;
+    let [a, b, c, _, _, _] = arguments;
     let (generation, slot) = playbit_api::abi::dispatch::unpack_handle(a);
     match opcode {
-        Opcode::SchemaReadBegin => schema::read_begin(caller, a as u32),
-        Opcode::SchemaReadTake => schema::read_take(caller, generation, slot, b as u32),
-        Opcode::SchemaEstablishBegin => {
-            schema::establish_begin(caller, a as u32, b as u32, c as u32, d as u32)
-        }
-        Opcode::SchemaEstablishTake => schema::establish_take(caller, generation, slot),
         Opcode::EntryResolveBegin => {
             volumes::resolve_begin(caller, generation, slot, b as u32, c as u32)
         }
@@ -168,7 +127,7 @@ fn volume_dispatch(
         Opcode::VolumesObserve => call(caller, |state, _| {
             crate::runtime::syscall::control::observe_volumes(state, a).map(|()| 0)
         }),
-        _ => unreachable!("volume/schema opcode group"),
+        _ => unreachable!("volume opcode group"),
     }
 }
 
@@ -285,7 +244,7 @@ fn channel_call(
     slots: [u64; 6],
 ) -> i64 {
     use crate::runtime::syscall::{HostError, Opcode, OperationHandle, channels};
-    let [a, b, c, d, _e, _] = slots;
+    let [a, b, c, d, _, _] = slots;
     call(caller, |state, memory| match opcode {
         Opcode::Session => Ok(i64::from(channels::session(state)?)),
         Opcode::ChannelOpen => {

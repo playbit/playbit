@@ -29,8 +29,8 @@ const MAX_ERROR_BYTES: usize = 4096;
 pub(super) const START_ERROR: &str = "Could not start Playbit's background service. Check Playbit in System Settings > General > Login Items & Extensions, then reopen Playbit.";
 pub(crate) const START_TIMEOUT_ERROR: &str = "Playbit's background service did not become ready. Check Playbit in System Settings > General > Login Items & Extensions, then reopen Playbit.";
 
-/// Finder can be served by either installed extension. Only the default
-/// profile's previously authenticated helper publishes its containing app.
+/// Both Finder extensions and the updater use the default profile's owner.
+/// A successful signed registration or ready helper publishes its containing app.
 pub fn owner(profile: &Path) -> Result<Option<PathBuf>> {
     let channel = super::file_provider::require_system_profile(profile)?;
     let state = super::profile::default_runtime_path(&super::profile::credential_home()?, channel);
@@ -42,6 +42,130 @@ pub(super) fn installed_owner(profile: &Path) -> Result<Option<PathBuf>> {
         Some(app) if app.try_exists()? => Ok(Some(app)),
         _ => Ok(None),
     }
+}
+
+// Cold startup holds launch admission here. A partial bundle can still have a
+// live engine draining accepted work after closing its ordinary socket.
+pub(super) fn keep_foreign_owner(profile: &Path, app: &Path, executable: &Path) -> Result<bool> {
+    match fs::symlink_metadata(app) {
+        // A moved bundle may leave a link at its old path. Keep an existing
+        // target authoritative and treat a missing target as a relocation.
+        Ok(link) if link.is_symlink() => match fs::metadata(app) {
+            Ok(_) => return Ok(true),
+            Err(error) if missing(&error) => (),
+            Err(error) => return Err(error.into()),
+        },
+        Ok(metadata) => {
+            if !metadata.is_dir() || can_start_engine(app)? {
+                return Ok(true);
+            }
+            // Released controllers use the same record to retire their signed
+            // registration. Only development packages can hand off a partial
+            // installation without also transferring an operating-system job.
+            let executable = executable.canonicalize()?;
+            let Some(opening) = app_for(&executable) else { return Ok(true) };
+            if !development_bundle(opening)? || !development_bundle(app)? {
+                return Ok(true);
+            }
+        }
+        Err(error) if missing(&error) => (), // The released relocation path.
+        Err(error) => return Err(error.into()),
+    }
+    drop(super::recovery_endpoint::Endpoint::reserve(profile)?);
+    Ok(false)
+}
+
+fn development_bundle(app: &Path) -> Result<bool> {
+    let contents = app.join("Contents");
+    if contents.join("Library/LaunchAgents").try_exists()? {
+        return Ok(false);
+    }
+    let outer = bundle_identifier(app, "Playbit")?;
+    if outer.as_deref().is_some_and(|id| !["playbit.engine", "playbit.engine.debug"].contains(&id))
+    {
+        return Ok(false);
+    }
+    let controller = contents.join("MacOS/pb");
+    let engine = super::launch::executable_for(&controller)?;
+    let mut identified = false;
+    for (path, helper) in [(controller, false), (engine, true)] {
+        match fs::symlink_metadata(&path) {
+            Ok(file) if file.is_file() => (),
+            Ok(_) => return Ok(false),
+            Err(error) if missing(&error) => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let Some(identifier) = ad_hoc_identifier(&path)? else { return Ok(false) };
+        if helper {
+            if !["playbit.engine.helper", "playbit.engine.debug.helper"]
+                .contains(&identifier.as_str())
+                || outer.as_deref().is_some_and(|id| identifier.strip_suffix(".helper") != Some(id))
+            {
+                return Ok(false);
+            }
+            identified = true;
+        } else if identifier == "pb" || identifier.starts_with("pb-") {
+            // A standalone controller has a tool identifier. Its outer bundle
+            // metadata identifies Playbit when it is the only surviving binary.
+            identified = outer.is_some();
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(identified)
+}
+
+fn can_start_engine(app: &Path) -> Result<bool> {
+    // A removed development build can leave its .app directory and even the
+    // nested engine behind. Only route to a bundle that can still start it.
+    let helper = app.join("Contents/Helpers/playbit-engine.app");
+    let Some(identifier) = bundle_identifier(app, "Playbit")? else { return Ok(false) };
+    if !["playbit.engine", "playbit.engine.debug"].contains(&identifier.as_str())
+        || bundle_identifier(&helper, "playbit-engine")? != Some(format!("{identifier}.helper"))
+    {
+        return Ok(false);
+    }
+    let controller = app.join("Contents/MacOS/pb");
+    let engine = super::launch::executable_for(&controller)?;
+    for (path, executable) in [
+        (app.join("Contents/Frameworks/libplaybit_runtime.dylib"), false),
+        (app.join("Contents/MacOS/Playbit"), true),
+        (engine, true),
+        (controller, true),
+    ] {
+        let file = match fs::metadata(path) {
+            Ok(file) => file,
+            Err(error) if missing(&error) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !file.is_file()
+            || file.len() == 0
+            || (executable && file.permissions().mode() & 0o111 == 0)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// Missing or malformed metadata cannot launch a bundle. Propagate I/O failures
+// such as a denied read, where the state of the other installation is unknown.
+fn bundle_identifier(app: &Path, executable: &str) -> Result<Option<String>> {
+    let info = match installation::plist(app) {
+        Ok(info) => info,
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e| !missing(e)) => {
+            return Err(error);
+        }
+        Err(_) => return Ok(None),
+    };
+    if installation::string(&info, "CFBundleExecutable").ok().as_deref() != Some(executable) {
+        return Ok(None);
+    }
+    Ok(installation::string(&info, "CFBundleIdentifier").ok())
+}
+
+fn missing(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
 }
 
 pub(super) fn read_owner(state: &Path) -> Result<Option<PathBuf>> {
@@ -132,8 +256,9 @@ pub(super) fn start(profile: &Path, executable: &Path, allow_isolated: bool) -> 
         return Ok(false);
     };
     if default_profile
-        && let Some(owner) = installed_owner(profile)?
+        && let Some(owner) = owner(profile)?
         && Some(owner.as_path()) != app_for(&executable.canonicalize()?)
+        && keep_foreign_owner(profile, &owner, executable)?
     {
         let engine = super::launch::executable_for(&owner.join("Contents/MacOS/Playbit"))?;
         // A prepared guest's executable is its generated wrapper. The command
@@ -169,7 +294,7 @@ pub(super) fn start_registered(
 }
 
 fn registered_command(controller: &Path, channel: ReleaseChannel) -> Result<Command> {
-    if ad_hoc_signature(controller)? {
+    if ad_hoc_identifier(controller)?.is_some() {
         return Err(
             "Open the Playbit app that owns this environment to start its background engine."
                 .into(),
@@ -284,7 +409,7 @@ impl Drop for ReadySocket {
     unsafe_code,
     reason = "dup2 borrows live owned descriptors until both standard streams are installed."
 )]
-pub fn prepare_engine() -> Result<()> {
+pub fn prepare_engine() -> Result<Option<DefaultProfileOwner>> {
     let mut arguments = std::env::args_os().skip(1);
     let (channel, isolated) = match arguments.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--launch-agent") => {
@@ -318,7 +443,7 @@ pub fn prepare_engine() -> Result<()> {
                     "The packaged engine requires an explicit Playbit startup request".into()
                 );
             }
-            return Ok(());
+            return Ok(None);
         }
     };
     super::profile::initialize_agent(channel, isolated.as_deref())?;
@@ -328,14 +453,6 @@ pub fn prepare_engine() -> Result<()> {
     // A failing initializer may exit immediately after writing its diagnostic.
     // Keep this process alive until the launcher has captured its kernel identity.
     wait_for_authentication(&mut ready, START_TIMEOUT)?;
-    if isolated.is_none() {
-        let home = dirs::home_dir().ok_or("Home directory is unavailable")?;
-        let state = super::profile::default_runtime_path(&home, channel);
-        let executable = std::env::current_exe()?.canonicalize()?;
-        let app = app_for(&executable).ok_or("Background service requires the packaged engine")?;
-        let _service = service_lock(&state)?;
-        record_owner(&state, app)?;
-    }
     crate::paths::private_directory(&profile, "logs")?;
     let log = OpenOptions::new()
         .create(true)
@@ -352,7 +469,22 @@ pub fn prepare_engine() -> Result<()> {
             return Err(std::io::Error::last_os_error().into());
         }
     }
-    Ok(())
+    Ok(isolated.is_none().then_some(DefaultProfileOwner(channel)))
+}
+
+/// Only an authenticated default-service launch can publish its app for Finder.
+pub struct DefaultProfileOwner(ReleaseChannel);
+
+impl DefaultProfileOwner {
+    /// Called at readiness while this helper owns the profile's lifetime lease.
+    pub fn record(self) -> Result<()> {
+        let home = dirs::home_dir().ok_or("Home directory is unavailable")?;
+        let state = super::profile::default_runtime_path(&home, self.0);
+        let executable = std::env::current_exe()?.canonicalize()?;
+        let app = app_for(&executable).ok_or("Background service requires the packaged engine")?;
+        let _service = service_lock(&state)?;
+        record_owner(&state, app)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -371,7 +503,7 @@ pub fn control(action: ServiceAction, channel: ReleaseChannel) -> Result<()> {
     let _installation = if start { installation::client_lease(&executable)? } else { None };
     let (contents, identifier) = service_bundle(&executable)?;
     let app = contents.parent().ok_or("Missing app bundle")?;
-    let ad_hoc = ad_hoc_signature(&executable)?;
+    let ad_hoc = ad_hoc_identifier(&executable)?.is_some();
     if start && ad_hoc {
         // Ad-hoc signatures change with every rebuild. ServiceManagement can
         // retain the old hash even after unregistering. Launch Services starts
@@ -495,7 +627,7 @@ fn service_bundle(executable: &Path) -> Result<(&Path, String)> {
     Ok((contents, service_identifier(app)?))
 }
 
-pub(super) fn service_identifier(app: &Path) -> Result<String> {
+pub(crate) fn service_identifier(app: &Path) -> Result<String> {
     let identifier = installation::string(&installation::plist(app)?, "CFBundleIdentifier")?;
     if !["playbit.engine", "playbit.engine.debug"].contains(&identifier.as_str()) {
         return Err("Background service control requires the original Playbit app bundle".into());
@@ -507,7 +639,7 @@ pub(super) fn service_identifier(app: &Path) -> Result<String> {
     unsafe_code,
     reason = "Security returns an owned signing-information dictionary; its flags are type-checked before use."
 )]
-fn ad_hoc_signature(executable: &Path) -> Result<bool> {
+fn ad_hoc_identifier(executable: &Path) -> Result<Option<String>> {
     use core_foundation::url::CFURL;
     use core_foundation::{
         base::{CFType, TCFType},
@@ -519,6 +651,7 @@ fn ad_hoc_signature(executable: &Path) -> Result<bool> {
     use security_framework_sys::code_signing::SecStaticCodeRef;
     unsafe extern "C" {
         static kSecCodeInfoFlags: CFStringRef;
+        static kSecCodeInfoIdentifier: CFStringRef;
         fn SecCodeCopySigningInformation(
             code: SecStaticCodeRef,
             flags: u32,
@@ -548,7 +681,16 @@ fn ad_hoc_signature(executable: &Path) -> Result<bool> {
         .and_then(|value| value.downcast::<CFNumber>())
         .and_then(|value| value.to_i64())
         .ok_or("Missing Playbit signature flags")?;
-    Ok(flags & AD_HOC != 0)
+    if flags & AD_HOC == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the exported identifier key is a process-lifetime CFString.
+    let key = unsafe { CFString::wrap_under_get_rule(kSecCodeInfoIdentifier) };
+    let identifier = info
+        .find(key)
+        .and_then(|value| value.downcast::<CFString>())
+        .ok_or("Missing Playbit code-signing identifier")?;
+    Ok(Some(identifier.to_string()))
 }
 
 #[allow(
@@ -752,12 +894,36 @@ mod tests {
             record_owner(&testing, &app).unwrap();
         }
         assert_eq!(read_owner(&public).unwrap(), Some(app.clone()));
-        assert_eq!(read_owner(&testing).unwrap(), Some(app));
+        // v0.1.6 Finder reads only these raw bytes. Its restored helper also
+        // compares those bytes before publishing its path by rename.
+        assert_eq!(
+            fs::read(testing.join("agent-owner")).unwrap(),
+            app.as_os_str().as_encoded_bytes()
+        );
+        super::super::profile::write_state(
+            &testing,
+            "agent-owner",
+            testing_app.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(read_owner(&testing).unwrap(), Some(testing_app));
     }
 
     #[test]
     fn legacy_public_unregistration_requires_explicit_request_and_quiescence() {
         use super::super::profile::{private_directory, private_file};
+        // A concurrent fork can keep this test's listener or file locks alive
+        // after drop. Run its quiescence checks in a process with no other tests.
+        const CHILD: &str = "PLAYBIT_TEST_LEGACY_UNREGISTRATION";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let app = home.path().join("Playbit.app");
         let state = home.path().join(".playbit-runtime");
@@ -774,7 +940,7 @@ mod tests {
         let error = retire(&state, &profile, &app, explicit, true, unexpected).unwrap_err();
         assert!(error.to_string().contains("let their engines exit"));
         active.unlock().unwrap();
-        let admission = super::super::launch::drained_service(&profile).unwrap().unwrap();
+        let admission = super::super::launch::drained_service(&profile).unwrap();
         let error = retire(&state, &profile, &app, explicit, true, unexpected).unwrap_err();
         assert!(error.to_string().contains("already starting"));
         drop(admission);
@@ -782,6 +948,11 @@ mod tests {
         let error = retire(&state, &profile, &app, explicit, true, unexpected).unwrap_err();
         assert!(error.to_string().contains("running Playbit engine"));
         drop(listener);
+
+        let draining = super::super::recovery_endpoint::Endpoint::reserve(&profile).unwrap();
+        let error = retire(&state, &profile, &app, explicit, true, unexpected).unwrap_err();
+        assert!(error.to_string().contains("still running"));
+        drop(draining);
 
         let mut unregistered = false;
         retire(&state, &profile, &app, explicit, true, || {
@@ -792,6 +963,7 @@ mod tests {
                 ));
             }
             assert!(matches!(active.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+            assert!(super::super::recovery_endpoint::Endpoint::reserve(&profile).is_err());
             unregistered = true;
             Ok(())
         })

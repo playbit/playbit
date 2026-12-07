@@ -50,9 +50,7 @@ fn local_order_and_leave_survive_restart_without_changing_capabilities() {
     let invitation =
         store.invitation(&a.id, crate::release_channel::ReleaseChannel::Public).unwrap();
     let pending = serde_json::to_value(store.pending_operations().unwrap()).unwrap();
-    let object = store
-        .create_object_with_fields(&owner, data(&store, root.id), id(1), &title("kept"))
-        .unwrap();
+    let row = store.insert_row(&owner, data(&store, root.id), b"kept").unwrap();
     let catalog = store.recovery_catalog().unwrap();
     store.order_sessions(&[b.id.clone(), a.id.clone()]).unwrap();
     assert_eq!(store.retained_sessions().unwrap(), [b.clone(), a.clone()]);
@@ -83,11 +81,11 @@ fn local_order_and_leave_survive_restart_without_changing_capabilities() {
     assert_eq!(store.retained_sessions().unwrap(), *std::slice::from_ref(&b));
     assert!(
         store
-            .query_objects(&owner, data(&store, root.id), id(1), None, 64)
+            .kv_keys(&owner, data(&store, root.id), None, None, 64)
             .unwrap()
-            .objects
+            .keys
             .iter()
-            .any(|o| o.object_id == object.object_id)
+            .any(|key| key.bytes == row.key.as_bytes())
     );
     drop(store);
     let store = LocalStore::open(dir.path()).unwrap();

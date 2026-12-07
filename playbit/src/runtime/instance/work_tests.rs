@@ -4,7 +4,7 @@
 )]
 use super::*;
 use crate::runtime::{
-    host::{DataOperation, DataResult, FieldChange, ObjectRecord, Value},
+    host::{DataOperation, DataResult},
     syscall::{
         events,
         pending_data::{self, tests::state},
@@ -13,21 +13,14 @@ use crate::runtime::{
 use std::sync::Arc;
 
 #[test]
-fn deactivation_preserves_an_edits_readback_root_and_rejects_new_input_and_timers() {
+fn deactivation_preserves_a_writes_readback_root_and_rejects_new_input_and_timers() {
     let (mut state, records, volume) = state();
     events::take_event(&mut state).unwrap();
     let edit = pending_data::begin(
         &mut state,
         volume,
-        DataOperation::Edit {
-            entry_id: [5; 15],
-            object_id: [2; 16],
-            fields: vec![FieldChange {
-                field_id: [3; 16],
-                values: Some(vec![Value::Boolean(true)]),
-            }],
-        },
-        Opcode::ObjectEditBegin,
+        DataOperation::KvPut { entry_id: [5; 15], key: vec![1], value: vec![2] },
+        Opcode::KvPutBegin,
     )
     .unwrap();
     let root =
@@ -50,16 +43,16 @@ fn deactivation_preserves_an_edits_readback_root_and_rejects_new_input_and_timer
         crate::runtime::syscall::control::wake_after(&mut state, 1000, Instant::now()),
         Err(HostError::Conflict)
     );
-    records.borrow_mut().results.insert(1, Ok(Arc::new(DataResult::Edited)));
+    records.borrow_mut().results.insert(1, Ok(Arc::new(DataResult::KvWritten)));
     state.notify_data(generation, 1).unwrap();
     assert_eq!(state.events.front().unwrap().root, root);
     assert_eq!(events::take_event(&mut state).unwrap().kind, EventKind::DataReady);
-    pending_data::take(&mut state, edit, Opcode::ObjectEditTake, |_, _| Ok(())).unwrap();
+    pending_data::take(&mut state, edit, Opcode::KvPutTake, |_, _| Ok(())).unwrap();
     let read = pending_data::begin(
         &mut state,
         volume,
-        DataOperation::Read { entry_id: [5; 15], object_id: [2; 16], fields: vec![[3; 16]] },
-        Opcode::ObjectReadBegin,
+        DataOperation::KvRead { entry_id: [5; 15], key: vec![1], offset: 0, limit: 1, root: None },
+        Opcode::KvReadBegin,
     )
     .unwrap();
     assert_eq!(
@@ -70,15 +63,16 @@ fn deactivation_preserves_an_edits_readback_root_and_rejects_new_input_and_timer
     assert!(state.drain_pending());
     records.borrow_mut().results.insert(
         2,
-        Ok(Arc::new(DataResult::Object(ObjectRecord {
-            id: [2; 16],
-            type_id: [4; 16],
-            fields: vec![],
+        Ok(Arc::new(DataResult::KvRead(crate::store::key_value::Chunk {
+            root: (0, [1; 32]).into(),
+            offset: 0,
+            total_bytes: 1,
+            bytes: vec![2],
         }))),
     );
     state.notify_data(generation, 2).unwrap();
     events::take_event(&mut state).unwrap();
-    pending_data::take(&mut state, read, Opcode::ObjectReadTake, |_, _| Ok(())).unwrap();
+    pending_data::take(&mut state, read, Opcode::KvReadTake, |_, _| Ok(())).unwrap();
     state.finish_frame();
     assert!(!state.drain_pending());
     assert!(!state.drain_failed());
@@ -92,8 +86,8 @@ fn taking_a_completion_directly_restores_its_root_before_a_dependent_begin() {
     let pending = pending_data::begin(
         &mut state,
         volume,
-        DataOperation::SchemaRead { entry_id: [5; 15] },
-        Opcode::SchemaReadBegin,
+        DataOperation::ResolveEntry { name: "data".into() },
+        Opcode::EntryResolveBegin,
     )
     .unwrap();
     let root =
@@ -107,13 +101,13 @@ fn taking_a_completion_directly_restores_its_root_before_a_dependent_begin() {
     state.deactivate();
     events::take_event(&mut state).unwrap();
     assert_ne!(state.work.active, Some(root));
-    records.borrow_mut().results.insert(1, Ok(Arc::new(DataResult::Schema(Default::default()))));
-    pending_data::take(&mut state, pending, Opcode::SchemaReadTake, |_, _| Ok(())).unwrap();
+    records.borrow_mut().results.insert(1, Ok(Arc::new(DataResult::EntryResolved([5; 15]))));
+    pending_data::take(&mut state, pending, Opcode::EntryResolveTake, |_, _| Ok(())).unwrap();
     let read = pending_data::begin(
         &mut state,
         volume,
-        DataOperation::SchemaRead { entry_id: [5; 15] },
-        Opcode::SchemaReadBegin,
+        DataOperation::ResolveEntry { name: "data".into() },
+        Opcode::EntryResolveBegin,
     )
     .unwrap();
     assert_eq!(
@@ -129,8 +123,8 @@ fn a_recursive_completion_chain_exhausts_before_another_host_begin_and_reports_f
     let mut pending = pending_data::begin(
         &mut state,
         volume,
-        DataOperation::SchemaRead { entry_id: [5; 15] },
-        Opcode::SchemaReadBegin,
+        DataOperation::ResolveEntry { name: "data".into() },
+        Opcode::EntryResolveBegin,
     )
     .unwrap();
     state.finish_frame();
@@ -139,34 +133,31 @@ fn a_recursive_completion_chain_exhausts_before_another_host_begin_and_reports_f
         records
             .borrow_mut()
             .results
-            .insert(token, Ok(Arc::new(DataResult::Schema(Default::default()))));
+            .insert(token, Ok(Arc::new(DataResult::EntryResolved([5; 15]))));
         state.notify_data(state.generation(), token).unwrap();
         events::take_event(&mut state).unwrap();
-        pending_data::take(&mut state, pending, Opcode::SchemaReadTake, |_, _| Ok(())).unwrap();
+        pending_data::take(&mut state, pending, Opcode::EntryResolveTake, |_, _| Ok(())).unwrap();
         pending = pending_data::begin(
             &mut state,
             volume,
-            DataOperation::SchemaRead { entry_id: [5; 15] },
-            Opcode::SchemaReadBegin,
+            DataOperation::ResolveEntry { name: "data".into() },
+            Opcode::EntryResolveBegin,
         )
         .unwrap();
         state.finish_frame();
     }
     let token = u64::from(work::DRAIN_STEPS) + 1;
-    records
-        .borrow_mut()
-        .results
-        .insert(token, Ok(Arc::new(DataResult::Schema(Default::default()))));
+    records.borrow_mut().results.insert(token, Ok(Arc::new(DataResult::EntryResolved([5; 15]))));
     state.notify_data(state.generation(), token).unwrap();
     events::take_event(&mut state).unwrap();
-    pending_data::take(&mut state, pending, Opcode::SchemaReadTake, |_, _| Ok(())).unwrap();
+    pending_data::take(&mut state, pending, Opcode::EntryResolveTake, |_, _| Ok(())).unwrap();
     let calls = records.borrow().calls.len();
     assert_eq!(
         pending_data::begin(
             &mut state,
             volume,
-            DataOperation::SchemaRead { entry_id: [5; 15] },
-            Opcode::SchemaReadBegin
+            DataOperation::ResolveEntry { name: "data".into() },
+            Opcode::EntryResolveBegin
         ),
         Err(HostError::LimitExceeded)
     );

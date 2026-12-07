@@ -53,8 +53,9 @@ payloads reject unknown fields and invalid values. Unknown semantics cannot
 silently broaden permissions or alter mutations.
 
 Every failed JSON reply has stable string `code` and diagnostic `error` text.
-Codes are `unsupported_operation`, `unsupported_feature`, `invalid_request`,
-`operation_conflict` and `operation_failed`. `operation_conflict` rejects reuse
+Common codes are `unsupported_operation`, `unsupported_feature`, `invalid_request`,
+`operation_conflict` and `operation_failed`. Bloblog appends also use
+`append_access_denied` and `operation_uncertain`. `operation_conflict` rejects reuse
 of an operation ID with different meaningful arguments without a side effect.
 `incompatible_protocol` names the stream-level flags-4
 ERROR classification. Unknown future codes still fail the operation, granting
@@ -1307,6 +1308,8 @@ payload. Bloblog uses its named-entry identity and at most 2,048 payload bytes;
 an empty payload requests catch-up for that log. An inline payload is a one-byte
 cursor text length (1–104), that many UTF-8 cursor bytes, then the encoded log batch.
 `publish_bloblog` and `get_bloblog` require the `bloblog-append-v1` service feature.
+An entry read permission refusal from `get_bloblog` returns `access_denied`
+and applies only to that read. Pending appends retain their own receipts.
 Publish carries a required canonical-base58 16-byte `append_id`, distinct from
 `operation_id`. The account, volume, log and append ID identify one logical batch.
 AP canonicalizes its entry metadata; clients use the same versioned derivation in
@@ -1315,9 +1318,16 @@ One atomic durable transition retains the canonical batch, its log position and
 append outcome before visibility or fanout. The existing bounded `PublicationAck`
 reports success; it contains no payload data. A matching repeat returns logical
 success, changed contents return `operation_conflict`, and an unresolved write
-returns `operation_uncertain`. Repeat explicitly with the same ID to resolve it.
-No background publication or reconnect resubmission is permitted. Current
-permissions and log lifetime apply on replays too. Clients cache only accepted
+returns `operation_uncertain`. A correlated `append_access_denied` or matching
+participant revocation reports a permission refusal. The guest receives the
+error and the client retains the batch for an ordered retry. An immutable ID
+conflict ends retries and retains the rejected bytes locally. Guest exit and client restart preserve
+pending intents. Each client may stage 16 data frames, retaining each final
+byte until earlier same-log appends have settled. AP charges up to 16 append
+streams per account against its global bulk budget and acquires the shared
+execution credit after receiving the complete batch. A partial frame cannot commit, even if cancellation
+closes the stream with FIN. AP requires the complete frame and clean EOF before
+acceptance. Current permissions and log lifetime apply on replays too. Clients cache only accepted
 canonical entries, and keep their local read cursor separate from AP coverage.
 
 The cursor uses the canonical base58 fields specified by `store/bloblog.rs`. Caught-up, changes and bloblog
@@ -1371,9 +1381,7 @@ belongs on the local rendering path.
 All operations use the existing authenticated AP connection. `SubscribeReplica`
 opens one reliable volume subscription, bound to the current admitted session
 and exact version, or to authenticated owner maintenance. `PublishReplica`
-submits one actual committed database delta. An object birth contains all
-initial fields in one source record within its named database. These are authorized persistent
-publications, not best-effort session messages or unrestricted raw channels.
+submits one authorized, durable database delta.
 
 ## Encrypted account records
 
@@ -1390,6 +1398,29 @@ response starts kvdb transfer; its final data is`{"root":...}` for the transferr
 snapshot on pull or durable merged state on push. `PublishAccount` takes one
 bounded delta and returns the usual `PublicationAck`. Account publication never
 confers a service database grant or access to plaintext blob keys.
+
+`compare_account_record` conditionally publishes a volume lifecycle transition in
+the authenticated account. `lifecycle_key` and `deletion_key` are distinct opaque
+32-byte account record keys in canonical base58. `expected` is the canonical
+base58 BLAKE3 digest of the observed lifecycle record's 8-byte little-endian
+originating clock followed by its original ciphertext. A null or absent
+`expected` matches a missing lifecycle record. `collect: false` writes to
+`lifecycle_key`. `collect: true` requires a digest and writes to `deletion_key`.
+The replacement's `clock` is an unsigned nonzero decimal string without leading
+zeroes. `ciphertext` is one ordinary account envelope in unpadded base64url.
+
+The AP checks both keys and writes under the account replica's ordinary writer.
+A present deletion record always wins. Otherwise the lifecycle version must
+match and the replacement clock must exceed its clock. The response data has
+`kind: "applied"` after durable commit and publication, `kind: "missing"` when
+the expected record is absent, or `kind: "current"` with `deleted`, `clock`
+and `ciphertext` for the exact winner under the same writer. A repeated request
+can thus report the original write as the current winner after a lost reply.
+The caller authenticates the returned record under the corresponding key
+before using it. Candidates stay out of local replica pushes until the AP has
+committed them. These outcomes allocate no operation receipts. All subscribers
+receive the ordinary account delta. The operation reuses the account envelope,
+request and publication limits and requires no changes to server storage.
 
 `PutAccountDisplayName` stores a readable profile name under the authenticated
 account ID. The request includes `name`, the account record's opaque 32-byte
@@ -1507,9 +1538,8 @@ data change. Remote acknowledgment does not delay local UI or local commits.
 
 ## Subscription order and initialization
 
-One volume stream orders its database changes. New objects use one creation
-event containing both catalog and initial application data, so a reader never
-observes a catalog entry whose required data has not committed. AP allocates a new opaque epoch for each subscription and a
+One volume stream orders its database changes. A receiver exposes the content of
+a named database once its backing has been verified. AP allocates a new opaque epoch for each subscription and a
 recipient-specific increasing sequence for delivered events. Filtering data
 does not create holes. A client ignores already-applied sequences; an unexpected
 epoch, forward gap or terminal event requires explicit recovery. Neither HLCs
@@ -1578,31 +1608,6 @@ merges. GUI lifetime and explicit `pb sync` cannot drive freshness. Pull remains
 for initialization, reconnect or declared gap recovery; diagnostic sync is an
 acknowledgment barrier.
 
-## Atomic creation
-
-Creation groups encode a four-byte little-endian metadata length followed by
-the metadata delta and application delta, at most 64 KiB combined. One group
-creates exactly one object: metadata contains its object/creator entries and
-optionally database/3; application data contains its matching type marker and
-initial fields. Schema/ACL changes and unrelated keys are forbidden. Validate
-the complete group before acquiring authority or transaction locks. Writer
-authorization uses current policy; application authorization uses prospective
-policy built from effective LWW metadata winners, preserving newer ACLs and
-creator attribution. Recipient validation does not impersonate the writer.
-
-Keep metadata pending while validating both deltas, commit application data
-first, verify its effective type marker, then commit metadata under the same
-authority boundary. A failed second commit leaves hidden data and requires
-recovery. On retry, if either part applies, relay both validated original
-deltas with their original clocks as one inseparable event; otherwise relay
-nothing. This exception to applied-entry capture prevents a successful retry
-from exposing metadata without the data committed by its earlier attempt.
-Projection either includes a complete readable creation or omits that creation;
-it never synthesizes newer policy into an older delta. Single-database bootstrap
-that introduces objects invalidates existing live subscriptions for recovery.
-Cover schema, ACL/revocation, consent and received changes; a checkbox-only hook
-is not complete synchronization.
-
 Private volumes use the existing authorized encrypted peer path over AP.
 A session with a bound Shared volume uses hosted replication. AP rejects
 `PeerListen` and `PeerRequest` for that session before admitting the connection
@@ -1612,7 +1617,7 @@ client-encrypted account replica. Never replicate the mixed-secret local profile
 wholesale. Preserve existing recovery bootstrap and explicit personal consent.
 
 
-Acceptance: no steady-state pull in an initialized TODO edit stream; no remote
+Acceptance: no steady-state pull in an initialized session edit stream; no remote
 acknowledgment on local commit/render; GUI-closed and CLI-only progress; correct
 ordering, duplicate, reconnect, overflow, revocation and partial-access behavior;
 bounded memory/fanout and fair local input during stalled peers and bulk work.
@@ -1974,3 +1979,23 @@ Native status exposes names by session ID and build states by build hash. Missin
 downloading, unreadable, invalid and download-failed states are distinct; failed
 transfers carry their dependency error. Connected clients eagerly fetch missing
 builds referenced by saved sessions without waiting for an open or volume bootstrap.
+
+### Garden filesystem invitation consent
+
+The optional `garden-fs-invitation.v1` feature provides
+`accept_garden_filesystem_invitation(operation_id, offer, acceptance)`.
+The offer and acceptance are lowercase hexadecimal encodings of 168 and 64 bytes.
+The authenticated recipient signs the entire owner-signed offer. A successful
+reply contains `attestation`, a lowercase hexadecimal encoding of 168 bytes.
+The issuer returns the registered account signing keys only after verifying
+both signatures and matching the target to the authenticated principal.
+
+The offer prefix is `GRDNOFR1 || owner_id[16] || recipient_id[16] ||
+SHA256(signed_bootstrap)[32] || random_nonce[32]`. Append the owner's 64-byte
+Ed25519 signature. For a filesystem account signature the signed message is
+`SHA256("garden.fs.account.v1\0" || purpose[1] || account_id[16] ||
+SHA256(statement)[32])`. Purpose 4 signs the offer prefix, purpose 5 the
+entire signed offer. The receipt prefix is `GRDNCNS1 || SHA256(offer)[32] ||
+owner_verifier[32] || recipient_verifier[32]`. Append the Playbit issuer's
+64-byte Ed25519 signature over this prefix. A verifier pins the issuer through
+its environment and checks the exact offer before using either account key.

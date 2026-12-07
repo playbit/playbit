@@ -104,7 +104,7 @@ impl LocalStore {
         if !self.has_automatic_scopes(&retained.id)? {
             return self.admit_binding(access, volume);
         }
-        let operations = self.access_operations(access, volume)?;
+        let operations = self.lock_access_dependencies(access, volume, self.is_incognito())?;
         let _guards = operations.lock()?;
         self.require_account_authority()?;
         let current = self.session(&retained.id)?;
@@ -117,12 +117,16 @@ impl LocalStore {
             return Err(Error::AccessDenied("retained File binding changed"));
         }
         if volume == current.root_volume && self.has_implicit_local_root(&current)? {
+            if self.is_incognito() {
+                self.check_incognito_binding(access, retained, None)?;
+            }
             if current.shared_volume.is_some() && self.shared_session_initialized(&current.id)? {
                 self.check_participant(current.replica_volume(), access.account)?;
                 self.check_dependency_authority(access.account, current.replica_volume())?;
             }
             return Ok(());
         }
+        self.incognito_permission(access, volume, None, Permission::Read)?;
         self.admit_access_with_file_session(access, &self.index(volume)?, Some(retained))?;
         self.check_dependency_authority(access.account, volume)?;
         if current.replica_volume() != volume
@@ -228,7 +232,7 @@ impl LocalStore {
         snapshot.authorize_namespace(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), entry.id, Permission::Read)?,
             entry.id,
             Permission::Read,
         )?;
@@ -285,7 +289,7 @@ impl LocalStore {
             snapshot.authorize_retained_read(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), parent, Permission::Read)?,
                 parent,
             )?;
         }
@@ -325,7 +329,7 @@ impl LocalStore {
             IndexSnapshot::new(db.begin_read()?).authorize_retained_read(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), parent, Permission::Read)?,
                 parent,
             )?;
         }
@@ -438,7 +442,7 @@ impl LocalStore {
         snapshot.authorize_namespace(
             policy.volume(),
             policy.default_permissions(),
-            self.data_actor(access, policy.volume())?,
+            self.entry_actor(access, policy.volume(), entry.id, Permission::Write)?,
             entry.id,
             Permission::Write,
         )?;
@@ -507,7 +511,7 @@ impl LocalStore {
             snapshot.authorize_retained_read(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), directory, Permission::Read)?,
                 directory,
             )?;
         }
@@ -531,7 +535,7 @@ impl LocalStore {
             snapshot.authorize_namespace(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), target.entry, Permission::Write)?,
                 target.entry,
                 Permission::Write,
             )?;
@@ -562,7 +566,7 @@ impl LocalStore {
                 snapshot.authorize_namespace(
                     policy.volume(),
                     policy.default_permissions(),
-                    self.data_actor(access, policy.volume())?,
+                    self.entry_actor(access, policy.volume(), parent, Permission::Write)?,
                     parent,
                     Permission::Write,
                 )?;
@@ -582,7 +586,7 @@ impl LocalStore {
                 snapshot.authorize_namespace(
                     policy.volume(),
                     policy.default_permissions(),
-                    self.data_actor(access, policy.volume())?,
+                    self.entry_actor(access, policy.volume(), *parent, Permission::Write)?,
                     *parent,
                     Permission::Write,
                 )?;
@@ -633,7 +637,7 @@ impl LocalStore {
             snapshot.authorize_retained_read(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), parent, Permission::Read)?,
                 parent,
             )?;
         }
@@ -644,7 +648,7 @@ impl LocalStore {
             snapshot.authorize_staged_write(
                 policy.volume(),
                 policy.default_permissions(),
-                self.data_actor(access, policy.volume())?,
+                self.entry_actor(access, policy.volume(), target.entry, Permission::Write)?,
                 target.entry,
             )
         }

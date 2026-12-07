@@ -34,7 +34,7 @@ pub struct RecoveryState {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CatalogVolume {
+pub(super) struct CatalogVolume {
     volume: Volume,
     credentials: Credentials,
 }
@@ -47,6 +47,42 @@ pub(super) struct RecoveryCatalog {
     invitations: Vec<Invitation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     scopes: Vec<AppScope>,
+}
+
+/// The account authenticated this credential pair. Only the owner AP snapshot
+/// can establish which independently initialized World the service retained.
+pub(crate) struct WorldRecovery {
+    pub volume: Volume,
+    pub credentials: Credentials,
+    pub scope: AppScope,
+}
+
+const WORLD_HANDOFF: &str = "world-credential-handoff/";
+
+pub(super) fn world_handoff_key(volume: Id) -> String {
+    format!("{WORLD_HANDOFF}{volume}")
+}
+
+pub(super) fn world_handoff_digest(
+    account: Id,
+    volume: Id,
+    previous: &Credentials,
+    installed: &Credentials,
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("app.playbit.world-credential-handoff.v1");
+    hash.update(account.as_bytes());
+    hash.update(volume.as_bytes());
+    for pair in [previous, installed] {
+        hash.update(&pair.database_key);
+        hash.update(&pair.blob_key);
+    }
+    *hash.finalize().as_bytes()
+}
+
+impl WorldRecovery {
+    pub(super) fn new(volume: &Volume, credentials: &Credentials, scope: &AppScope) -> Self {
+        Self { volume: volume.clone(), credentials: credentials.clone(), scope: scope.clone() }
+    }
 }
 
 impl RecoveryCatalog {
@@ -293,6 +329,9 @@ impl LocalStore {
     /// Stable credential-only catalog. Original invitations carry immutable
     /// bootstrap identities; current version adoption stays with AP authority.
     pub fn recovery_catalog(&self) -> Result<Vec<u8>> {
+        if self.is_incognito() {
+            return Err(Error::AccessDenied("incognito store has no recovery catalog"));
+        }
         let _guard = self.lock_profile()?;
         self.export_recovery_catalog()
     }
@@ -340,19 +379,154 @@ impl LocalStore {
         encode(&RecoveryCatalog { account: self.account.id, volumes, invitations, scopes })
     }
 
+    #[cfg(any(test, feature = "connected-engine"))]
+    pub(crate) fn has_superseded_recovery_credentials(&self) -> Result<bool> {
+        let snapshot = self.metadata.begin_read()?;
+        for prefix in [WORLD_HANDOFF.as_bytes(), b"deleted-volume/"] {
+            if snapshot.next_key(prefix, false)?.is_some_and(|key| key.starts_with(prefix)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A decrypted outgoing backup can predate a verified handoff or account
+    /// deletion. Preserve its exact ciphertext for replay when neither applies.
+    #[cfg(any(test, feature = "connected-engine"))]
+    pub(crate) fn normalize_recovery_backup(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _guard = self.lock_profile()?;
+        if !self.has_superseded_recovery_credentials()? {
+            return Ok(None);
+        }
+        let mut catalog = RecoveryCatalog::parse(bytes, self.account.id)?;
+        let removed = self.filter_deleted_capabilities(&mut catalog)?;
+        let replaced = self.correct_superseded_worlds(&mut catalog)?;
+        if removed || replaced { Ok(Some(encode(&catalog)?)) } else { Ok(None) }
+    }
+
+    pub(super) fn correct_superseded_worlds(&self, catalog: &mut RecoveryCatalog) -> Result<bool> {
+        let scopes = catalog
+            .scopes
+            .iter()
+            .map(|scope| Ok((scope.logical_key()?, scope)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut corrected = BTreeMap::new();
+        let snapshot = self.metadata.begin_read()?;
+        for item in &mut catalog.volumes {
+            let id = item.volume.id;
+            let proof_key = world_handoff_key(id);
+            let Some(length) = snapshot.value_len(proof_key.as_bytes())? else { continue };
+            if length != 32 {
+                return Err(Error::corrupt("invalid World credential handoff digest"));
+            }
+            self.require_volume_available(id)?;
+            let current = self.credentials(id)?;
+            if current == item.credentials {
+                continue;
+            }
+            let proof = snapshot
+                .get(proof_key.as_bytes())?
+                .ok_or(Error::corrupt("missing World credential handoff"))?;
+            let scope = scopes.get(&format!("automatic-world/{id}")).copied();
+            let Some(scope @ AppScope::World { app, .. }) = scope else {
+                return Err(Error::AccessDenied(
+                    "credential record lacks its original World scope",
+                ));
+            };
+            if proof.as_ref()
+                != world_handoff_digest(self.account.id, id, &item.credentials, &current)
+                || self
+                    .conflicting_hosted_world(WorldRecovery::new(
+                        &item.volume,
+                        &item.credentials,
+                        scope,
+                    ))?
+                    .is_none()
+            {
+                return Err(Error::AccessDenied(
+                    "credentials differ from the proven World handoff",
+                ));
+            }
+            item.credentials = current;
+            corrected.insert(id, (item, app));
+        }
+        for invitation in &mut catalog.invitations {
+            if let Some((item, app)) = corrected.get(&invitation.session.replica_volume()) {
+                let scope =
+                    scopes.get(&format!("automatic-session/{}", invitation.session.id)).copied();
+                self.correct_superseded_invitation(invitation, item, app, scope)?;
+            }
+        }
+        Ok(!corrected.is_empty())
+    }
+
+    fn correct_superseded_invitation(
+        &self,
+        invitation: &mut Invitation,
+        world: &CatalogVolume,
+        app: &crate::package::AppIdentity,
+        scope: Option<&AppScope>,
+    ) -> Result<()> {
+        let id = &invitation.session.id;
+        let original = self.stored_session(id)?.invitation;
+        if invitation.session.creator != self.account.id
+            || invitation.session.app != *app
+            || invitation.shared.is_some()
+            || invitation.root.as_ref().is_none_or(|root| !root.same_identity(&world.volume))
+            || !invitation.session.same_identity(&original.session)
+            || invitation.seed != original.seed
+            || original.root_credentials.as_ref() != Some(&world.credentials)
+            || scope.is_none()
+            || self.session_scopes(id)?.as_ref() != scope
+            || self.session_denial(id)?.is_some()
+        {
+            return Err(Error::AccessDenied(
+                "credentials differ from the original World invitation",
+            ));
+        }
+        invitation.root_credentials = Some(world.credentials.clone());
+        Ok(())
+    }
+
     /// Union both devices' capabilities. Existing local session adoption and
     /// volume presentation win; incompatible keys always fail explicitly.
     pub fn merge_recovery_catalog(&self, remote: &[u8]) -> Result<Vec<u8>> {
         let _guard = self.lock_profile()?;
-        self.merge_catalog(remote)
-    }
-
-    fn merge_catalog(&self, remote: &[u8]) -> Result<Vec<u8>> {
         let remote = RecoveryCatalog::parse(remote, self.account.id)?;
         let local = RecoveryCatalog::parse(&self.export_recovery_catalog()?, self.account.id)?;
-        let mut volumes: BTreeMap<_, _> =
-            remote.volumes.into_iter().map(|item| (item.volume.id, item)).collect();
-        for item in local.volumes {
+        encode(&self.merge_catalogs(remote, local)?)
+    }
+
+    /// Preserve capabilities that only the pending upload knew. Later vault
+    /// presentation and then local adoption take precedence under the same
+    /// immutable-key checks as an ordinary two-device backup.
+    #[cfg(any(test, feature = "connected-engine"))]
+    pub(crate) fn merge_recovery_catalog_with_pending(
+        &self,
+        latest: Option<&[u8]>,
+        normalized_pending: &[u8],
+    ) -> Result<Vec<u8>> {
+        let _guard = self.lock_profile()?;
+        let mut remote = RecoveryCatalog::parse(normalized_pending, self.account.id)?;
+        if let Some(latest) = latest {
+            remote =
+                self.merge_catalogs(remote, RecoveryCatalog::parse(latest, self.account.id)?)?;
+        }
+        let local = RecoveryCatalog::parse(&self.export_recovery_catalog()?, self.account.id)?;
+        encode(&self.merge_catalogs(remote, local)?)
+    }
+
+    fn merge_catalogs(
+        &self,
+        mut remote: RecoveryCatalog,
+        local: RecoveryCatalog,
+    ) -> Result<RecoveryCatalog> {
+        remote.volumes.extend(local.volumes);
+        remote.scopes.extend(local.scopes);
+        remote.invitations.extend(local.invitations);
+        self.filter_deleted_capabilities(&mut remote)?;
+        let mut volumes = BTreeMap::<Id, CatalogVolume>::new();
+        for item in remote.volumes {
             if let Some(other) = volumes.get(&item.volume.id)
                 && (other.volume.owner != item.volume.owner
                     || other.credentials != item.credentials)
@@ -362,35 +536,15 @@ impl LocalStore {
             volumes.insert(item.volume.id, item);
         }
         let mut invitations: BTreeMap<String, Invitation> = BTreeMap::new();
-        let mut retained = BTreeMap::new();
-        for (id, item) in volumes {
-            if !self.volume_deleted(id)? {
-                retained.insert(id, item);
-            }
-        }
-        let volumes = retained;
         let mut scopes = BTreeMap::new();
-        for scope in remote.scopes.into_iter().chain(local.scopes) {
-            if let AppScope::World { app, .. } = &scope
-                && self.volume_deleted(self.automatic_volume_id(
-                    app,
-                    None,
-                    crate::package::AutomaticVolumeRole::Root,
-                )?)?
-            {
-                continue;
-            }
+        for scope in remote.scopes {
             let key = scope.logical_key()?;
             if scopes.get(&key).is_some_and(|other| other != &scope) {
                 return Err(Error::InvalidInput("recovered app scope conflicts with this device"));
             }
             scopes.insert(key, scope);
         }
-        for invitation in remote.invitations.into_iter().chain(local.invitations) {
-            if self.volume_deleted(invitation.session.replica_volume())? {
-                scopes.remove(&format!("automatic-session/{}", invitation.session.id));
-                continue;
-            }
+        for invitation in remote.invitations {
             if let Some(other) = invitations.get(&invitation.session.id) {
                 // A selector can change through an authorized session update;
                 // the session's keys and data bindings cannot change with it.
@@ -405,7 +559,7 @@ impl LocalStore {
             }
             invitations.insert(invitation.session.id.clone(), invitation);
         }
-        encode(&RecoveryCatalog {
+        Ok(RecoveryCatalog {
             account: self.account.id,
             volumes: volumes.into_values().collect(),
             invitations: invitations.into_values().collect(),
@@ -413,10 +567,197 @@ impl LocalStore {
         })
     }
 
+    /// The account tombstone retires the volume, its invitations, and their
+    /// automatic scopes before comparing any formerly issued key pairs.
+    pub(super) fn filter_deleted_capabilities(
+        &self,
+        catalog: &mut RecoveryCatalog,
+    ) -> Result<bool> {
+        let snapshot = self.metadata.begin_read()?;
+        let prefix = b"deleted-volume/";
+        if !snapshot.next_key(prefix, false)?.is_some_and(|key| key.starts_with(prefix)) {
+            return Ok(false);
+        }
+        let mut deleted = BTreeSet::new();
+        for item in &catalog.volumes {
+            if snapshot.has(format!("deleted-volume/{}", item.volume.id).as_bytes())? {
+                deleted.insert(item.volume.id);
+            }
+        }
+        catalog.volumes.retain(|item| !deleted.contains(&item.volume.id));
+        let mut deleted_sessions = BTreeSet::new();
+        catalog.invitations.retain(|invitation| {
+            let keep = !deleted.contains(&invitation.session.replica_volume());
+            if !keep {
+                deleted_sessions.insert(invitation.session.id.clone());
+            }
+            keep
+        });
+        let mut removed = !deleted.is_empty();
+        let mut kept = Vec::new();
+        for scope in catalog.scopes.drain(..) {
+            let retire = match &scope {
+                AppScope::World { app, .. } => {
+                    let id = self.automatic_volume_id(
+                        app,
+                        None,
+                        crate::package::AutomaticVolumeRole::Root,
+                    )?;
+                    snapshot.has(format!("deleted-volume/{id}").as_bytes())?
+                }
+                AppScope::Session { id, .. } => deleted_sessions.contains(id),
+            };
+            if retire {
+                removed = true;
+            } else {
+                kept.push(scope);
+            }
+        }
+        catalog.scopes = kept;
+        Ok(removed)
+    }
+
+    // A root-backed owner invitation can arrive before the account's World
+    // record. It carries the same pair, but must name the locally derived World.
+    pub(super) fn conflicting_hosted_world(
+        &self,
+        candidate: WorldRecovery,
+    ) -> Result<Option<WorldRecovery>> {
+        let WorldRecovery { volume, credentials, scope } = &candidate;
+        let AppScope::World { app, .. } = scope else { return Ok(None) };
+        if app.publisher != self.account.id
+            || volume.owner != app.publisher
+            || !volume.share_key_with_service
+            || volume.personal
+            || volume.id
+                != self.automatic_volume_id(app, None, crate::package::AutomaticVolumeRole::Root)?
+            || self.automatic_binding(volume.id)?.is_none()
+            || self.volume_deleted(volume.id)?
+            || self.uses_world_projection(volume.id)?
+        {
+            return Ok(None);
+        }
+        self.validate_app_scope(scope)?;
+        if get::<AppScope>(&self.metadata, scope.logical_key()?.as_bytes())?.as_ref() != Some(scope)
+            || credentials.database_key == credentials.blob_key
+            || !self.volume(volume.id)?.same_identity(volume)
+        {
+            return Err(Error::AccessDenied("recovered World descriptor differs"));
+        }
+        let local = self.credentials(volume.id)?;
+        if local == *credentials {
+            return Ok(None);
+        }
+        if local.database_key == credentials.database_key {
+            return Err(Error::AccessDenied("World blob keys differ for the same database key"));
+        }
+        Ok(Some(candidate))
+    }
+
+    pub(super) fn hosted_world_conflict(
+        &self,
+        catalog: &RecoveryCatalog,
+    ) -> Result<Option<WorldRecovery>> {
+        let ([item], [scope]) = (catalog.volumes.as_slice(), catalog.scopes.as_slice()) else {
+            return Ok(None);
+        };
+        if let AppScope::Session { .. } = scope {
+            let [invitation] = catalog.invitations.as_slice() else { return Ok(None) };
+            let session = &invitation.session;
+            if session.creator != self.account.id
+                || session.shared_volume.is_some()
+                || session.app.publisher != self.account.id
+                || session.root_volume != item.volume.id
+            {
+                return Ok(None);
+            }
+            let Some(world @ AppScope::World { .. }) =
+                get(&self.metadata, format!("automatic-world/{}", item.volume.id).as_bytes())?
+            else {
+                return Ok(None);
+            };
+            if !matches!(&world, AppScope::World { app, .. } if *app == session.app) {
+                return Ok(None);
+            }
+            return self.conflicting_hosted_world(WorldRecovery::new(
+                &item.volume,
+                &item.credentials,
+                &world,
+            ));
+        }
+        self.conflicting_hosted_world(WorldRecovery::new(&item.volume, &item.credentials, scope))
+    }
+
+    #[cfg(feature = "connected-engine")]
+    pub(crate) fn recovered_worlds(&self, bytes: &[u8]) -> Result<Vec<WorldRecovery>> {
+        let mut catalog = RecoveryCatalog::parse(bytes, self.account.id)?;
+        let mut conflicts = Vec::new();
+        let _profile = self.lock_profile()?;
+        self.filter_deleted_capabilities(&mut catalog)?;
+        let mut scopes = BTreeMap::new();
+        for scope in &catalog.scopes {
+            if let AppScope::World { app, .. } = scope {
+                let id =
+                    self.automatic_volume_id(app, None, crate::package::AutomaticVolumeRole::Root)?;
+                scopes.insert(id, scope);
+            }
+        }
+        self.validate_catalog_with(&catalog, |item| {
+            let Some(scope) = scopes.get(&item.volume.id) else { return Ok(false) };
+            let Some(candidate) = self.conflicting_hosted_world(WorldRecovery::new(
+                &item.volume,
+                &item.credentials,
+                scope,
+            ))?
+            else {
+                return Ok(false);
+            };
+            conflicts.push(candidate);
+            Ok(true)
+        })?;
+        Ok(conflicts)
+    }
+
     /// Validate only identities named by the incoming catalog. Call while the
     /// profile gate is held, before file preparation and again before adoption.
     /// Unrelated local records do not participate in a remote envelope's limit.
     pub(super) fn validate_incoming_catalog(&self, catalog: &RecoveryCatalog) -> Result<()> {
+        self.validate_catalog_with(catalog, |_| Ok(false))
+    }
+
+    pub(super) fn correct_world_invitation(
+        &self,
+        mut invitation: Invitation,
+        volume: &Volume,
+        previous: &Credentials,
+        canonical: &Credentials,
+    ) -> Result<Invitation> {
+        if invitation.session.creator != self.account.id
+            || self.automatic_volume_id(
+                &invitation.session.app,
+                None,
+                crate::package::AutomaticVolumeRole::Root,
+            )? != volume.id
+            || self.session_denial(&invitation.session.id)?.is_some()
+            || self.session_scopes(&invitation.session.id)?.is_none()
+            || invitation.shared.is_some()
+            || invitation.root.as_ref().is_none_or(|root| !root.same_identity(volume))
+            || invitation.root_credentials.as_ref() != Some(previous)
+        {
+            return Err(Error::AccessDenied(
+                "World session credential recovery requires its original owner binding",
+            ));
+        }
+        invitation.root_credentials = Some(canonical.clone());
+        invitation.validate()?;
+        Ok(invitation)
+    }
+
+    pub(super) fn validate_catalog_with(
+        &self,
+        catalog: &RecoveryCatalog,
+        mut recoverable: impl FnMut(&CatalogVolume) -> Result<bool>,
+    ) -> Result<()> {
         for scope in &catalog.scopes {
             self.validate_app_scope(scope)?;
             if let AppScope::Session { id, .. } = scope {
@@ -432,6 +773,7 @@ impl LocalStore {
                 }
             }
         }
+        let mut repairs = BTreeMap::new();
         let local = self.metadata.begin_read()?;
         for item in &catalog.volumes {
             if let Some(bytes) = local.get(format!("volume/{}", item.volume.id).as_bytes())? {
@@ -448,35 +790,69 @@ impl LocalStore {
                     }
                 };
                 if !keys_match {
-                    return Err(Error::InvalidInput(
-                        "recovered volume keys conflict with this device",
-                    ));
+                    if !recoverable(item)? {
+                        return Err(Error::InvalidInput(
+                            "recovered volume keys conflict with this device",
+                        ));
+                    }
+                    repairs.insert(volume.id, item);
                 }
             }
         }
         for incoming in &catalog.invitations {
-            if self
-                .local_session(&incoming.session.id)?
-                .is_some_and(|local| !local.session.same_identity(&incoming.session))
-            {
-                return Err(Error::AccessDenied("recovery changes an existing local session"));
-            }
-            let Some(bytes) = local.get(format!("session/{}", incoming.session.id).as_bytes())?
-            else {
-                continue;
-            };
-            let stored: StoredSession = decode(&bytes)?;
-            let original = &stored.invitation;
-            if !same_session_identity(&stored.session, &incoming.session)
-                || !same_session_identity(&original.session, &incoming.session)
-                || original.seed != incoming.seed
-                || original.replica_credentials()? != incoming.replica_credentials()?
-            {
-                return Err(Error::InvalidInput(
-                    "recovered session keys conflict with this device",
-                ));
-            }
+            self.validate_catalog_invitation(
+                &local,
+                incoming,
+                &catalog.scopes,
+                repairs.get(&incoming.session.root_volume).copied(),
+            )?;
         }
+        Ok(())
+    }
+
+    fn validate_catalog_invitation(
+        &self,
+        local: &kvdb::ReadTxn<'_, RedbStorage>,
+        incoming: &Invitation,
+        scopes: &[AppScope],
+        repair: Option<&CatalogVolume>,
+    ) -> Result<()> {
+        let id = &incoming.session.id;
+        if self
+            .local_session(id)?
+            .is_some_and(|local| !local.session.same_identity(&incoming.session))
+        {
+            return Err(Error::AccessDenied("recovery changes an existing local session"));
+        }
+        let Some(bytes) = local.get(format!("session/{id}").as_bytes())? else {
+            return Ok(());
+        };
+        let stored: StoredSession = decode(&bytes)?;
+        let original = stored.invitation;
+        let conflict = Error::InvalidInput("recovered session keys conflict with this device");
+        if !same_session_identity(&stored.session, &incoming.session)
+            || !same_session_identity(&original.session, &incoming.session)
+            || original.seed != incoming.seed
+        {
+            return Err(conflict);
+        }
+        if original.replica_credentials()? == incoming.replica_credentials()? {
+            return Ok(());
+        }
+        // Only discovery can admit this exact key transition. Import rechecks
+        // the stored invitation with no repair candidates after AP installation.
+        let Some(world) = repair else { return Err(conflict) };
+        if !stored.session.same_identity(&incoming.session)
+            || !original.session.same_identity(&incoming.session)
+            || incoming.shared.is_some()
+            || !incoming.replica_volume()?.same_identity(&world.volume)
+            || incoming.root_credentials.as_ref() != Some(&world.credentials)
+            || !self.session_scopes(id)?.is_some_and(|scope| scopes.contains(&scope))
+        {
+            return Err(conflict);
+        }
+        let previous = self.credentials(world.volume.id)?;
+        self.correct_world_invitation(original, &world.volume, &previous, &world.credentials)?;
         Ok(())
     }
 
@@ -515,7 +891,7 @@ impl LocalStore {
         let _timing = crate::trace::Interval::new("recovery.import");
         // Validate incoming credentials before preparing files. The
         // profile gate is never held while waiting for a volume or filesystem.
-        let catalog = self.prepare_credential_import(prepare_catalog)?;
+        let mut catalog = self.prepare_credential_import(prepare_catalog)?;
         // Directory changes participate in the same volume admission gate as
         // ordinary writes and incoming replication. Always acquire it before
         // the profile lock, including when a withdrawal raced file preparation.
@@ -529,6 +905,7 @@ impl LocalStore {
         let _profile = self.lock_profile()?;
         drop(profile_wait);
         let _adoption = crate::trace::Interval::new("recovery.import_adoption");
+        self.filter_deleted_capabilities(&mut catalog)?;
         self.validate_incoming_catalog(&catalog)?;
         let sessions = self.recovered_absent_sessions(&catalog)?;
         if !catalog.scopes.is_empty() {
@@ -568,8 +945,9 @@ impl LocalStore {
     ) -> Result<RecoveryCatalog> {
         let catalog = {
             let _timing = crate::trace::Interval::new("recovery.import_preflight");
-            let catalog = prepare_catalog()?;
+            let mut catalog = prepare_catalog()?;
             let _profile = self.lock_profile()?;
+            self.filter_deleted_capabilities(&mut catalog)?;
             self.validate_incoming_catalog(&catalog)?;
             if catalog
                 .invitations

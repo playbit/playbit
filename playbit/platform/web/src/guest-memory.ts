@@ -72,7 +72,7 @@ export class Input {
     constructor(memory: WebAssembly.Memory, outputs: readonly Region[] = []) { this.memory = memory; this.outputs = outputs; }
     private append(data: Uint8Array<ArrayBuffer>, alignment: number) {
         const offset = Math.ceil(this.length / alignment) * alignment;
-        if (offset + data.length > 1048576 + 256 * (40 + 7) + 4096 * 80 + 128) throw new AbiError(-9);
+        if (offset + data.length > 1048576) throw new AbiError(-9);
         const part = { offset: data.length ? offset : 0, bytes: data };
         this.length = offset + data.length; this.parts.push(part); return part;
     }
@@ -112,7 +112,7 @@ export class Input {
         return this.append(entry, ABI.entryHandle.alignment).offset;
     }
     text(pointer: number, length: number, limit: number): number { return this.copy(pointer, length, 1, 1, limit).offset; }
-    ids(pointer: number, count: number, limit = 256): number { return this.copy(pointer, count, 16, 1, limit).offset; }
+    id(pointer: number): number { return this.copy(pointer, 1, 16, 1, 1).offset; }
     blobs(pointer: number, count: number, stride: number): number {
         count >>>= 0;
         if (!count) throw new AbiError(-3);
@@ -129,51 +129,6 @@ export class Input {
         }
         return records.offset;
     }
-    changes(pointer: number, count: number, stride: number): number {
-        count >>>= 0;
-        const fields = this.records(pointer, count, stride, ABI.fieldInput, 256), fieldsView = new DataView(fields.bytes.buffer);
-        let valuesLeft = 4096, bytesLeft = 1048576;
-        for (let i = 0; i < count; i++) {
-            const size = fieldsView.getUint32(i * 40 + 28, true);
-            if (size > valuesLeft) throw new AbiError(-9); valuesLeft -= size;
-        }
-        for (let i = 0; i < count; i++) {
-            const base = i * 40, size = fieldsView.getUint32(base + 28, true);
-            const values = this.records(fieldsView.getUint32(base + 24, true), size, fieldsView.getUint32(base + 32, true), ABI.valueInput, 4096);
-            fieldsView.setUint32(base + 24, values.offset, true); fieldsView.setUint32(base + 32, 80, true);
-            const valuesView = new DataView(values.bytes.buffer);
-            for (let j = 0; j < size; j++) {
-                const start = j * 80, kind = valuesView.getUint32(start + 8, true);
-                if (kind !== 1 && kind !== 5) continue;
-                const length = valuesView.getUint32(start + 12, true);
-                if (length > bytesLeft) throw new AbiError(-9); bytesLeft -= length;
-                const payload = this.copy(valuesView.getUint32(start + 72, true), length, 1, 1, bytesLeft + length);
-                valuesView.setUint32(start + 72, payload.offset, true);
-            }
-        }
-        return fields.offset;
-    }
-    schema(pointer: number, count: number, stride: number): number {
-        const types = this.records(pointer, count, stride, ABI.schemaTypeInput, 256), data = new DataView(types.bytes.buffer);
-        let fieldsLeft = 4096, bytesLeft = 1048576;
-        for (let i = 0; i < count; i++) {
-            const fields = data.getUint32(i * 48 + 36, true);
-            if (fields > fieldsLeft) throw new AbiError(-9); fieldsLeft -= fields;
-        }
-        const text = (data: DataView, base: number) => {
-            const length = data.getUint32(base + 28, true);
-            if (length > 255 || length > bytesLeft) throw new AbiError(-3); bytesLeft -= length;
-            data.setUint32(base + 24, this.copy(data.getUint32(base + 24, true), length, 1, 1, 255).offset, true);
-        };
-        for (let i = 0; i < count; i++) {
-            const base = i * 48; text(data, base);
-            const fields = this.records(data.getUint32(base + 32, true), data.getUint32(base + 36, true), data.getUint32(base + 40, true), ABI.schemaFieldInput, 256);
-            data.setUint32(base + 32, fields.offset, true); data.setUint32(base + 40, 56, true);
-            const records = new DataView(fields.bytes.buffer);
-            for (let j = 0; j < fields.bytes.length / 56; j++) text(records, j * 56);
-        }
-        return types.offset;
-    }
     kvQuery(pointer: number, kind: 'keys' | 'read', continued = false): number {
         const read = kind === 'read', record = this.one(pointer, read ? ABI.kvRead : ABI.kvQuery), data = new DataView(record.bytes.buffer), root = read ? 24 : 8;
         const present = data.getUint32(read ? 20 : 44, true), limit = data.getUint32(read ? 16 : 48, true);
@@ -182,10 +137,6 @@ export class Input {
             || !limit || limit > (read ? 61440 : 64) || (continued && !present)) throw new AbiError(-3);
         if (read) { const offset = data.getBigUint64(8, true); if (offset > 4194304n || (offset !== 0n && !present)) throw new AbiError(-3); }
         return record.offset;
-    }
-    query(pointer: number): number {
-        const query = this.one(pointer, ABI.query), data = new DataView(query.bytes.buffer);
-        data.setUint32(48, this.ids(data.getUint32(48, true), data.getUint32(52, true)), true); return query.offset;
     }
     finish(): Uint8Array<ArrayBuffer> {
         const result = new Uint8Array(this.length); for (const part of this.parts) result.set(part.bytes, part.offset); return result;

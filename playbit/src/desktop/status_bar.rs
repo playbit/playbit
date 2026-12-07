@@ -75,7 +75,7 @@ impl Shell {
         let status = status(
             self.engine_recovering,
             *self.sending_crash_reports.read(cx),
-            &self.last_transfer,
+            self.visible_transfer().unwrap_or(&TransferStatus::default()),
         )?;
         let sp = |n| zoom::pixels(window, n);
         let foreground = gpui::Hsla::from(rgba(theme.color(Role::Text).0)).alpha(0.8);

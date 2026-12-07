@@ -50,12 +50,6 @@ impl TryFrom<i32> for HostPlatform {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum HostLimit {
-    /// Maximum requested records per query page, including IDs-only queries.
-    QueryRecords = 1,
-    /// Aggregate logical value bytes per query page: text/bytes lengths,
-    /// bool=1, integer/float=8, reference=32, file metadata=40. Record framing,
-    /// scratch and app allocations are separate; queries may return fewer rows.
-    QueryValueBytes = 2,
     /// Maximum encoded bytes for one ViewSubmit, including scene framing.
     /// This is not a node, text, renderer-feature or total-memory guarantee.
     ViewBytes = 3,

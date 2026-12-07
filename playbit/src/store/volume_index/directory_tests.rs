@@ -162,7 +162,7 @@ fn maximum_page_and_ancestry_fit_the_existing_serialized_credit() {
                 id: id(number as u64),
                 parent: Some(id(1)),
                 name: name.clone(),
-                kind: crate::store::EntryType::ObjectDb,
+                kind: crate::store::EntryType::KvDb,
                 protocol: Some(DatabaseProtocol::BlobLog),
                 deleted: false,
                 name_conflict: false,

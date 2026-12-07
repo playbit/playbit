@@ -7,7 +7,6 @@ pub(super) enum Text {
     StatusBar,
     SidebarTitle,
     ReleaseChannel,
-    ChannelSwitch,
     JoinDialogTitle,
     AppRemovalTitle,
     AppRemovalDetail,

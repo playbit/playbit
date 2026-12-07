@@ -1,7 +1,10 @@
 //! Duplicate a consistent authorized cut into unpublished, independently keyed
 //! storage. Publish its account identity only after every live entry is durable.
 use super::*;
-use crate::store::volume_index::{self, DatabaseProtocol, EntryInfo};
+use crate::store::{
+    EntryId, validate_legacy_backing,
+    volume_index::{self, DatabaseProtocol, EntryInfo},
+};
 
 const DUPLICATION_INTENT: &[u8] = b"duplicating-volume";
 
@@ -56,20 +59,12 @@ impl LocalStore {
             let mut pending = snapshot.children(None)?;
             while let Some(header) = pending.pop() {
                 let entry = snapshot.live_entry(header.id)?;
-                let mut info = EntryInfo {
-                    namespace: volume_index::namespace::Birth {
-                        parent: header.parent,
-                        ..Default::default()
-                    },
-                    origin: volume_index::namespace::Origin {
-                        installation: self.installation(),
-                        label: None,
-                    },
-                    name: header.name,
-                    initial_permissions: EntryAcl::Inherit,
-                    created_revision: crate::store::EntryId::generate()?,
-                    ..entry.info
+                let legacy_schema = if entry.info.protocol == Some(DatabaseProtocol::Kvdb) {
+                    snapshot.legacy_object_schema(header.id)?
+                } else {
+                    None
                 };
+                let mut info = self.duplicate_entry_info(entry.info, header.parent, header.name)?;
                 if matches!(info.kind, EntryKind::Blob { .. }) {
                     let version = snapshot.blob_version(
                         EntryAddress { volume: source.volume, entry: header.id },
@@ -97,10 +92,16 @@ impl LocalStore {
                         credentials,
                         header.id,
                         info.protocol,
+                        legacy_schema.is_some(),
                     )?;
                 }
                 let mut tx = index.begin_write(now_unix_secs())?;
-                volume_index::create(&mut tx, header.id, &info)?;
+                volume_index::create_database_copy(
+                    &mut tx,
+                    header.id,
+                    &info,
+                    legacy_schema.as_ref(),
+                )?;
                 if !matches!(info.kind, EntryKind::Directory {}) {
                     volume_index::mark_backing_ready(&mut tx, header.id)?;
                 }
@@ -110,6 +111,25 @@ impl LocalStore {
         })?;
         drop(index);
         initialization::sync_directory(directory)
+    }
+
+    fn duplicate_entry_info(
+        &self,
+        info: EntryInfo,
+        parent: Option<EntryId>,
+        name: String,
+    ) -> Result<EntryInfo> {
+        Ok(EntryInfo {
+            namespace: volume_index::namespace::Birth { parent, ..Default::default() },
+            origin: volume_index::namespace::Origin {
+                installation: self.installation(),
+                label: None,
+            },
+            name,
+            initial_permissions: EntryAcl::Inherit,
+            created_revision: EntryId::generate()?,
+            ..info
+        })
     }
 
     fn publish_duplicate(
@@ -202,6 +222,7 @@ fn copy_backing(
     credentials: &Credentials,
     entry: crate::store::EntryId,
     protocol: Option<DatabaseProtocol>,
+    legacy_object: bool,
 ) -> Result<()> {
     let id = DatabaseId::Entry(entry);
     let target = create_replica(
@@ -238,6 +259,9 @@ fn copy_backing(
         }
     } else {
         source.with_database(id, |source| copy_records(&source, &target))?;
+        if legacy_object {
+            validate_legacy_backing(&target.begin_write(now_unix_secs())?)?;
+        }
     }
     Ok(())
 }

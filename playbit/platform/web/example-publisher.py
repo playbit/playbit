@@ -6,7 +6,7 @@ import sys
 
 
 def collect(mcp, directory):
-    examples = ("todo", "micro-kart", "shared-note")
+    examples = ("micro-kart", "shared-note")
     requests = [
         dict(jsonrpc="2.0", id=name, method="tools/call", params=dict(
             name="playbit", arguments=dict(op="authenticate-package", bundle=str(directory / (name + ".pbapp")))))

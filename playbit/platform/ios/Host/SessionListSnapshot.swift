@@ -47,7 +47,7 @@ struct SessionListSnapshot {
             if neededRoots.insert(root).inserted && !Identifier.valid(root) { throw Failure.invalid }
             if checkedBuilds.insert(build).inserted && !Identifier.valid(build, bytes: 32) { throw Failure.invalid }
             let reference = session["reference"] as? String
-            if let reference, !Identifier.valid(reference) { throw Failure.invalid }
+            if let reference, !Identifier.validSessionCode(reference) { throw Failure.invalid }
             references.append(reference)
             ids.append(id); names.append(name); roots.append(root)
             builds.append(kind == "ready" ? build : nil)
