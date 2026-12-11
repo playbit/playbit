@@ -58,7 +58,7 @@ export function storageFormat(format: string): StorageFormat {
 }
 export function incompatibleStorage(installation = false): Error {
     if (installation) return Object.assign(Error('This browser’s saved Playbit installation requires a different version.'), { code: 'incompatible-installation-format' });
-    return Object.assign(Error('This saved storage requires a different version of Playbit. Its data has been kept. Open it with a compatible version or choose new empty storage.'), { code: 'incompatible-storage-format' });
+    return Object.assign(Error('Your saved data needs a different version of Playbit. Open it with a compatible version, or choose new, empty storage. Your saved data is still available.'), { code: 'incompatible-storage-format' });
 }
 export function validateStorageFormat(value: unknown, identity: string): void {
     // Descriptor member order is
@@ -117,7 +117,7 @@ export function openMetadata(name: string, store: string, identity: string,
         };
         request.onblocked = () => {
             abandoned = true;
-            reject(Error('Another Playbit tab is using older saved storage. Close that tab and retry. Its data has been kept.'));
+            reject(Error('Another Playbit tab is using an older storage format. Close that tab and try again. Your saved data is still available.'));
         };
         request.onerror = () => reject(failure ?? (request.error?.name === 'VersionError' ? incompatibleStorage(name === INSTALLATION_DATABASE) : request.error));
         request.onsuccess = () => {

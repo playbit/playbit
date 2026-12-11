@@ -133,9 +133,8 @@ the retained session ID returned by the engine. `instance-list` returns IDs of
 live GUI owners. Supply an explicit instance when several windows run the same
 session. Keys go to the selected window and use Playbit key names such as
 `Left`, `A`, `Space` and `F12`. Pointer injection uses the target canvas ID
-and canvas-local coordinates. For the released canvas key format, include the numeric
-`target` with `left`, `right`, `up`, `down`, or `space`. The CLI accepts the same
-form, for example `pb input JOIN_CODE key 1 up down`.
+and canvas-local coordinates. The CLI accepts the same input, for example
+`pb input JOIN_CODE key up down`.
 
 Each line below shows arguments for one `playbit_gui` call. Here, canvas 1 is
 the game board and the movement keys overlap until each is released.
@@ -155,7 +154,6 @@ the game board and the movement keys overlap until each is released.
 
 Coordinates are logical units local to the canvas. The window owner clamps them
 to the target canvas's current width and height when it handles the input.
-The keys are `left`, `right`, `up`, `down`, and `space`.
 A pointer down defaults to the primary button. For a
 drag, specify `primary` on move. Up and cancel clear the button. An accepted
 input has entered the app queue. Observe the result before acting on it.
@@ -176,6 +174,84 @@ pb input JOIN_CODE pointer 1 up 120 80 --instance PLAYER_TWO
 pb screenshot JOIN_CODE player-one.png --instance PLAYER_ONE
 pb screenshot JOIN_CODE player-two.png --instance PLAYER_TWO
 ```
+
+### Timed input
+
+Separate calls and `pb` commands arrive hundreds of milliseconds or more apart,
+at times the caller does not control. When timing matters, such as
+holding a key for 450 ms or tapping one key while holding another, send the
+steps as one `input-sequence`. Its steps run in order against one instance. A
+key or pointer step takes the fields of its single call. `wait` delays the
+steps after it; every other step takes no planned time. `screenshot` captures
+the window at that point.
+
+```json
+{"op":"input-sequence","session":"SESSION","instance":"PLAYER_TWO","steps":[
+  {"op":"key-input","key":"right","pressed":true},
+  {"op":"wait","ms":200},
+  {"op":"key-input","key":"space","pressed":true},
+  {"op":"wait","ms":450},
+  {"op":"key-input","key":"space","pressed":false},
+  {"op":"screenshot"},
+  {"op":"wait","ms":100},
+  {"op":"key-input","key":"right","pressed":false}
+]}
+```
+
+Each step is sent at the sum of the waits before it, measured from the start of
+the sequence on a monotonic clock, so delivery time does not accumulate from
+step to step. A step that takes longer to deliver than the wait after it does
+make the next step late. All steps are checked before the first is sent,
+and an error names the step, counting from one. The call returns after the last
+step, with the screenshots as images in step order and then a text summary:
+`steps`, `elapsed_ms`, `late_ms_max` and the step and size of each screenshot.
+`late_ms_max` is the longest any step started after its planned time; a large
+value means the timeline was not kept.
+
+A sequence has at most 256 steps, 60 seconds per wait, 300 seconds of waits in
+total and 8 screenshots. The call blocks for the whole timeline and cannot be
+canceled: the server answers no other request until it ends, and it finishes
+the timeline even if the client stops waiting. Keep it within your MCP client's
+tool timeout. A failed step stops the sequence. Accepted input is not undone:
+keys pressed before the failure stay pressed until you release them, as they do
+when the server or `pb` is interrupted mid-sequence. A step whose reply is lost
+may still have been accepted. Screenshots taken before a failure are not returned.
+
+The CLI runs the same sequence from a script, one step per line, and writes
+each screenshot to the named file after the last step, so a file that cannot be
+written never stops the input midway. Screenshots taken before a failed step
+are still written. When a file cannot be written, the command fails after the
+input has run and names the line and file; the other files are still written,
+and interrupting `pb` mid-script writes none. `#` starts a comment line, and
+`-` reads the script from standard input.
+
+```sh
+pb input JOIN_CODE script jump.txt --instance PLAYER_TWO
+```
+
+```text
+# Run right, then hold jump for 450 ms.
+key right down
+wait 200ms
+key space down
+wait 450ms
+key space up
+screenshot after-jump.png
+wait 100ms
+key right up
+```
+
+Script lines use the arguments of the single `pb input` forms: `click`, `submit`,
+`key` with `down` or `up`, and `pointer`. `submit` text is the rest of the line,
+trimmed and never empty. A duration is a whole number followed by `ms` or `s`.
+A `screenshot` file must end in `.png` in any letter case, must not be a
+directory, must be in an existing directory, and must not repeat an earlier
+destination as written. A relative path is resolved against the current
+directory, and an existing file is replaced. Two spellings of one file, such as
+through `..` or a symlink, are not detected: the later capture replaces the
+earlier one.
+`--hold` is not a script step: to press, hold and release one key without a
+script, use `pb input JOIN_CODE key space --hold 450ms`.
 
 ## Data operations
 

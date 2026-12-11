@@ -174,6 +174,23 @@ pub(super) fn cache_package(
     result
 }
 
+/// The volumes of this account that host a session following `app`. A volume
+/// this device does not hold yet has nothing to fence.
+fn followed_volumes(store: &LocalStore, app: &crate::package::AppIdentity) -> Result<Vec<Id>> {
+    let mut volumes = Vec::new();
+    for session in store.sessions()? {
+        if !matches!(&session.selector, BuildSelector::App { app: followed } if followed == app) {
+            continue;
+        }
+        match store.volume(session.replica_volume()) {
+            Ok(volume) if volume.owner == store.account().id => volumes.push(volume.id),
+            Ok(_) | Err(crate::store::Error::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(volumes)
+}
+
 fn provision_owned_root(store: &LocalStore, root: Id, build: &str) -> Result<()> {
     let volume = match store.volume(root) {
         Ok(volume) => volume,
@@ -235,7 +252,7 @@ pub(super) fn requires_network_trust(store: &LocalStore, request: &Request) -> R
     };
     let package = Package::open(source)?;
     if package.publisher_certificate().is_none() {
-        return Err("package has no publisher signature".into());
+        return Err("Package has no publisher signature".into());
     }
     Ok(store.authenticate_package(package, crate::store::now_unix_secs()).is_err())
 }
@@ -319,7 +336,10 @@ pub(super) fn update_session(
     } else {
         // Ordinary sessions keep their authoritative AP selection. The network
         // task prepares and adopts that selection after this CAS succeeds.
-        remote.prepare_publication(store, Some(old.replica_volume()))?;
+        // The new build was provisioned on these volumes above, so only their
+        // replicas are fenced. Registration and owner bootstrap still cover
+        // every volume of this account.
+        remote.prepare_publication(store, &[old.replica_volume(), old.root_volume], &[])?;
         let current = remote.resolve_session(store, &session)?;
         remote.advance_session(
             store,
@@ -390,7 +410,7 @@ pub(super) fn execute(
             if store.volume(volume)?.owner != store.account().id {
                 return Err("only the volume owner may grant access".into());
             }
-            remote.prepare_publication(store, Some(volume))?;
+            remote.prepare_publication(store, &[volume], &[])?;
             let account = remote.resolve_volume_grantee(store, volume, &email)?;
             store.grant_volume(&Access::owner(store.account().id), volume, account, write)?;
             DeveloperReply::VolumeGranted {
@@ -449,7 +469,12 @@ pub(super) fn execute(
             if app.publisher != store.account().id {
                 return Err("only the authenticated publisher may publish an app".into());
             }
-            remote.prepare_publication(store, None)?;
+            // Followers adopt this build on the app's World, and on a volume of
+            // the publisher's own that hosts a session following the app. AP
+            // must hold what was provisioned there before the revision changes.
+            let world =
+                app.volume_id(crate::package::AutomaticVolumeRole::Root, None, None, None)?;
+            remote.prepare_publication(store, &[world], &followed_volumes(store, app)?)?;
             let current: AppResponse = serde_json::from_value(remote.get_app(store, app)?)?;
             let published = serde_json::from_value(remote.publish_app(
                 store,
@@ -576,6 +601,64 @@ mod tests {
             assert_eq!(engine.services.store.pending_operations().unwrap().len(), pending);
             assert!(engine.services.store.recovery_state().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn app_publication_fences_only_the_publishers_volumes_that_follow_the_app() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = Engine::open(directory.path()).unwrap();
+        let store = &engine.services.store;
+        let package = crate::package::signature::testing::signed(
+            store,
+            crate::engine::tests::button_package(),
+        )
+        .unwrap();
+        let app = package.identity().unwrap().clone();
+        let build = package.id().unwrap();
+        fs::create_dir_all(directory.path().join(crate::paths::BUILDS)).unwrap();
+        fs::write(
+            directory.path().join(crate::paths::BUILDS).join(&build),
+            package.to_bytes().unwrap(),
+        )
+        .unwrap();
+        store.remember_imported_app(&package).unwrap();
+        let bind = |selector, root, sync_shared| {
+            let creation = crate::store::SessionCreation {
+                app: app.clone(),
+                selector,
+                resolved_build_id: build.clone(),
+                root_volume: root,
+                user_volume: None,
+                sync_shared,
+            };
+            store.create_session_binding(creation).unwrap()
+        };
+        let following = BuildSelector::App { app: app.clone() };
+        let followed = store.create_volume("Followed root", true).unwrap().id;
+        bind(following.clone(), followed, false);
+        // A session pinned to an exact build does not move with a publication.
+        let pinned = store.create_volume("Pinned root", true).unwrap().id;
+        bind(BuildSelector::Exact { build_id: build.clone() }, pinned, false);
+        // A World this device has not materialized has nothing to fence.
+        let world =
+            app.volume_id(crate::package::AutomaticVolumeRole::Root, None, None, None).unwrap();
+        bind(following.clone(), world, false);
+        assert!(matches!(store.volume(world), Err(crate::store::Error::NotFound(_))));
+        assert_eq!(followed_volumes(store, &app).unwrap(), [followed]);
+        // A following session with Shared data is fenced on that volume, not
+        // on the World it is rooted on.
+        let shared = bind(following, world, true);
+        store
+            .open_automatic_volume(&shared.id, crate::package::AutomaticVolumeRole::Session)
+            .unwrap();
+        let mut volumes = followed_volumes(store, &app).unwrap();
+        volumes.sort();
+        let mut expected = [followed, shared.replica_volume()];
+        expected.sort();
+        assert_ne!(shared.replica_volume(), world);
+        assert_eq!(volumes, expected);
+        let other = crate::package::AppIdentity { app_id: "other".into(), ..app };
+        assert!(followed_volumes(store, &other).unwrap().is_empty());
     }
 
     #[test]

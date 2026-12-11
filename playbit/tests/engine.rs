@@ -125,7 +125,7 @@ fn pb_store_failures_explain_the_cause_and_preserve_the_profile() {
             assert!(error.contains(&catalog.display().to_string()), "{error}");
             assert!(error.contains(&profile.display().to_string()), "{error}");
             assert!(error.contains("back up"), "{error}");
-            assert!(error.contains("have not synced"), "{error}");
+            assert!(error.contains("haven’t synced"), "{error}");
             assert!(error.contains("PLAYBIT_PROFILE="), "{error}");
             assert!(error.contains("Engine log:"), "{error}");
             if fixture == "damaged header" {

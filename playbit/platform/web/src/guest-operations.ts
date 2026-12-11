@@ -32,7 +32,7 @@ export interface GuestHost extends OwnedFileHost, ChannelExports {
     pb_web_kv_put(entry: number, key: number, length: number, value: number, valueLength: number): number;
     pb_web_kv_delete(entry: number, key: number, length: number): number;
     pb_web_bloblog_append(entry: number, blobs: number, count: number, stride: number, appendId: number): number;
-    pb_web_bloblog_read(entry: number, cursor: number, length: number): number;
+    pb_web_bloblog_read(entry: number, cursor: number, length: number, offset: bigint): number;
 }
 export interface GuestIdentity {
     account: Uint8Array;
@@ -165,14 +165,67 @@ export function guestOperations(services: Services): RuntimeOperations {
         const region = admit(host.memory, host.pb_output(), length, 1, 1, maximum);
         return { bytes: bytes(host.memory, region).slice() };
     }
-    function bytesTake(generation: bigint, slot: number, kind: number, pointer: number, capacity: number, count: number, limit: number): number | bigint {
+    function bytesTake(generation: bigint, slot: number, kind: number, pointer: number, capacity: number | bigint, count: number, limit: number): number | bigint {
         pending.admit(generation, slot, kind);
-        const memory = services.memory(), header = admit(memory, count, 1, 4, 4, 1);
-        const output = admit(memory, pointer, capacity, 1, 1, limit); disjoint([header, output]);
+        const width = typeof capacity === "bigint" ? 8 : 4;
+        const memory = services.memory(), header = admit(memory, count, 1, width, width, 1);
+        if (typeof capacity === "bigint" && (capacity < 0n || capacity > 0xffffffffn)) throw new AbiError(-9);
+        const output = admit(memory, pointer, Number(capacity), 1, 1, limit); disjoint([header, output]);
         return pending.take(generation, slot, kind, value => {
-            const frame = value.bytes!; view(memory, header).setUint32(0, frame.length, true);
+            const frame = value.bytes!;
+            if (width === 8) view(memory, header).setBigUint64(0, BigInt(frame.length), true);
+            else view(memory, header).setUint32(0, frame.length, true);
             if (frame.length > output.length) return -11;
             bytes(memory, output).set(frame); return 0;
+        });
+    }
+    function bloblogAppend(generation: bigint, slot: number, log: number, blobs: number, count64: bigint, stride: bigint, appendId: number) {
+        return call(() => {
+            if (count64 < 0n || count64 > 65535n) throw new AbiError(-9);
+            const count = Number(count64);
+            if (!appendId) throw new AbiError(-3);
+            if (stride < 0n || stride > 4096n) throw new AbiError(-9);
+            const memory = services.memory();
+            const width = L.bloblogBlob.size;
+            const overhead = 140 + count * (59 - width);
+            const budget = Math.floor((pending.work.availableBytes() - 256 - overhead) / 2);
+            const input = new Input(memory, [], budget), entryOffset = input.entryFromId(generation, slot, log);
+            const idOffset = input.id(appendId), blobsOffset = input.blobs(blobs, count, Number(stride)), source = input.finish();
+            const entry = source.slice(entryOffset, entryOffset + 32);
+            let length = 0;
+            return begin(13, 2 * source.length + overhead, async (submitted, signal) => {
+                if (!services.appendLog) return { status: -5 };
+                const prepared = await hostCall(source,
+                    host => { length = host.pb_web_bloblog_append(entryOffset, blobsOffset, count, width, idOffset); return length < 0 ? length : 0; },
+                    host => bytesResult(host, length, 136 + source.length + 4 + count * 59));
+                if (prepared.status) return prepared;
+                const bytes = prepared.value!.bytes!;
+                await services.appendLog(bytes, source.slice(idOffset, idOffset + 16), submitted, signal);
+                return { status: 0, value: { bytes: bytes.slice(32, 32 + bytes[31]!) } };
+            }, fileMount(entry, 2));
+        });
+    }
+    function bloblogRead(generation: bigint, slot: number, log: number, cursor: number, length: bigint, offset: bigint) {
+        return call(() => {
+            if (offset < 0n || offset > 0xffffffffn || (length === 0n && offset !== 0n)) throw new AbiError(-3);
+            const memory = services.memory();
+            const input = new Input(memory), entryOffset = input.entryFromId(generation, slot, log);
+            if (length < 0n || length > 104n) throw new AbiError(-9);
+            const cursorOffset = input.text(cursor, Number(length), 104), source = input.finish();
+            let count = 0;
+            const entry = source.slice(entryOffset, entryOffset + 32);
+            return begin(14, 2 * source.length, async () => {
+                if (!services.readLog) return { status: -5 };
+                const read = async () => {
+                    const result = await hostCall(source,
+                        host => { count = host.pb_web_bloblog_read(entryOffset, cursorOffset, Number(length), offset); return count < 0 ? count : 0; },
+                        host => bytesResult(host, count, host.memory.buffer.byteLength));
+                    if (result.status) throw new AbiError(result.status);
+                    return result.value!.bytes!;
+                };
+                const page = await services.readLog(entry, read);
+                return { status: 0, value: { bytes: page } };
+            }, fileMount(entry, 1));
         });
     }
     function call(operation: () => number | bigint | Promise<number | bigint>): number | bigint | Promise<number | bigint> {
@@ -411,44 +464,10 @@ export function guestOperations(services: Services): RuntimeOperations {
                 fileMount(source.slice(entryOffset, entryOffset + 32), KV_WRITE));
         }),
         pb_kv_delete_take: (generation, slot) => call(() => pending.take(generation, slot, 22, () => 0)),
-        pb_bloblog_append_begin: (generation, slot, log, blobs, count, stride, appendId) => call(() => {
-            if (!appendId) throw new AbiError(-3);
-            const memory = services.memory();
-            const input = new Input(memory), entryOffset = input.entryFromId(generation, slot, log);
-            const idOffset = input.id(appendId), blobsOffset = input.blobs(blobs, count, stride), source = input.finish();
-            const entry = source.slice(entryOffset, entryOffset + 32);
-            let length = 0;
-            return begin(13, 2 * source.length + 104, async (submitted, signal) => {
-                if (!services.appendLog) return { status: -5 };
-                const prepared = await hostCall(source,
-                    host => { length = host.pb_web_bloblog_append(entryOffset, blobsOffset, count, L.bloblogBlob.size, idOffset); return length < 0 ? length : 0; },
-                    host => bytesResult(host, length, 65672));
-                if (prepared.status) return prepared;
-                const bytes = prepared.value!.bytes!;
-                await services.appendLog(bytes, source.slice(idOffset, idOffset + 16), submitted, signal);
-                return { status: 0, value: { bytes: bytes.slice(32, 32 + bytes[31]!) } };
-            }, fileMount(entry, 2));
-        }),
+        pb_bloblog_append_begin: bloblogAppend,
         pb_bloblog_append_take: (generation, slot, pointer, capacity, count) => call(() => bytesTake(generation, slot, 13, pointer, capacity, count, 104)),
-        pb_bloblog_read_begin: (generation, slot, log, cursor, length) => call(() => {
-            const memory = services.memory();
-            const input = new Input(memory), entryOffset = input.entryFromId(generation, slot, log);
-            const cursorOffset = input.text(cursor, length, 104), source = input.finish();
-            let count = 0;
-            const entry = source.slice(entryOffset, entryOffset + 32);
-            return begin(14, 2 * source.length + 65645, async () => {
-                if (!services.readLog) return { status: -5 };
-                const read = async () => {
-                    const result = await hostCall(source,
-                        host => { count = host.pb_web_bloblog_read(entryOffset, cursorOffset, length); return count < 0 ? count : 0; },
-                        host => bytesResult(host, count, 65645));
-                    if (result.status) throw new AbiError(result.status);
-                    return result.value!.bytes!;
-                };
-                return { status: 0, value: { bytes: await services.readLog(entry, read) } };
-            }, fileMount(entry, 1));
-        }),
-        pb_bloblog_read_take: (generation, slot, pointer, capacity, count) => call(() => bytesTake(generation, slot, 14, pointer, capacity, count, 65645)),
+        pb_bloblog_read_begin: bloblogRead,
+        pb_bloblog_read_take: (generation, slot, pointer, capacity, count) => call(() => bytesTake(generation, slot, 14, pointer, capacity, count, 0xffffffff)),
         pb_capabilities: pointer => call(() => {
             const output = new Output(services.memory(), pointer, L.capabilities, [[8, L.range, 256], [24, null, 32768]]);
             const host = services.host(); host.pb_input(0);

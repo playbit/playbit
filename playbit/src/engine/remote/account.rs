@@ -68,7 +68,8 @@ impl Remote {
     ) -> Result<crate::engine::live::PreparedAccount> {
         self.account_ready.store(false, std::sync::atomic::Ordering::Release);
         store.seed_account_records()?;
-        let connection = self.connection.as_ref().ok_or("AP disconnected")?.clone();
+        let connection =
+            self.connection.as_ref().ok_or("Disconnected from the sync service")?.clone();
         let prepared = self.runtime.block_on(
             self.live.as_mut().ok_or("live account unavailable")?.begin_account(connection.clone()),
         )?;
@@ -160,9 +161,12 @@ impl Remote {
         // this authenticated pull separate from the transport admitted for sync.
         self.authenticate(store)?;
         if self.identity.account_id()? != *store.account().id.as_bytes() {
-            return Err("AP account differs from local account".into());
+            return Err(
+                "The account on the sync service doesn’t match the one on this device.".into()
+            );
         }
-        let connection = self.authenticated_transport().ok_or("AP disconnected")?;
+        let connection =
+            self.authenticated_transport().ok_or("Disconnected from the sync service")?;
         self.pull_account(store, &connection, Some(key))
     }
 
@@ -249,7 +253,7 @@ impl Remote {
             operation_id: Id::generate()?.to_string(),
             direction: SyncDirection::Push,
         };
-        let connection = self.connection.as_ref().ok_or("AP disconnected")?;
+        let connection = self.connection.as_ref().ok_or("Disconnected from the sync service")?;
         self.runtime.block_on(async {
             store.check_account_authority()?;
             let mut stream = wire::begin(connection, &request).await?;

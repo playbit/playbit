@@ -141,15 +141,15 @@ let footer game status =
   let hint, action = match status, game.Match.phase with
     | Room.Full, _ | _, Match.Full_time -> "", None
     | _ when has_ball game ->
-        (if keyboard then "SPACE - tap to pass, hold to shoot" else "Tap to pass, hold to shoot"),
+        (if keyboard then "Press the Space bar briefly to pass, or hold it to shoot." else "Tap to pass or hold to shoot."),
         Some Match_view.Play
     | _ ->
-        (if keyboard then "SPACE - tackle or switch player" else "Tap to tackle or switch player"),
+        (if keyboard then "Press the Space bar to tackle or switch players." else "Tap to tackle or switch players."),
         Some Play in
   let message = match status, game.phase with
-    | Room.Full, _ -> Some "Game is full. Start a new game session"
+    | Room.Full, _ -> Some "This game is full. Start a new game session."
     | Room.Offline, _ -> Some "Offline practice"
-    | Room.Connecting, _ -> Some "Joining session..."
+    | Room.Connecting, _ -> Some "Joining session…"
     | _, Match.Goal team -> Some ("Goal! " ^ club team)
     | _ -> None in
   let message = match book.notice with
@@ -189,10 +189,10 @@ let render () =
     ~continuous:true (Match_view.draw view ~pitch ~board) in
   let actions = match status, game.phase with
     | Room.Full, _ -> []
-    | _, Match.Full_time when Room.can_restart room -> [rematch, "Kick off again"]
+    | _, Match.Full_time when Room.can_restart room -> [rematch, "Kick Off Again"]
     | _, Match.Full_time -> []
     | _ when has_ball game -> [pass, "Pass"; shoot, "Shoot"]
-    | _ -> [pass, "Tackle or switch player"] in
+    | _ -> [pass, "Tackle or Switch Player"] in
   let actions = if status = Room.Offline then (reconnect, "Reconnect") :: actions else actions in
   (if actions = [] then canvas () else View.context_menu scene actions canvas);
   submit (View.finish scene);

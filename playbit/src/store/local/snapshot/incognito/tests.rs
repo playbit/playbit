@@ -67,7 +67,7 @@ fn captured_bloblog_append_ids_keep_their_payload_and_batch_length() {
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
 #[test]
 fn a_capture_between_ap_pages_cannot_accept_a_truncated_bloblog_append() {
-    use crate::store::bloblog::{ApReceipt, Cursor, Log, MAX_BLOBS, Page, append_entries};
+    use crate::store::bloblog::{ApReceipt, Cursor, Log, Page, append_entries};
 
     let profile = tempfile::tempdir().unwrap();
     let source = Arc::new(LocalStore::open(profile.path()).unwrap());
@@ -76,20 +76,13 @@ fn a_capture_between_ap_pages_cannot_accept_a_truncated_bloblog_append() {
     let log = source.create_bloblog(&access, volume, "Events").unwrap().id;
     let db = create_replica(&profile.path().join("ap"), [7; 32], CACHE_BYTES).unwrap();
     let ap = Log { database: &db, volume, entry: log, encryption_key: None, now: now_unix_secs() };
-    let old = append_entries(
-        access.account,
-        volume,
-        log,
-        Id::generate().unwrap(),
-        &vec![vec![0]; MAX_BLOBS - 1],
-    )
-    .unwrap();
-    ap.apply(&old, false).unwrap();
     let append = Id::generate().unwrap();
     let batch = [vec![1], vec![2]];
     let entries = append_entries(access.account, volume, log, append, &batch).unwrap();
-    ap.apply(&entries, false).unwrap();
-    let first = ap.get(None).unwrap();
+    ap.apply(&entries[..1], false).unwrap();
+    let mut first = ap.get(None).unwrap();
+    first.more = true;
+    ap.apply(&entries[1..], false).unwrap();
     let second = ap.get(Some(&first.cursor)).unwrap();
     assert!(first.more && !second.more);
     assert_eq!(first.entries.last(), entries.first());

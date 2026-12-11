@@ -94,7 +94,7 @@ fn account_menu_tracks_readiness_and_rechecks_before_deferred_upgrade(
 fn personal_startup_receives_dismiss_without_starting_update_work(cx: &mut gpui::TestAppContext) {
     let (host, _, _) = crate::desktop::test_support::host(cx);
     cx.update(|cx| {
-        setup_for(host.downgrade(), ReleaseChannel::Rasmus, cx);
+        setup_for(host.downgrade(), ReleaseChannel::Rasmus, false, cx);
         check(false, cx);
         start(Operation::Initialize(Some("1".into())), cx);
         start(Operation::Check, cx);
@@ -113,6 +113,22 @@ fn personal_startup_receives_dismiss_without_starting_update_work(cx: &mut gpui:
         let updates = cx.global::<Updates>();
         assert!(!updates.explicit);
         assert!(!ready(cx));
+    });
+}
+
+#[gpui::test]
+fn offline_mode_startup_never_starts_update_work(cx: &mut gpui::TestAppContext) {
+    let (host, _, _) = crate::desktop::test_support::host(cx);
+    cx.update(|cx| {
+        setup_for(host.downgrade(), ReleaseChannel::Public, true, cx);
+        check(false, cx);
+        start(Operation::Initialize(Some("1".into())), cx);
+        start(Operation::Check, cx);
+        let updates = cx.global::<Updates>();
+        assert!(matches!(updates.state, State::Disabled(DisabledReason::OfflineMode)));
+        assert!(!updates.busy);
+        assert!(updates.installation.is_none());
+        assert!(updates._observer.is_none());
     });
 }
 
@@ -268,7 +284,10 @@ fn discovered_update_failures_notify_with_the_version_and_recovery() {
         assert!(failure.message.contains("download and install the update manually"));
         assert_eq!(
             failure.diagnostic,
-            format!("could not install Playbit 0.1.0-beta.10: {}", installation::LOCATION_ERROR)
+            format!(
+                "Playbit couldn’t install version 0.1.0-beta.10: {}",
+                installation::LOCATION_ERROR
+            )
         );
         assert_eq!(failure.diagnostic.lines().count(), 1);
     }

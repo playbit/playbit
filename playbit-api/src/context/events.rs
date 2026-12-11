@@ -257,6 +257,7 @@ fn classify(
     Ok(Some(kind))
 }
 
+#[allow(deprecated, reason = "The SDK keeps decoding released canvas input.")]
 fn is_ui(kind: EventKind) -> bool {
     matches!(
         kind,
@@ -269,6 +270,7 @@ fn is_ui(kind: EventKind) -> bool {
     )
 }
 
+#[allow(deprecated, reason = "The SDK keeps decoding released canvas input.")]
 fn validate_ui(kind: EventKind, target: u32, data: &[u8]) -> Result<(), Error> {
     if kind == EventKind::Submit && data.len() > crate::abi::text::MAX_TEXT_BYTES {
         return Err(Error::LimitExceeded);
@@ -289,6 +291,7 @@ fn validate_ui(kind: EventKind, target: u32, data: &[u8]) -> Result<(), Error> {
     }
 }
 
+#[allow(deprecated, reason = "The SDK keeps decoding released canvas input.")]
 fn event_kind(value: u32) -> Result<Option<EventKind>, Error> {
     Ok(Some(match value {
         1 => EventKind::Started,

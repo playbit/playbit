@@ -4,7 +4,7 @@ import { sessionCode, parseSessionCode, hex, unhex } from "./invitation.ts";
 const encode = (text: string): Uint8Array<ArrayBuffer> => new TextEncoder().encode(text);
 export function formatAccountKey(seed: Uint8Array): string { return "a" + sessionCode(seed); }
 export function parseAccountKey(text: unknown): Uint8Array<ArrayBuffer> {
-    if (typeof text !== "string" || text.length > 1024 || !/^a[1-9A-HJ-NP-Za-km-z]{22}$/.test(text.trim())) throw Error("Enter the complete account key, starting with a");
+    if (typeof text !== "string" || text.length > 1024 || !/^a[1-9A-HJ-NP-Za-km-z]{22}$/.test(text.trim())) throw Error("Enter the complete account key. It starts with “a”.");
     return parseSessionCode(text.trim().slice(1));
 }
 async function derive(seed: Uint8Array<ArrayBuffer>, salt: Uint8Array<ArrayBuffer>, info: string): Promise<Uint8Array<ArrayBuffer>> {

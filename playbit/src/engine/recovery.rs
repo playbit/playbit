@@ -51,7 +51,7 @@ impl Vault {
     pub(crate) fn parse(value: Value) -> Result<Self> {
         let vault: Self = serde_json::from_value(value)?;
         if (vault.revision == 0) != vault.ciphertext.is_none() {
-            return Err("invalid credential backup revision".into());
+            return Err("Invalid credential backup revision".into());
         }
         if let Some(ciphertext) = &vault.ciphertext {
             recovery::decode_ciphertext(ciphertext)?;
@@ -59,8 +59,10 @@ impl Vault {
         Ok(vault)
     }
     fn decrypt(&self, account: Id, secret: &[u8; 16]) -> Result<Vec<u8>> {
-        let ciphertext =
-            self.ciphertext.as_ref().ok_or("no credential backup exists for this account")?;
+        let ciphertext = self
+            .ciphertext
+            .as_ref()
+            .ok_or("This account has no backup of its private credentials.")?;
         open_catalog(account, self.revision, secret, ciphertext)
     }
 }
@@ -112,9 +114,7 @@ pub(super) fn prepare(
     store: &crate::store::LocalStore,
 ) -> Result<PreparedRecovery> {
     if !matches!(status(remote, store)?, RecoveryStatus::Setup { .. }) {
-        return Err(
-            "recover existing credentials instead of replacing this account’s account key".into()
-        );
+        return Err("Recover the existing credentials to keep this account’s current key.".into());
     }
     prepare_local(store, None)
 }
@@ -164,10 +164,10 @@ pub(super) fn save(
     remote: &mut crate::engine::remote::Remote,
     store: &std::sync::Arc<crate::store::LocalStore>,
 ) -> Result<RecoveryStatus> {
-    let mut state = store.recovery_state()?.ok_or("prepare and save your account key first")?;
+    let mut state = store.recovery_state()?.ok_or("Prepare and save your account key first.")?;
     if !state.acknowledged {
         if remote.credential_vault(store)?.revision != 0 {
-            return Err("this account already has a backup; use its saved account key".into());
+            return Err("This account already has a backup. Use its saved account key.".into());
         }
         // Only this explicit request acknowledges the save. Preparing or
         // copying the secret must not claim the user retained it.
@@ -187,7 +187,7 @@ pub(crate) fn restore_credentials(
     canceled: Option<&crate::engine::cancellation::Canceled>,
 ) -> Result<RecoveryStatus> {
     if !remote.enrolled() {
-        return Err("sign in before recovering private data".into());
+        return Err("Sign in before recovering your private data.".into());
     }
     let is_canceled = || canceled.is_some_and(crate::engine::cancellation::Canceled::raised);
     let vault = remote.credential_vault(store);
@@ -348,7 +348,7 @@ pub(crate) fn backup_credentials(
         // withdrawal record. Publish it before capturing the rebased upload.
         remote.publish_backup_deletions(store)?;
         if !remote.account_initialized() {
-            return Err("the account must be initialized before rebasing the pending backup".into());
+            return Err("Initialize the account before rebasing the pending backup.".into());
         }
         if let Some(normalized) = store.normalize_recovery_backup(pending)? {
             *pending = normalized;
@@ -357,7 +357,10 @@ pub(crate) fn backup_credentials(
         digest = blake3::hash(&local).to_hex().to_string();
     }
     let merged = merge_backup(store, &mut state, &vault, local, retained.as_deref())?;
-    let revision = vault.revision.checked_add(1).ok_or("credential backup revision exhausted")?;
+    let revision = vault
+        .revision
+        .checked_add(1)
+        .ok_or("The credential backup revision counter has reached its limit.")?;
     let ciphertext = recovery::encode_ciphertext(&recovery::seal(
         store.account().id,
         revision,
@@ -392,8 +395,10 @@ fn superseded_upload(
 }
 
 fn open_upload(account: Id, state: &RecoveryState, upload: &RecoveryUpload) -> Result<Vec<u8>> {
-    let revision =
-        upload.expected_revision.checked_add(1).ok_or("credential backup revision exhausted")?;
+    let revision = upload
+        .expected_revision
+        .checked_add(1)
+        .ok_or("The credential backup revision counter has reached its limit.")?;
     open_catalog(account, revision, &state.secret, &upload.ciphertext)
 }
 
@@ -409,7 +414,7 @@ fn merge_backup(
         .as_ref()
         .map_or(state.revision, |upload| state.revision.max(upload.expected_revision));
     if vault.revision < observed {
-        return Err("credential backup is older than this device’s acknowledgment".into());
+        return Err("Credential backup is older than this device’s acknowledgment".into());
     }
     let latest = if vault.revision == 0 {
         None
@@ -444,7 +449,7 @@ fn acknowledge_recovery(
     if Some(vault.revision) != upload.expected_revision.checked_add(1)
         || vault.ciphertext.as_deref() != Some(upload.ciphertext.as_str())
     {
-        return Err("credential backup acknowledgment does not match pending upload".into());
+        return Err("Credential backup acknowledgment does not match pending upload".into());
     }
     state.revision = vault.revision;
     state.synchronized_digest = Some(upload.local_digest.clone());

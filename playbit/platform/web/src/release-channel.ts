@@ -30,7 +30,7 @@ export function deploymentChannel(value: unknown, origin: string): Deployment {
     // Plain local development retains its public-only origin. Testing uses its
     // separate HTTPS origin, before any credential or web profile opens.
     const local = selected === 'public' && /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:[1-9][0-9]{0,4})?$/.test(origin);
-    if (origin !== expected && !local) throw new Error(`Open ${expected}/s to use ${selected === 'testing' ? 'Testing' : 'Public'}. This origin belongs to a different environment`);
+    if (origin !== expected && !local) throw new Error(`Open ${expected}/s to use ${selected === 'testing' ? 'Testing' : 'Public'}. This web address belongs to a different environment.`);
     return selected;
 }
 export function workerChannel(href: string): Deployment {

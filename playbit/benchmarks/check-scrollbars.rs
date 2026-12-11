@@ -221,9 +221,9 @@ fn main() {
                 })
                 .unwrap();
             cx.update(|cx| {
-                movement(window, 100., 317., false, cx);
-                button(window, 100., 317., true, cx);
-                button(window, 100., 317., false, cx);
+                movement(window, 246., 325., false, cx);
+                button(window, 246., 325., true, cx);
+                button(window, 246., 325., false, cx);
             })
             .unwrap();
             window

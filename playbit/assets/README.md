@@ -8,6 +8,9 @@ decorative; the accompanying polite live text communicates the activity.
 The sync and plug exports' group opacity is removed so GPUI applies the same
 80% black tint once to all three glyphs and their labels. Vector paths are unchanged.
 
+`give.svg` and `cross.svg` are the 16 × 16 glyphs from the What’s New banner
+(`4818:28046`). The account menu uses the same give glyph.
+
 App icons live in `playbit/platform/macos/`: `icon.icon` for release builds,
 `icon-debug.icon` for debug builds, and `icon-guest.icon` for Mac guest apps
 without custom artwork. Both Apple hosts compile the shared Icon Composer

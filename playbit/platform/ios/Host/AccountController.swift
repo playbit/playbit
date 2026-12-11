@@ -90,7 +90,7 @@ final class AccountController: UITableViewController {
         cell.detailTextLabel?.numberOfLines = 0
         if path.section == 0 {
             cell.textLabel?.text = ["Name", "Email address", "ID"][path.row]
-            cell.detailTextLabel?.text = [name ?? "Set display name", email ?? "Unavailable", account ?? "Unavailable"][path.row]
+            cell.detailTextLabel?.text = [name ?? "Set Display Name", email ?? "Unavailable", account ?? "Unavailable"][path.row]
             cell.accessibilityIdentifier = ["account-name", "account-email", "account-id"][path.row]
             if path.row == 0 {
                 cell.accessoryType = .disclosureIndicator
@@ -98,7 +98,7 @@ final class AccountController: UITableViewController {
             } else { cell.selectionStyle = .none }
             if path.row == 2 {
                 var content = UIListContentConfiguration.valueCell()
-                content.text = copiedID ? "✓ Copied" : "ID"
+                content.text = copiedID ? "Copied" : "ID"
                 content.secondaryText = copiedID ? nil : account.map { String($0.prefix(10)) + "…" } ?? "Unavailable"
                 content.textProperties.alignment = copiedID ? .center : .natural
                 content.secondaryTextProperties.numberOfLines = 1
@@ -107,7 +107,7 @@ final class AccountController: UITableViewController {
                     .scaledFont(for: .monospacedSystemFont(ofSize: 17, weight: .regular))
                 cell.contentConfiguration = content
                 cell.selectionStyle = account == nil ? .none : .default
-                cell.accessibilityLabel = copiedID ? "✓ Copied" : "Account ID"
+                cell.accessibilityLabel = copiedID ? "Copied" : "Account ID"
                 cell.accessibilityValue = copiedID ? nil : account
                 cell.accessibilityHint = "Double-tap to copy the account ID"
                 cell.accessibilityTraits.insert(.button)
@@ -118,13 +118,13 @@ final class AccountController: UITableViewController {
             cell.accessibilityIdentifier = "account-recovery"
         } else if path.section == 2 {
             var content = UIListContentConfiguration.cell()
-            content.text = working ? "Signing Out…" : "Sign Out…"
+            content.text = working ? "Signing out…" : "Sign Out…"
             content.textProperties.color = .systemRed
             content.textProperties.alignment = .center
             cell.contentConfiguration = content
             cell.accessibilityIdentifier = "account-sign-out"
         } else {
-            cell.textLabel?.text = "Copy diagnostics"
+            cell.textLabel?.text = "Copy Diagnostics"
             cell.accessibilityIdentifier = "account-diagnostics"
         }
         return cell
@@ -149,7 +149,7 @@ final class AccountController: UITableViewController {
         else if path.section == 3 {
             let channel = EngineHost.shared.channel
             let build = Bundle.main.object(forInfoDictionaryKey: "PlaybitVersion") as? String ?? "Unknown"
-            UIPasteboard.general.string = "Playbit \(build)\nEnvironment: \(channel?.rawValue ?? "unavailable")\nAP: \(channel?.hostname ?? "unavailable")"
+            UIPasteboard.general.string = "Playbit \(build)\nEnvironment: \(channel?.rawValue ?? "unavailable")\nSync server: \(channel?.hostname ?? "unavailable")"
             UIAccessibility.post(notification: .announcement, argument: "Diagnostics copied")
         }
     }
@@ -173,7 +173,7 @@ final class AccountController: UITableViewController {
     private func confirmSignOut() {
         guard presentedViewController == nil else { return }
         let alert = UIAlertController(title: "Sign out?",
-            message: "All local data stays on this device, including changes that haven’t synced. Signing in to a different account will ask before replacing that data. Files locations stay unavailable until you sign in again, so any edits in Files are kept.",
+            message: "Your data stays on this device, including changes that haven’t synced. If you sign in to another account, Playbit will ask before replacing it. Your Playbit locations in Files will be unavailable until you sign in again. Your edits in Files are kept.",
             preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Sign Out", style: .destructive) { [weak self] _ in self?.signOut() })
@@ -201,7 +201,7 @@ final class AccountController: UITableViewController {
             case .failure(let error):
                 self.tableView.reloadData()
                 let message = error.localizedDescription
-                    + " Local data is retained. Try again, or close and reopen Playbit to resume apps."
+                    + " Your local data is still here. Try again, or close and reopen Playbit to resume your apps."
                 self.showError(message, title: "Couldn’t sign out")
             }
         }

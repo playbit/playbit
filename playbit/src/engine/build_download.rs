@@ -31,7 +31,7 @@ pub(super) async fn download(
     canceled: Option<&Canceled>,
 ) -> Result<Downloaded> {
     if !crate::identifier::valid(build, 32) {
-        return Err("invalid build identity".into());
+        return Err("Invalid build identity".into());
     }
     let parent = path.parent().ok_or("build path has no parent")?;
     tokio::fs::create_dir_all(parent).await?;
@@ -116,7 +116,7 @@ async fn transfer(
 fn publish(staging: &Path, build: &str, path: &Path) -> Result<String> {
     let package = Package::open(staging)?;
     if package.id()? != build {
-        return Err("build content hash mismatch".into());
+        return Err("The build’s contents don’t match its expected hash.".into());
     }
     let file = std::fs::File::open(staging)?;
     rustix::io::retry_on_intr(|| rustix::fs::fsync(&file)).map_err(std::io::Error::from)?;
@@ -129,7 +129,7 @@ fn publish(staging: &Path, build: &str, path: &Path) -> Result<String> {
 pub(super) fn validate(bytes: &[u8], build: &str) -> Result<String> {
     let verified = crate::package::codec::verify(&mut &bytes[..])?;
     if crate::identifier::encode(&verified.digest) != build {
-        return Err("build content hash mismatch".into());
+        return Err("The build’s contents don’t match its expected hash.".into());
     }
     Ok(verified.name)
 }

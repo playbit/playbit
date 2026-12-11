@@ -72,7 +72,7 @@ export function decodeScene(bytes: Uint8Array, previous?: Scene | null): Scene {
         if (++count > MAX_NODES || offset + 9 > bytes.length) throw new Error("Invalid guest scene size");
         const type = bytes[offset], id = view.getUint32(offset + 1, true), length = view.getUint32(offset + 5, true);
         offset += 9;
-        if (offset + length > bytes.length) throw new Error("Truncated guest scene");
+        if (offset + length > bytes.length) throw new Error("The guest scene is incomplete.");
         const data = bytes.subarray(offset, offset + length), d = new DataView(data.buffer, data.byteOffset, data.length);
         offset += length;
         switch (type) {
@@ -212,7 +212,7 @@ function sameMenu(items: MenuItem[], next: MenuItem[]): boolean {
 function decodeMenu(bytes: Uint8Array, data: DataView, limit: number, control: (action: MenuAction) => void): { items: MenuItem[]; count: number } {
     let at = 0, count = 0;
     const take = (size: number): number => {
-        if (size > bytes.length - at) throw new Error("Truncated context menu");
+        if (size > bytes.length - at) throw new Error("The context menu is incomplete.");
         const start = at; at += size; return start;
     };
     const u32 = (): number => data.getUint32(take(4), true);
@@ -279,19 +279,19 @@ function decodeCanvas(id: number, data: Uint8Array, d: DataView, totals: CanvasT
     let at = 16;
     let clearColor: number | undefined;
     if (flags & 8) {
-        if (length < 20) throw new Error("Truncated Canvas clear color");
+        if (length < 20) throw new Error("The canvas clear color is incomplete.");
         clearColor = d.getUint32(at, true);
         at += 4;
     }
     for (let index = 0; index < n; index++) {
-        if (at + 24 > length) throw new Error("Truncated Canvas item");
+        if (at + 24 > length) throw new Error("The canvas item is incomplete.");
         const kind = d.getUint32(at, true);
         const bounds = { x: d.getUint32(at + 4, true), y: d.getUint32(at + 8, true), width: d.getUint32(at + 12, true), height: d.getUint32(at + 16, true), color: d.getUint32(at + 20, true) };
         at += 24;
         if (!bounds.width || !bounds.height || bounds.x + bounds.width > width || bounds.y + bounds.height > height) throw new Error("Canvas item outside bounds");
         if (kind === 0) items.push({ kind: "rect", ...bounds });
         else if (kind === 1) {
-            if (at + 12 > length) throw new Error("Truncated Canvas text");
+            if (at + 12 > length) throw new Error("The canvas text is incomplete.");
             const fontSize = d.getUint32(at, true), bold = d.getUint32(at + 4, true), size = d.getUint32(at + 8, true);
             at += 12;
             if (!fontSize || fontSize > 96 || bold > 1 || size > 4096 || size > 65536 - totals.textBytes || at + size > length) throw new Error("Canvas text exceeds limits");
@@ -300,7 +300,7 @@ function decodeCanvas(id: number, data: Uint8Array, d: DataView, totals: CanvasT
             items.push({ kind: "text", ...bounds, fontSize, bold: Boolean(bold), text });
             at += size; totals.textBytes += size;
         } else if (kind === 2) {
-            if (at + 12 > length) throw new Error("Truncated Canvas pixels");
+            if (at + 12 > length) throw new Error("The canvas pixels are incomplete.");
             const sourceWidth = d.getUint32(at, true), sourceHeight = d.getUint32(at + 4, true), size = d.getUint32(at + 8, true);
             at += 12;
             if (bounds.color || !sourceWidth || !sourceHeight || sourceWidth > MAX_CANVAS_EDGE || sourceHeight > MAX_CANVAS_EDGE

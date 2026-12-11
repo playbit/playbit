@@ -43,7 +43,7 @@ final class SessionsController: UITableViewController {
         tableView.backgroundColor = .systemGroupedBackground
         tableView.accessibilityIdentifier = "sessions-list"
         tableView.allowsSelectionDuringEditing = true
-        editAction.accessibilityLabel = "Edit sessions"
+        editAction.accessibilityLabel = "Edit Sessions"
         accountButton.frame = CGRect(x: 0, y: 0, width: 44, height: 44)
         accountButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
         accountButton.titleLabel?.adjustsFontForContentSizeCategory = true
@@ -58,7 +58,7 @@ final class SessionsController: UITableViewController {
         addSession.accessibilityLabel = "New Session"
         addSession.accessibilityIdentifier = "new-session"
         addSession.addTarget(self, action: #selector(newSession), for: .touchUpInside)
-        startMessage.text = "Start a session ↓"
+        startMessage.text = "Start a Session"
         startMessage.font = .preferredFont(forTextStyle: .title3)
         startMessage.adjustsFontForContentSizeCategory = true
         startMessage.textColor = .secondaryLabel
@@ -117,7 +117,7 @@ final class SessionsController: UITableViewController {
         super.setEditing(editing, animated: animated)
         title = editing ? "Editing Sessions" : "Sessions"
         navigationItem.rightBarButtonItem?.image = UIImage(systemName: editing ? "checkmark.circle.fill" : "pencil.circle")
-        navigationItem.rightBarButtonItem?.accessibilityLabel = editing ? "Done" : "Edit sessions"
+        navigationItem.rightBarButtonItem?.accessibilityLabel = editing ? "Done" : "Edit Sessions"
         if !editing && sessions.rows.isEmpty { navigationItem.rightBarButtonItem = nil }
         tableView.reloadData()
         view.setNeedsLayout()
@@ -132,7 +132,7 @@ final class SessionsController: UITableViewController {
             accountButton.setTitle(nil, for: .normal)
             accountButton.setImage(UIImage(systemName: "person.crop.circle"), for: .normal)
         }
-        accountButton.accessibilityLabel = enrolled ? "Account" : "Sign in"
+        accountButton.accessibilityLabel = enrolled ? "Account" : "Sign In"
         accountButton.accessibilityValue = enrolled ? name : nil
     }
     @objc private func openAccount() {
@@ -512,8 +512,8 @@ final class SessionDetailsController: UITableViewController {
         cell.isUserInteractionEnabled = false
         cell.accessibilityIdentifier = "session-detail-\(path.section)-\(path.row)"
         if path.section == 1 {
-            cell.textLabel?.text = grants.isEmpty ? "Choose personal volumes…" : grants[path.row].name
-            cell.detailTextLabel?.text = grants.isEmpty ? nil : (grants[path.row].choice == 1 ? "Read only" : "Read and write")
+            cell.textLabel?.text = grants.isEmpty ? "Choose Personal Volumes…" : grants[path.row].name
+            cell.detailTextLabel?.text = grants.isEmpty ? nil : (grants[path.row].choice == 1 ? "Read Only" : "Read and write")
             cell.accessoryType = .disclosureIndicator
             cell.selectionStyle = .default
             cell.isUserInteractionEnabled = version != nil && !pending
@@ -553,7 +553,7 @@ final class SessionDetailsController: UITableViewController {
             }
         } else if path.row == 4 {
             let alert = UIAlertController(title: "Leave this session?",
-                message: "Remove it from this device’s list. Shared data and other participants are unchanged. You can rejoin using its invitation.", preferredStyle: .alert)
+                message: "Removing this session from this device’s list won’t change the shared data or affect other participants. You can rejoin with the invitation.", preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
             alert.addAction(UIAlertAction(title: "Leave Session", style: .destructive) { [weak self] _ in self?.leave() })
             present(alert, animated: true)
@@ -607,7 +607,7 @@ final class InvitationController: UIViewController {
         message.numberOfLines = 0
         message.accessibilityIdentifier = "invitation-status"
         let privacy = UILabel()
-        privacy.text = "This invitation connects the app’s shared data. Your personal volumes remain unavailable unless you choose them."
+        privacy.text = "Joining connects this app to its shared data. Only the personal volumes you choose will be available to it."
         privacy.font = .preferredFont(forTextStyle: .footnote)
         privacy.textColor = .secondaryLabel
         privacy.numberOfLines = 0
@@ -647,7 +647,7 @@ final class InvitationController: UIViewController {
         joinRequested = false
         progress.stopAnimating()
         message.text = "Review the Playbit User Agreement before joining this shared app."
-        configureAction("Review agreement", enabled: true)
+        configureAction("Review Agreement", enabled: true)
         return true
     }
     private func checkAccount(beforeJoin: Bool = false, then next: @escaping () -> Void) {
@@ -715,7 +715,7 @@ final class InvitationController: UIViewController {
                 self.progress.stopAnimating()
                 self.state = "retry"
                 self.message.text = "Couldn’t check this invitation. \(error.localizedDescription)\nYour invitation is saved. Try again when you’re connected."
-                self.configureAction("Try again", enabled: true)
+                self.configureAction("Try Again", enabled: true)
             }
         }
     }
@@ -733,7 +733,7 @@ final class InvitationController: UIViewController {
             configureAction("Resume", enabled: true)
         case "sign_in":
             message.text = "Sign in to join. Your invitation will stay here while you do."
-            configureAction("Sign in", enabled: true)
+            configureAction("Sign In", enabled: true)
         case "ready":
             message.text = "The app is ready. Join to download it and open your shared session."
             configureAction("Join", enabled: true)
@@ -741,23 +741,23 @@ final class InvitationController: UIViewController {
             message.text = "The sender is still preparing this invitation. This page will update when it’s ready."
             configureAction("Waiting for invitation…", enabled: false)
         case "waiting_app":
-            message.text = "The app is still uploading. Your invitation is saved; you can leave and return."
+            message.text = "The app is still uploading. Your invitation is saved, so you can come back later."
             configureAction("Waiting for app…", enabled: false)
         case "waiting_database":
-            message.text = "The shared data is still being prepared. This page will update when it’s ready."
+            message.text = "Shared data is still syncing. This page will update when it’s ready."
             configureAction("Waiting for data…", enabled: false)
         case "waiting_peer":
             message.text = "This app’s private data needs an authorized device online. Join to try connecting to one, or return later."
             configureAction("Join", enabled: true)
         case "denied":
             message.text = "\(value["message"] as? String ?? "Access is no longer available.")\nAsk the sender for an invitation with access."
-            configureAction("Check again", enabled: true)
+            configureAction("Check Again", enabled: true)
         case "failed":
             message.text = "\(value["message"] as? String ?? "Couldn’t check this invitation.")\nYour invitation is saved. Try again when you’re connected."
-            configureAction("Try again", enabled: true)
+            configureAction("Try Again", enabled: true)
         default:
-            message.text = "The invitation could not be opened. Try checking again."
-            configureAction("Try again", enabled: true)
+            message.text = "Playbit couldn’t open the invitation. Try checking it again."
+            configureAction("Try Again", enabled: true)
         }
     }
     private func configureAction(_ title: String, enabled: Bool) {
@@ -830,7 +830,7 @@ final class InvitationController: UIViewController {
         joining = false
         progress.stopAnimating()
         message.text = "Couldn’t join yet. \(text)\nYour invitation is saved."
-        configureAction("Try again", enabled: true)
+        configureAction("Try Again", enabled: true)
         refreshNeeded = false
     }
     private func checkTransfer() {
@@ -893,7 +893,7 @@ final class SignInController: UIViewController, UITextFieldDelegate {
     private var authenticated = false
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "Sign in"
+        title = "Sign In"
         EnvironmentMenu.install(on: self) { [weak self] in self?.busy == false }
         view.backgroundColor = .systemBackground
         message.text = EngineHost.shared.channel == nil ? "Choose an environment to continue." : "Enter your email address to continue."
@@ -920,7 +920,7 @@ final class SignInController: UIViewController, UITextFieldDelegate {
         accountKey.delegate = self
         accountKey.accessibilityIdentifier = "sign-in-account-key"
         accountKey.addTarget(self, action: #selector(edited), for: .editingChanged)
-        code.placeholder = "6-digit code"
+        code.placeholder = "Six-digit code"
         code.keyboardType = .numberPad
         code.textContentType = .oneTimeCode
         code.borderStyle = .roundedRect
@@ -931,15 +931,15 @@ final class SignInController: UIViewController, UITextFieldDelegate {
         action.setTitle("Continue", for: .normal)
         action.accessibilityIdentifier = "sign-in-submit"
         action.addTarget(self, action: #selector(submit), for: .touchUpInside)
-        resend.setTitle("Send code again", for: .normal)
+        resend.setTitle("Resend Code", for: .normal)
         resend.accessibilityIdentifier = "sign-in-resend"
         resend.isHidden = true
         resend.addTarget(self, action: #selector(requestCode), for: .touchUpInside)
-        changeEmail.setTitle("Change email", for: .normal)
+        changeEmail.setTitle("Change Email Address", for: .normal)
         changeEmail.accessibilityIdentifier = "sign-in-change-email"
         changeEmail.addTarget(self, action: #selector(editEmail), for: .touchUpInside)
         let explanation = UILabel()
-        explanation.text = "We use your email for sign-in. Leave the account key empty to receive a code. Our privacy policy explains how we handle account and connection information."
+        explanation.text = "Playbit uses your email address for sign-in. To receive a code by email, leave the account key blank. Read the Privacy Policy for details about account and connection information."
         explanation.numberOfLines = 0
         explanation.font = .preferredFont(forTextStyle: .footnote)
         explanation.textColor = .secondaryLabel
@@ -949,7 +949,7 @@ final class SignInController: UIViewController, UITextFieldDelegate {
             self?.navigationController?.pushViewController(UserAgreementController(), animated: true)
         }, for: .touchUpInside)
         let privacy = UIButton(type: .system)
-        privacy.setTitle("Privacy policy", for: .normal)
+        privacy.setTitle("Privacy Policy", for: .normal)
         privacy.addAction(UIAction { _ in
             UIApplication.shared.open(URL(string: "https://playbit.app/help/privacy")!)
         }, for: .touchUpInside)
@@ -1005,8 +1005,8 @@ final class SignInController: UIViewController, UITextFieldDelegate {
         title = "Playbit"
         view.subviews.forEach { $0.isHidden = true }
         navigationItem.hidesBackButton = true
-        let alert = UIAlertController(title: "Replace Existing Data?",
-            message: "This installation contains data for a different account. Continuing with signing in will replace that information.",
+        let alert = UIAlertController(title: "Replace the existing data?",
+            message: "Signing in will replace the data on this device that belongs to another account.",
             preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Sign Out", style: .cancel) { _ in self.resolveReplacement(false) })
         let replace = UIAlertAction(title: "Replace", style: .default) { _ in self.resolveReplacement(true) }
@@ -1029,7 +1029,7 @@ final class SignInController: UIViewController, UITextFieldDelegate {
                 }
                 self.view.subviews.forEach { $0.isHidden = false }
                 self.navigationItem.hidesBackButton = false
-                self.title = "Sign in"
+                self.title = "Sign In"
                 self.sent = false
                 self.code.text = ""
                 let key = self.accountKey.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1171,7 +1171,7 @@ final class SignInController: UIViewController, UITextFieldDelegate {
                 self.email.isEnabled = false
                 self.code.isHidden = false
                 self.resend.isHidden = false
-                self.action.setTitle("Sign in", for: .normal)
+                self.action.setTitle("Sign In", for: .normal)
                 self.message.text = "Enter the six-digit code sent to \(self.email.text ?? "your email"). It expires after 10 minutes."
                 self.updateControls()
                 self.code.becomeFirstResponder()
@@ -1186,7 +1186,7 @@ final class SignInController: UIViewController, UITextFieldDelegate {
     @objc private func updateControls() {
         let ready = !busy && EngineHost.shared.channel != nil
         action.isEnabled = ready && (authenticated || (sent ? Self.validCode(code.text ?? "") : Self.validEmail(email.text ?? "")))
-        action.setTitle(busy ? (sendingCode ? "Sending code…" : (authenticated ? "Checking private access…" : "Signing in…")) : (authenticated ? "Continue" : (sent ? "Sign in" : "Continue")), for: .normal)
+        action.setTitle(busy ? (sendingCode ? "Sending code…" : (authenticated ? "Checking private access…" : "Signing in…")) : (authenticated ? "Continue" : (sent ? "Sign In" : "Continue")), for: .normal)
         resend.isHidden = !sent || authenticated
         changeEmail.isHidden = !sent || authenticated
         resend.isEnabled = ready
@@ -1275,32 +1275,32 @@ final class RecoveryController: UIViewController, UITextViewDelegate {
         case "locked": unlock()
         default:
             message.text = state["pending_save"] as? Bool == true
-                ? "Your private credentials are available on this device. Their backup still needs to finish saving."
+                ? "Your private credentials are on this device. Their backup hasn’t finished saving."
                 : "Recovery is set up. Keep your account key somewhere safe."
             if state["pending_save"] as? Bool == true {
                 save.configuration = .filled()
-                save.setTitle("Retry backup", for: .normal)
+                save.setTitle("Retry Backup", for: .normal)
                 save.addTarget(self, action: #selector(saveSecret), for: .touchUpInside)
                 stack.addArrangedSubview(save)
             }
-            stack.addArrangedSubview(button("Edit display name", #selector(editDisplayName)))
+            stack.addArrangedSubview(button("Edit Display Name", #selector(editDisplayName)))
             stack.addArrangedSubview(button("Done", #selector(done)))
         }
     }
     private func setup() {
         let explanation = UILabel()
-        explanation.text = "Save your account key. Playbit never receives it. If you lose every copy of this key, signing in alone cannot recover your private data."
+        explanation.text = "Save your account key somewhere safe. Playbit never receives it. If you lose every copy, signing in alone won’t recover your private data."
         explanation.numberOfLines = 0
         stack.insertArrangedSubview(explanation, at: 0)
         configureSecret(editable: false)
         stack.addArrangedSubview(secret)
         copy.configuration = .tinted()
-        copy.setTitle("Copy account key", for: .normal)
+        copy.setTitle("Copy Account Key", for: .normal)
         copy.accessibilityIdentifier = "recovery-copy"
         copy.addTarget(self, action: #selector(copySecret), for: .touchUpInside)
         stack.addArrangedSubview(copy)
         retry.configuration = .tinted()
-        retry.setTitle("Retry preparation", for: .normal)
+        retry.setTitle("Try Preparing Account Key Again", for: .normal)
         retry.accessibilityIdentifier = "recovery-retry"
         retry.addTarget(self, action: #selector(prepareSecret), for: .touchUpInside)
         stack.addArrangedSubview(retry)
@@ -1318,7 +1318,7 @@ final class RecoveryController: UIViewController, UITextViewDelegate {
         row.spacing = 12
         stack.addArrangedSubview(row)
         save.configuration = .filled()
-        save.setTitle("Save and continue", for: .normal)
+        save.setTitle("Save and Continue", for: .normal)
         save.accessibilityIdentifier = "recovery-save"
         save.isEnabled = false
         save.addTarget(self, action: #selector(saveSecret), for: .touchUpInside)
@@ -1359,10 +1359,10 @@ final class RecoveryController: UIViewController, UITextViewDelegate {
         }
     }
     private func unlock() {
-        message.text = "You’re signed in. Enter your saved account key to unlock existing private data. Email sign-in does not recover private keys."
+        message.text = "You’re signed in. Enter your saved account key to unlock your private data. Signing in by email doesn’t recover private keys."
         configureSecret(editable: true)
         stack.addArrangedSubview(secret)
-        stack.addArrangedSubview(button("Recover private data", #selector(recoverSecret)))
+        stack.addArrangedSubview(button("Recover Private Data", #selector(recoverSecret)))
         secret.delegate = self
         prefillSavedAccount()
         if allowInvitation {
@@ -1371,7 +1371,7 @@ final class RecoveryController: UIViewController, UITextViewDelegate {
             explanation.numberOfLines = 0
             explanation.font = .preferredFont(forTextStyle: .footnote)
             stack.addArrangedSubview(explanation)
-            stack.addArrangedSubview(button("Join this invitation", #selector(done)))
+            stack.addArrangedSubview(button("Join This Invitation", #selector(done)))
         }
     }
     private func configureSecret(editable: Bool) {
@@ -1510,7 +1510,7 @@ final class PersonalVolumesController: UITableViewController {
     }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { access?.rows.count ?? 0 }
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        "Selected volumes are available to this session across app updates. Choose Off to revoke access. Shared session data is separate."
+        "This session can use the volumes you select, even after app updates. Choose Off to remove access. The session’s shared data stays separate."
     }
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let softwareStart = pb_ios_trace_start()
@@ -1572,7 +1572,7 @@ final class PersonalVolumesController: UITableViewController {
 
 private final class PersonalVolumeCell: UITableViewCell {
     private let name = UILabel()
-    let control = UISegmentedControl(items: ["Off", "Read", "Read/write"])
+    let control = UISegmentedControl(items: ["Off", "Read", "Read and Write"])
     private var onChange: ((Int) -> Void)?
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)

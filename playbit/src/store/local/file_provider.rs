@@ -212,7 +212,9 @@ impl LocalStore {
         // a recovered account may have a tombstone without the old descriptor.
         // Absence from a partial recovery catalog alone never revokes a domain.
         if known.len() > PROVIDER_VOLUME_LIMIT {
-            return Err(Error::InvalidInput("File Provider known location limit exceeded"));
+            return Err(Error::InvalidInput(
+                "Playbit has reached the limit for known File Provider locations.",
+            ));
         }
         let mut retired = Vec::new();
         for volume in known {

@@ -1308,6 +1308,18 @@ payload. Bloblog uses its named-entry identity and at most 2,048 payload bytes;
 an empty payload requests catch-up for that log. An inline payload is a one-byte
 cursor text length (1–104), that many UTF-8 cursor bytes, then the encoded log batch.
 `publish_bloblog` and `get_bloblog` require the `bloblog-append-v1` service feature.
+`bloblog-objects.v1` enables larger uploads and binary page reads. One append
+stream carries 1–65,535 complete blobs of up to 4,294,967,295 bytes each. A
+batch that fits in a DIRECT frame uses its ordinary framing. For a larger batch,
+a zero u32 followed by a little-endian u64 gives the byte length of the canonical
+batch that follows on the same stream. A read returns up to 128 entries with a
+64 KiB encoded-batch target. A larger entry occupies one page. A negotiated
+nonempty binary page travels in consecutive DIRECT frames followed by a receipt
+with an empty entries array. Native replicas stage oversized singleton entries
+in private scratch storage and verify their identity before committing the page.
+Continue from the receipt cursor while `more` is true. The browser admits up to 64 MiB of
+binary data and receipt metadata together when applying a page.
+
 An entry read permission refusal from `get_bloblog` returns `access_denied`
 and applies only to that read. Pending appends retain their own receipts.
 Publish carries a required canonical-base58 16-byte `append_id`, distinct from
@@ -1322,12 +1334,11 @@ returns `operation_uncertain`. A correlated `append_access_denied` or matching
 participant revocation reports a permission refusal. The guest receives the
 error and the client retains the batch for an ordered retry. An immutable ID
 conflict ends retries and retains the rejected bytes locally. Guest exit and client restart preserve
-pending intents. Each client may stage 16 data frames, retaining each final
+pending intents. Each client may stage 16 append streams, retaining each final
 byte until earlier same-log appends have settled. AP charges up to 16 append
 streams per account against its global bulk budget and acquires the shared
-execution credit after receiving the complete batch. A partial frame cannot commit, even if cancellation
-closes the stream with FIN. AP requires the complete frame and clean EOF before
-acceptance. Current permissions and log lifetime apply on replays too. Clients cache only accepted
+execution credit after receiving the complete batch. AP requires every declared
+byte and clean EOF before acceptance. Current permissions and log lifetime apply on replays too. Clients cache only accepted
 canonical entries, and keep their local read cursor separate from AP coverage.
 
 The cursor uses the canonical base58 fields specified by `store/bloblog.rs`. Caught-up, changes and bloblog

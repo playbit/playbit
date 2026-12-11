@@ -55,11 +55,19 @@ test("a personal session link with a trailing slash stays in its own environment
 test("invitation validation rejects cross-bound identities and substituted seeds", async () => {
     const invitation = { seed: Array.from(unhex(vector.seed)), ...JSON.parse(vector.plaintext) };
     validateInvitation(invitation);
+    const generated = encodeId(new Uint8Array(16).fill(255));
+    for (const app_id of [generated, generated + ".qa-2.dev"]) {
+        const value = structuredClone(invitation);
+        value.session.app.app_id = app_id;
+        assert.equal(validateInvitation(value).session.app.app_id, app_id);
+    }
     for (const edit of [
         value => value.seed = value.seed.slice(1),
         value => value.session.root_volume = encodeId(new Uint8Array(16).fill(0x12)),
         value => value.root_credentials.blob_key = value.root_credentials.database_key,
         value => value.session.selector.build_id = encodeId(new Uint8Array(32).fill(0x12)),
+        value => value.session.app.app_id = generated + "A",
+        value => value.session.app.app_id = generated + ".DEV",
         value => value.extra = true,
         value => delete value.root,
     ]) {

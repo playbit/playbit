@@ -100,36 +100,51 @@ def retire(process):
     process.wait(timeout=CLEANUP_SECONDS)
 
 
-def capture(command, *, seconds, limit, input_bytes=None, cwd=None, merge_stderr=False, transcript=None, started=None):
+def capture(command, *, seconds, limit, input_bytes=None, cwd=None, merge_stderr=False, transcript=None,
+            started=None, diagnostics=None):
     if not 0 < seconds <= 90*60 or type(limit) is not int or not 0 < limit <= 16*1024*1024:
         raise ValueError('Invalid control-command deadline or output limit')
+    if diagnostics is not None and merge_stderr:
+        raise ValueError('Choose separate or merged command diagnostics')
     until, output = time.monotonic()+seconds, bytearray()
     with control_input(input_bytes) as request:
-        process = subprocess.Popen(command, stdin=request, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+        stderr = (subprocess.PIPE if diagnostics is not None else
+                  subprocess.STDOUT if merge_stderr else subprocess.DEVNULL)
+        process = subprocess.Popen(command, stdin=request, stdout=subprocess.PIPE, stderr=stderr,
                                    start_new_session=True, cwd=cwd)
     try:
         if started is not None:
             started(process.pid)
         with selectors.DefaultSelector() as ready:
             ready.register(process.stdout, selectors.EVENT_READ)
+            if diagnostics is not None:
+                ready.register(process.stderr, selectors.EVENT_READ)
             while ready.get_map():
                 remaining = until-time.monotonic()
-                if remaining <= 0 or not ready.select(remaining):
+                events = ready.select(remaining) if remaining > 0 else []
+                if not events:
                     raise TimeoutError('Control command exceeded its deadline')
-                chunk = os.read(process.stdout.fileno(), 65536)
-                if not chunk:
-                    ready.unregister(process.stdout)
-                available = limit-len(output)
-                if transcript is not None:
-                    transcript.write(chunk[:available])
-                if len(chunk) > available:
-                    raise ValueError('Control command response exceeds its byte limit')
-                output.extend(chunk)
+                for key, _ in events:
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        ready.unregister(key.fileobj)
+                    if key.fileobj is process.stderr:
+                        if len(chunk) > 65536 - len(diagnostics):
+                            raise ValueError('Control command diagnostics exceed their byte limit')
+                        diagnostics.extend(chunk)
+                        continue
+                    available = limit-len(output)
+                    if transcript is not None:
+                        transcript.write(chunk[:available])
+                    if len(chunk) > available:
+                        raise ValueError('Control command response exceeds its byte limit')
+                    output.extend(chunk)
             result = process.wait(timeout=max(0.001, until-time.monotonic()))
     except BaseException:
         retire(process)
         raise
     finally:
         process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
     return result, bytes(output)

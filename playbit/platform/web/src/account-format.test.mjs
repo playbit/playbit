@@ -30,5 +30,5 @@ test('known web edits preserve optional header bytes and refuse required semanti
     assert.throws(() => decodePersonalRecord(crowded), /Invalid/);
     const nested = Uint8Array.from(Buffer.from(fixture.personal_nested_optional_hex, 'hex'));
     assert.deepEqual(encodePersonalRecord(fixture.session, grants, nested), nested);
-    assert.throws(() => encodePersonalRecord(fixture.session, [], nested), /Cannot preserve/);
+    assert.throws(() => encodePersonalRecord(fixture.session, [], nested), /can’t keep the optional account data/);
 });

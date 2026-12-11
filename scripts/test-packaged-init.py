@@ -83,6 +83,8 @@ try:
         example = contents / "Resources/examples" / app_id
         icon = (example / "icon.png").read_bytes()
         assert icon.startswith(b"\x89PNG\r\n\x1a\n"), app_id
+        if app_id == "little-list":
+            assert icon == (repo / "guests/little-list/icon.png").read_bytes()
         for suffix, key in [("", seal), ("-testing", seal + "Testing"), ("-personal", seal + "Personal")]:
             package = (example / (app_id + suffix + ".pbapp")).read_bytes()
             assert decode_identifier(info[key], 32) == hashlib.sha256(package).digest(), key
@@ -106,15 +108,19 @@ try:
         assert (source / ".git").is_dir()
         assert (source / ".git/HEAD").read_text() == "ref: refs/heads/main\n"
         assert (source / "src/app.rs").is_file(), "Rust remains the default language"
-        icon = tomllib.loads((source / "playbit.toml").read_text())["icon"]
-        assert (source / icon).read_bytes() == (repo / "guests/little-list/icon.png").read_bytes()
-        assert "volume =" not in (source / "playbit.toml").read_text()
+        manifest = (source / "playbit.toml").read_text()
+        app_manifest = tomllib.loads(manifest)
+        assert '# icon = "icon.png"' in manifest.splitlines()
+        assert "icon" not in app_manifest, "Rust uses the built-in app icon"
+        assert not (source / "icon.png").exists()
+        assert "volume =" not in manifest
         assert (source / "playbit-volumes.json").is_file()
         volumes = pb("volume", "list")
         assert volumes.returncode == 0, volumes.stderr
         volumes = json.loads(volumes.stdout)
         assert volumes == [], "source init must leave every scope lazy"
-        assert 'app_id = "bar"' in (source / "playbit.toml").read_text()
+        assert app_manifest["name"] == "bar"
+        decode_identifier(app_manifest["app_id"], 16)
         protected = pb("init", "--name", "Offline initialization")
         assert protected.returncode != 0 and "existing source identity differs" in protected.stderr
         assert json.loads(pb("volume", "list").stdout) == volumes
@@ -140,11 +146,11 @@ try:
         assert initialized_volumes == volumes, "OCaml init must not create data backing"
         results["ocaml"] = ocaml
         name_results = []
-        for case, argument, expected_name, expected_app_id in (
-            ("trailing-dot", "foo/bar/.", "bar", "bar"),
-            ("explicit-cwd", ".", "cat", "cat"),
-            ("implicit-cwd", None, "cat", "cat"),
-            ("sanitized-id", "My App_2.testing", "My App_2.testing", "myapp2.testing"),
+        for case, argument, expected_name in (
+            ("trailing-dot", "foo/bar/.", "bar"),
+            ("explicit-cwd", ".", "cat"),
+            ("implicit-cwd", None, "cat"),
+            ("display-name", "My App_2.testing", "My App_2.testing"),
         ):
             source = work / case / "foo/cat"
             source.mkdir(parents=True)
@@ -152,15 +158,19 @@ try:
             assert initialized_name.returncode == 0, initialized_name.stderr
             named = json.loads(initialized_name.stdout)
             named_source = Path(named["source"])
-            assert ('name = "' + expected_name + '"') in (named_source / "playbit.toml").read_text()
-            assert ('app_id = "' + expected_app_id + '"') in (named_source / "playbit.toml").read_text()
+            manifest = tomllib.loads((named_source / "playbit.toml").read_text())
+            assert manifest["name"] == expected_name
+            decode_identifier(manifest["app_id"], 16)
             named_volumes = json.loads(pb("volume", "list").stdout)
             assert named_volumes == volumes, "name selection must not create scope data"
             source = named_source
             repeated = pb("init")
             assert repeated.returncode == 0, repeated.stderr
             assert json.loads(repeated.stdout)["volume"] == named["volume"], "same app identity keeps its lazy World address"
-            name_results.append(dict(argument=argument, name=expected_name, app_id=expected_app_id, source=str(named_source)))
+            name_results.append(dict(argument=argument, name=expected_name, app_id=manifest["app_id"],
+                                     volume=named["volume"], source=str(named_source)))
+        assert len({case["app_id"] for case in name_results}) == len(name_results)
+        assert len({case["volume"] for case in name_results}) == len(name_results)
         results["directory_names"] = name_results
         # An absolute destination beneath a search-only ancestor must behave
         # like the same destination selected from its writable working directory.
@@ -187,7 +197,7 @@ try:
                 # Refuse publication of Cargo.toml after the intent and earlier
                 # files have landed. No test-only fault switch in the binary.
                 deny = ' (deny file-write* (literal ' + json.dumps(str(source / "Cargo.toml")) + '))'
-                interrupted = pb("init", "--name", "Retained attempt", "--app-id", "retained.app", extra_policy=deny)
+                interrupted = pb("init", "--name", "Retained attempt", extra_policy=deny)
             else:
                 # Interrupt embedded Git after its directory has been created.
                 deny = ' (deny file-write* (literal ' + json.dumps(str(source / ".git/config")) + '))'
@@ -197,7 +207,11 @@ try:
             assert "run `pb init`" in interrupted.stderr, interrupted.stderr
             intent = json.loads((source / ".pb-init.json").read_text())
             manifest = bytes(intent["files"]["playbit.toml"]).decode()
-            assert 'app_id = "retained.app"' in manifest
+            app_id = tomllib.loads(manifest)["app_id"]
+            if failure == "file_creation":
+                decode_identifier(app_id, 16)
+            else:
+                assert app_id == "retained.app"
             assert "volume =" not in manifest
             assert Path(intent["profile"]) == profile
             planned_initializers = bytes(intent["files"]["playbit-volumes.json"])
@@ -225,7 +239,7 @@ try:
             recovered_result = json.loads(recovered.stdout)
             root = recovered_result["volume"]
             assert (source / "playbit-volumes.json").read_bytes() == planned_initializers
-            assert 'app_id = "retained.app"' in (source / "playbit.toml").read_text()
+            assert tomllib.loads((source / "playbit.toml").read_text())["app_id"] == app_id
             after = json.loads(pb("volume", "list").stdout)
             assert after == before, "recovery must leave scope data lazy"
             assert not (source / ".pb-init.json").exists()

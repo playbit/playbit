@@ -216,11 +216,11 @@ fn storage_dispatch(
     let (generation, slot) = playbit_api::abi::dispatch::unpack_handle(a);
     match opcode {
         Opcode::BloblogAppendBegin => {
-            bloblog::append_begin(caller, a, b as u32, c as u32, d as u32, e as u32, f as u32)
+            bloblog::append_begin(caller, a, b as u32, c as u32, d, e, f as u32)
         }
-        Opcode::BloblogReadBegin => bloblog::read_begin(caller, a, b as u32, c as u32, d as u32),
+        Opcode::BloblogReadBegin => bloblog::read_begin(caller, a, b as u32, c as u32, d, e),
         Opcode::BloblogAppendTake | Opcode::BloblogReadTake => {
-            bloblog::take(caller, generation, slot, opcode, b as u32, c as u32, d as u32)
+            bloblog::take(caller, generation, slot, opcode, b as u32, c, d as u32)
         }
         Opcode::KvKeysBegin => kv::keys_begin(caller, a as u32, b as u32, c as u32, d as u32),
         Opcode::KvReadBegin => kv::read_begin(caller, a as u32, b as u32, c as u32, d as u32),

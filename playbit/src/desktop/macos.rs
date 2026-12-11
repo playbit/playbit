@@ -7,7 +7,7 @@ use objc::{class, msg_send, runtime::Object, sel, sel_impl};
 
 #[cfg(not(test))]
 pub fn startup_failure(message: &str, can_reset: bool) -> bool {
-    confirm("Playbit couldn’t start", message, can_reset.then_some("Sign in Again"))
+    confirm("Playbit couldn’t start", message, can_reset.then_some("Sign In Again"))
 }
 
 fn confirm(title: &str, message: &str, action: Option<&str>) -> bool {

@@ -33,15 +33,16 @@ installed capabilities and take precedence over newer website documentation.
 `target/release/My List.pbapp`. Rust builds use Cargo's configured target directory.
 Playbit uses compatible local tools or downloads a managed SDK automatically.
 Init defaults to Rust with `src/app.rs`; `--lang ocaml` creates `src/app.ml`.
+`--template list|canvas|multiplayer` chooses the Rust starter; see
+[starter templates](#starter-templates).
 The optional path defaults to the current directory; missing directories are
 created, including parents. The app name defaults to the resolved directory's
 last component, including when the path is `.` or omitted. Use `--name` to override it.
-The `app_id` also defaults from that directory component, independently of the
-display name: ASCII letters are lowercased, unsupported characters are stripped,
-and leading, trailing, or repeated dots and hyphens are removed. For example,
-`My List` becomes `mylist`. Use `--app-id ID` to set an exact identifier. It must
-contain 1–64 lowercase ASCII letters or digits in nonempty components separated
-by dots or hyphens; an unusable derived identifier requires an explicit override.
+For each new project, `pb init` generates 16 random bytes and writes their
+case-sensitive base58 encoding to `app_id`. Two folders named `My List` get
+the same display name and independent app identities, even under one account.
+Renaming the folder or editing `name` preserves the identity. Use `--app-id ID`
+when you intend to reuse a specific ID. See the [manifest reference](playbit-toml.md).
 Rust's generated `Cargo.toml` points to the installed API copied into
 `target/playbit/sdk/playbit-api`. Builds use the matching installed API without
 a developer checkout, including after moving Playbit.app.
@@ -64,10 +65,46 @@ The intent disappears after app metadata and Git setup succeed. An
 existing Playbit source directory can also be initialized for another publisher;
 its source and existing data are preserved.
 
-The Rust starter includes the Little List source in `src/`, its corkboard artwork
-in `icon.png`, and the project files `Cargo.toml`, `playbit.toml`,
+The default Rust starter includes the Little List source in `src/` and the
+project files `Cargo.toml`, `playbit.toml`,
 `playbit-volumes.json`, `.gitignore` and `.cargo/config.toml`. Its only app
 dependency is `playbit-api`.
+
+### Starter templates
+
+`pb init --template NAME` chooses the Rust starter for a new project. Each
+starter declares only the volumes and host features it needs.
+
+| Template | Source | `playbit-volumes.json` | `required_host_features` |
+| --- | --- | --- | --- |
+| `list` (default) | Little List: a task list in a shared document, with a docdb schema. | A `session` blob log named `docdb`. | `automatic-volumes.v1`, `session-volume.v1` |
+| `canvas` | A viewport canvas with continuous frames, a fixed-step simulation, key and pointer input, and a pixel framebuffer drawn at a whole-number scale. | `root` with no databases or blobs. | `ui.canvas.pixels.v1`, `ui.canvas.viewport.v1`, `ui.input.v1` |
+| `multiplayer` | A shared board drawn over the whole window, with the canvas starter's simulation and input, and `src/room.rs`, which connects the instances in a session. | `session` with no databases or blobs, so the room's channel publishes each session through its own Shared volume. | `display-names.v1`, `identity.read`, `presence.read`, `session.channel`, `session.channel.begin`, `session.channel.take`, `session.read`, `ui.canvas.clear.v1`, `ui.canvas.pixels.v1`, `ui.canvas.window.v1`, `ui.input.v1` and `ui.window.style.v1` |
+
+In the multiplayer starter, `src/room.rs` subscribes to a session channel, reads
+presence, and sorts the members by instance ID. The first member leads: it runs
+the simulation and publishes snapshots. The others publish their controls and draw
+the leader's snapshots. Its canvas covers the whole window beneath a
+transparent titlebar, with the board below the titlebar. It shows `Solo` or the
+number of players, and each member's display name. An instance plays alone
+until its subscription succeeds, and it retries a failed subscription every
+two seconds, unless the host reports that the account may not use the session
+or that the session cannot carry channels on this device. An instance in a room
+with others that loses its connection shows `Reconnecting`, its board waits and
+it sends nothing. The leader treats a
+member's controls as released when none have arrived for half a second. A leader
+that has just taken over or reconnected accepts the newest board any member holds
+for three seconds; after that only the leader's board counts. The room is source
+in your project for you to change. It is not part of `playbit-api`.
+
+The canvas starter needs a host with a viewport canvas and the multiplayer
+starter one with a whole-window canvas and window styles: Playbit for macOS or
+the web. Playbit for iPhone refuses to start them.
+
+An unknown template name is a usage error. OCaml has one starter, so
+`--lang ocaml` rejects `--template`. An existing project also rejects it. A retry
+of an interrupted `pb init` continues with the original template, and naming a
+different one is an error.
 
 `playbit.toml` declares the app ID, build commands, bundled resources, required
 host features and optional trace names. See the [manifest reference](playbit-toml.md).
@@ -97,6 +134,12 @@ the folder, build from its new location to update the link.
 
 When the project contains `src/schema.pbdoc-schema`, click **Open Schema
 Editor** in the App inspector to edit that file.
+
+Playbit builds bundle `.pbdoc-schema` files from the project root and `src/`.
+When you browse a session volume on macOS, **Inspect DocDB…** reads the schema
+from the session's downloaded build. It opens a single bundled schema
+automatically and lets you choose when the build includes several. **Choose
+Schema File…** can open a local schema, including for older builds.
 
 Use the GUI volume editor or `pb` to edit live data. The default Rust starter,
 Little List, keeps tasks in Shared (`session`). Creating a session starts an
@@ -167,7 +210,9 @@ callbacks for Wasm updates. This target supports arm64 macOS 15+.
 
 ## Icons
 
-The starter uses the shared Controls check glyph as its editable icon.
+New Rust projects use Playbit's built-in app icon. To add custom artwork, put
+the file in the project and set `icon` in `playbit.toml`. The OCaml starter
+includes the shared Controls check glyph as editable artwork.
 The Mac session sidebar displays the bundle's `icon` resource. Keep PNG/JPEG
 artwork within 1 MiB and 1024×1024 pixels, or use simple SVG shapes/gradients
 within 16 KiB and 512 XML nodes. SVG text, images, filters and references outside
@@ -292,9 +337,12 @@ signed, and `--template` cannot be combined with `--native`.
 
 During a source `pb run`, app logs stream to stderr, including while Cargo is
 building an update. JSON results remain on stdout. Failed builds retain the
-working app and its log stream. Use `pb session instances SESSION` to find running
-app instances, then
-`pb logs SESSION --instance ID` to read logs from a specific GUI owner.
+working app and its log stream. `pb logs SESSION` prints the retained log entries
+of every running instance; when several run, each line starts with `[INSTANCE]`.
+Add `--instance ID` for one instance (`pb session instances SESSION` lists them),
+`--follow` to keep reading (at most eight instances at once), `--grep TEXT` to
+keep matching entries and `--json` for one JSON object per entry, which is the
+form to parse. An entry such as a crash report can span several lines.
 For an ordinary run, closing the CLI leaves the app running.
 
 Add `--trace` to any `pb run` form to start recording the instance it launches,
@@ -368,8 +416,15 @@ data remain on their original device.
 Select scopes through the SDK's typed
 `VolumeRole`, never through names or tags.
 
-Published sessions support encrypted ephemeral live channels. Sessions whose
-replicated backing is unpublished cannot use these channels. For a published session:
+Sessions support encrypted ephemeral live channels. The first subscribe or
+publish on a named channel publishes a new session, by opening its Shared volume
+or else its World as a first data access would; the app need not store shared
+data first. Reading presence alone publishes nothing. A session whose root
+volume is not shared with the service cannot use named channels. Channels never
+publish a session that has no Shared volume while its app declares a `session`
+volume: one still on this device stays there, with channels `Unavailable`. A new
+World is initialized only by the app's publisher, so an app whose users create
+their own sessions and use channels should declare a `session` volume.
 
 ```rust
 let session = context.session()?;
@@ -388,7 +443,9 @@ For a roster-only app, call `context.session()?` once at startup to start or
 reuse live membership. Read the cached roster with `context.presence(&mut rows)`.
 The first read can be empty while joining. On the first and subsequent
 `PresenceChanged` events, reread the roster and use each participant's
-`display_name()?` for its label. Opening a named channel is optional.
+`display_name()?` for its label. Opening a named channel is optional once the
+session is published. A new session that has not opened its World or Shared data
+has no roster until the app subscribes to or publishes on a named channel.
 
 Names are case-sensitive, unnormalized UTF-8 strings of 1–223 bytes. Each instance
 can open 16 names, and messages can contain at most 32 KiB. `unsubscribe` stops
@@ -397,6 +454,16 @@ Channels provide no history, offline queue or publication replay. Reconnect
 restores successful subscriptions and refreshes presence. Disconnected publishes
 fail; an interrupted publish can report `Error::Uncertain`. A held session secret
 allows channel access without granting any volume permissions.
+
+A failed subscribe or publish, and a later ChannelStatus event read with
+`event.channel_status()`, report why. `Unavailable` is temporary: the host keeps
+listening, so retry after a delay. `LimitExceeded` means live messages were
+dropped, or that a subscribe or publish reached a store limit. From a subscribe
+or publish, `AccessDenied` means this account cannot open the new session's
+World or Shared volume on this device; retrying cannot help until that volume
+is available. `Unsupported` means the session's root volume is not shared with
+the service; retrying cannot help. Until a new session is published, the
+instance's listener reports `Unavailable`.
 
 The desktop app, local engine, CLI and MCP share the default profile at `~/.playbit`.
 Cached app artwork lives in `cache/app-displays/`; corrupt blob
@@ -407,12 +474,13 @@ All profile-owned resources stay inside it: `profile.kvdb` contains local identi
 credentials, and installation-local UI settings; `account.kvdb` retains encrypted account replication records;
 `volumes/` holds volume databases; `blobs/`, `builds/` and `received/` retain durable
 work; `staging/` holds temporary replication inputs. Recoverable blobs and native
-wrappers live in `cache/blobs/` and `apps/<app_id>.<account-suffix>/<name>.app`.
+wrappers live in `cache/blobs/` and `apps/<filesystem-app-id>.<account-suffix>/<name>.app`.
 The wrapper shares its runtime with Playbit and represents all retained sessions
 of that publishing account and app ID. Dock opens resume the most recently used
 live session, or the most recently used retained session. Diagnostics live in
 `logs/engine.log`, the desktop process's `logs/playbit-gui.log`, and `traces/`;
-locks and sockets live in `control/`.
+locks and sockets live in `control/`. The [identifier contract](identifiers.md#macos-bundle-namespace)
+defines the wrapper's filesystem spelling.
 
 On macOS, tracing requires a canonical absolute profile path of at most 75 UTF-8
 bytes because its Unix-domain socket names must fit the native address limit.

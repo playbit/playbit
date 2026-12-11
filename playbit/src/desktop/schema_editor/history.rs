@@ -21,8 +21,8 @@ pub(super) struct Selection {
 
 struct Step {
     edit: Edit,
-    before: (usize, Selection),
-    after: (usize, Selection),
+    before: Selection,
+    after: Selection,
 }
 
 #[derive(Default)]
@@ -30,22 +30,10 @@ pub(super) struct History {
     undo: VecDeque<Step>,
     redo: Vec<Step>,
     payload_bytes: usize,
-    revision: usize,
-    latest_revision: usize,
-    saved_revision: usize,
     rename_at: Option<Instant>,
 }
 
 impl History {
-    pub fn is_dirty(&self) -> bool {
-        self.revision != self.saved_revision
-    }
-
-    pub fn mark_saved(&mut self) {
-        self.saved_revision = self.revision;
-        self.finish_rename();
-    }
-
     pub fn finish_rename(&mut self) {
         self.rename_at = None;
     }
@@ -73,7 +61,6 @@ impl History {
             && previous.edit.same_name_target(&edit)
         {
             if previous.edit.is_current_name(draft) {
-                self.revision = previous.before.0;
                 self.undo.pop_back();
                 self.finish_rename();
             }
@@ -83,14 +70,8 @@ impl History {
         for step in self.redo.drain(..) {
             self.payload_bytes -= step.edit.payload_bytes();
         }
-        self.latest_revision += 1;
         self.payload_bytes += edit.payload_bytes();
-        self.undo.push_back(Step {
-            edit,
-            before: (self.revision, before),
-            after: (self.latest_revision, after),
-        });
-        self.revision = self.latest_revision;
+        self.undo.push_back(Step { edit, before, after });
         while self.undo.len() > MAX_STEPS || self.payload_bytes > MAX_PAYLOAD_BYTES {
             let oldest = self.undo.pop_front().expect("history exceeds its budget");
             self.payload_bytes -= oldest.edit.payload_bytes();
@@ -101,8 +82,7 @@ impl History {
         let mut step = self.undo.pop_back()?;
         self.finish_rename();
         step.edit = step.edit.apply(draft);
-        let (revision, selection) = step.before;
-        self.revision = revision;
+        let selection = step.before;
         self.redo.push(step);
         Some(selection)
     }
@@ -111,8 +91,7 @@ impl History {
         let mut step = self.redo.pop()?;
         self.finish_rename();
         step.edit = step.edit.apply(draft);
-        let (revision, selection) = step.after;
-        self.revision = revision;
+        let selection = step.after;
         self.undo.push_back(step);
         Some(selection)
     }

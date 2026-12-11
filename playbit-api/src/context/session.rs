@@ -58,6 +58,9 @@ impl Context<'_> {
     /// Start or reuse live membership in the current session. A roster-only app can call
     /// this once at startup, read [Self::presence], and refresh on [EventKind::PresenceChanged].
     /// Membership arrives asynchronously, so the initial snapshot can be empty.
+    /// A new session that has not opened its World or Shared data is still on
+    /// this device: its membership starts with the first [Channel::subscribe]
+    /// or [Channel::publish].
     pub fn session(&mut self) -> Result<Session, Error> {
         let identity = self.identity()?;
         // SAFETY: the operation has no pointer arguments and borrows this callback.
@@ -170,8 +173,21 @@ impl<'a> Event<'a> {
 }
 
 impl Event<'_> {
-    /// A terminal subscription failure. Reconnect restores desired subscriptions;
-    /// LimitExceeded reports dropped live messages and Unavailable a disconnect.
+    /// Why live membership stopped. A failed [Channel::subscribe] or
+    /// [Channel::publish] completes with a status through [Context::take_channel].
+    ///
+    /// - `Unavailable`: disconnected, or the service refused for now. The host
+    ///   keeps listening and reconnect restores desired subscriptions; retry a
+    ///   failed subscribe or publish later.
+    /// - `LimitExceeded`: live messages were dropped, or a subscribe or publish
+    ///   reached a store limit. Membership continues.
+    /// - `AccessDenied`: a subscribe or publish could not open the new session's
+    ///   World or Shared volume for this account on this device. Retrying
+    ///   cannot help until that volume is available.
+    /// - `Unsupported`: a subscribe or publish in a session whose root volume
+    ///   is not shared with the service. Retrying cannot help.
+    /// - Another status from a subscribe or publish, such as `Conflict`, is the
+    ///   store's reason for not opening that volume now; retry later.
     pub fn channel_status(&self) -> Result<Error, Error> {
         if self.kind != EventKind::ChannelStatus || self.target != 0 || self.data.len() != 4 {
             return Err(Error::InvalidArgument);

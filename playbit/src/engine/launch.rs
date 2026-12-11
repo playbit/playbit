@@ -85,7 +85,16 @@ pub(crate) fn connect_endpoint(profile: &Path) -> Result<Option<UnixStream>> {
     }
 }
 
-fn endpoint(profile: &Path, executable: &Path, replace: bool) -> Result<Endpoint> {
+/// Replacement policy for a running engine.
+#[derive(Clone, Copy)]
+struct Replace {
+    /// Replace an engine from another build.
+    build: bool,
+    /// Also replace an engine in the other offline mode: only a starting app.
+    mode: bool,
+}
+
+fn endpoint(profile: &Path, executable: &Path, replace: Replace) -> Result<Endpoint> {
     match connect_endpoint(profile)? {
         Some(mut stream) => probe(&mut stream, profile, executable, replace),
         None => Ok(Endpoint::Absent),
@@ -96,7 +105,7 @@ fn probe(
     stream: &mut UnixStream,
     profile: &Path,
     executable: &Path,
-    replace: bool,
+    replace: Replace,
 ) -> Result<Endpoint> {
     match identify(stream, profile, executable, replace) {
         // The accepted process exited between connect and identification,
@@ -111,27 +120,37 @@ fn identify(
     stream: &mut UnixStream,
     profile: &Path,
     executable: &Path,
-    replace: bool,
+    replace: Replace,
 ) -> Result<Endpoint> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = profile;
     ipc::verify_peer(stream)?;
+    // An engine records its PLAYBIT_OFFLINE_MODE before accepting clients, so
+    // this observation belongs to the connected peer. Only a starting app
+    // replaces an engine in the other mode; tools and restarts never take
+    // over the running app's engine.
+    let same_mode = super::offline_mode::matches_running(profile)?;
+    let replace = replace.build && (same_mode || replace.mode);
+    let ready = || -> Result<Endpoint> {
+        if same_mode {
+            return Ok(Endpoint::Ready);
+        }
+        Err(super::offline_mode::MISMATCH_ERROR.into())
+    };
     // Standalone tools can use an already-compatible engine without a
     // bundled helper, but cannot replace one with a missing executable.
     if !executable.is_file() {
         ipc::check_protocol(stream)?;
-        return Ok(Endpoint::Ready);
+        return ready();
     }
     let peer = Peer::capture(stream)?;
     let protocol = ipc::check_protocol(stream);
-    if peer.matches(executable)? {
+    if peer.matches(executable)? && (same_mode || !replace) {
         protocol?;
-        return Ok(Endpoint::Ready);
+        return ready();
     }
     peer.require_engine()?;
     if !replace {
         protocol?;
-        return Ok(Endpoint::Ready);
+        return ready();
     }
     #[cfg(target_os = "macos")]
     if super::profile::is_default_profile(profile, super::profile::for_profile(profile)?)?
@@ -194,29 +213,35 @@ pub(super) fn peer_vanished(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 pub fn ensure(profile: &Path, executable: &Path) -> Result<Option<Child>> {
-    start(profile, executable, true, false)
+    start(profile, executable, Replace { build: true, mode: false }, false)
 }
 
 /// A surviving client must not replace a healthy engine launched by a newer
 /// installation. Reuse a compatible endpoint or report the version conflict.
 pub fn recover(profile: &Path, executable: &Path) -> Result<Option<Child>> {
-    start(profile, executable, false, false)
+    start(profile, executable, Replace { build: false, mode: false }, false)
 }
 
 /// The desktop can ask Launch Services to start an isolated background helper.
 /// Cold starts from command-line tools retain direct child startup.
+/// Only the starting Playbit app (`app`), not a guest wrapper, replaces an
+/// engine started with a different PLAYBIT_OFFLINE_MODE.
 #[cfg(all(target_os = "macos", feature = "native-runtime", feature = "desktop-ui"))]
 pub(crate) fn start_for_desktop(
     profile: &Path,
     executable: &Path,
     recovering: bool,
+    app: bool,
 ) -> Result<Option<Child>> {
-    start(profile, executable, !recovering, true)
+    start(profile, executable, Replace { build: !recovering, mode: app && !recovering }, true)
 }
 
-fn start(profile: &Path, executable: &Path, replace: bool, desktop: bool) -> Result<Option<Child>> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = desktop;
+fn start(
+    profile: &Path,
+    executable: &Path,
+    replace: Replace,
+    desktop: bool,
+) -> Result<Option<Child>> {
     // Standalone tools may reuse a compatible engine without a local helper.
     // Discover an installation only when there is an executable to resolve.
     #[cfg(target_os = "macos")]
@@ -225,8 +250,13 @@ fn start(profile: &Path, executable: &Path, replace: bool, desktop: bool) -> Res
     {
         installation.register_profile(profile)?;
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = desktop;
     let testing = super::testing_profile::from_environment()?;
     super::testing_profile::validate(profile, testing.as_ref())?;
+    // Offline mode reaches the engine only through a direct child's environment.
+    #[cfg(target_os = "macos")]
+    let offline = super::offline_mode::for_profile(Some(profile))?;
     super::sign_out::resume(profile)?;
     if matches!(endpoint(profile, executable, replace)?, Endpoint::Ready) {
         return Ok(None);
@@ -261,7 +291,7 @@ fn start(profile: &Path, executable: &Path, replace: bool, desktop: bool) -> Res
         Endpoint::Absent => (),
     }
     #[cfg(target_os = "macos")]
-    if super::launch_agent::start(profile, executable, desktop && testing.is_none())? {
+    if super::launch_agent::start(profile, executable, desktop && testing.is_none() && !offline)? {
         return match endpoint(profile, executable, replace)? {
             Endpoint::Ready => Ok(None),
             _ => Err("Playbit's background service exited before accepting requests".into()),
@@ -403,7 +433,7 @@ fn stop_reconfiguration_peer(mut stream: UnixStream, peer: Peer, executable: &Pa
 fn start_child(
     profile: &Path,
     executable: &Path,
-    replace: bool,
+    replace: Replace,
     paths: &crate::paths::Paths,
 ) -> Result<Option<Child>> {
     crate::paths::private_directory(profile, "logs")?;
@@ -874,7 +904,12 @@ mod tests {
         drop(listener.accept().unwrap());
         drop(listener);
         for executable in [Path::new("/nonexistent"), std::env::current_exe().unwrap().as_path()] {
-            match probe(&mut stream, directory.path(), executable, true) {
+            match probe(
+                &mut stream,
+                directory.path(),
+                executable,
+                Replace { build: true, mode: false },
+            ) {
                 Ok(Endpoint::Absent) => (),
                 Ok(_) => panic!("a closed peer is not an endpoint"),
                 Err(error) => panic!("closed peer reported as failure: {error}"),

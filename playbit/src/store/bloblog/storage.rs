@@ -18,6 +18,14 @@ fn captured_nonce_key(nonce: Id) -> [u8; 32] {
     key[16..].copy_from_slice(nonce.as_bytes());
     key
 }
+fn committed<S: Storage>(tx: &kvdb::ReadTxn<'_, S>, reference: &[u8]) -> Result<bool> {
+    let suffix =
+        reference.strip_prefix(b"e/").ok_or(Error::corrupt("invalid bloblog entry reference"))?;
+    let mut key = b"p/".to_vec();
+    key.extend_from_slice(suffix);
+    Ok(tx.get(&key)?.is_none())
+}
+
 fn cursor(db: &Db<impl Storage>, volume: Id, log: EntryId, clock: u64, id: Id) -> Cursor {
     Cursor(format!(
         "1/{volume}/{log}/{}/{clock}/{id}",
@@ -29,8 +37,8 @@ fn cursor_position(
     volume: Id,
     log: EntryId,
     after: Option<&Cursor>,
-) -> Result<(u64, Id)> {
-    let zero = (0, Id::from_bytes([0; 16]));
+) -> Result<(u64, Id, bool)> {
+    let zero = (0, Id::from_bytes([0; 16]), false);
     let Some(after) = after else {
         return Ok(zero);
     };
@@ -41,7 +49,30 @@ fn cursor_position(
     if replica != db.meta().replica_id {
         return Ok(zero);
     }
-    Ok((clock, id))
+    Ok((clock, id, true))
+}
+
+fn indexed_clock(suffix: &[u8], id: Id) -> Result<u64> {
+    let suffix =
+        std::str::from_utf8(suffix).map_err(|_| Error::corrupt("invalid bloblog arrival index"))?;
+    let (arrival, indexed_id) =
+        suffix.split_once('/').ok_or(Error::corrupt("invalid bloblog arrival index"))?;
+    let clock = u64::from_str_radix(arrival, 16)
+        .map_err(|_| Error::corrupt("invalid bloblog arrival clock"))?;
+    if arrival.len() != 16 || indexed_id != id.to_string() {
+        return Err(Error::corrupt("bloblog arrival index differs from its entry"));
+    }
+    Ok(clock)
+}
+
+macro_rules! load_parts {
+    ($tx:expr) => {
+        |key: &str, output: &mut Vec<u8>| {
+            let part = $tx.get(key.as_bytes())?.ok_or(Error::corrupt("missing bloblog part"))?;
+            output.extend_from_slice(part.as_ref());
+            Ok(())
+        }
+    };
 }
 
 /// Durable append entries with optional client/peer encryption of stored values.
@@ -82,7 +113,7 @@ impl<S: Storage> Log<'_, S> {
                 count += 1;
                 let key = std::str::from_utf8(&key)
                     .map_err(|_| Error::corrupt("invalid captured bloblog entry key"))?;
-                let entry = self.open(key, &bytes)?;
+                let entry = self.open_stored(key, &bytes, load_parts!(read))?;
                 if entry.clock != 1 || read.get(pending_key(&entry).as_bytes())?.is_some() {
                     continue;
                 }
@@ -115,6 +146,12 @@ impl<S: Storage> Log<'_, S> {
         append_id: Id,
         entries: &[Entry],
     ) -> Result<()> {
+        if !tx
+            .next_local_key(b"incognito-nonce/", false)?
+            .is_some_and(|key| key.starts_with(b"incognito-nonce/"))
+        {
+            return Ok(());
+        }
         let mut matched = 0;
         let mut complete = false;
         let mut nonces =
@@ -179,74 +216,96 @@ impl<S: Storage> Log<'_, S> {
     /// Check every live persistent record without a history-sized collection.
     /// Entry identities, arrival indexes and pending pointers must agree.
     pub fn validate(&self) -> Result<()> {
-        let tx = self.database.begin_read()?;
-        for row in tx.iter_from(b"") {
-            let (key, value) = row?;
-            self.validate_record(&tx, &key, &value)?;
-        }
-        Ok(())
+        self.validate_records(None, usize::MAX).map(|_| ())
     }
+
     /// Continue over one immutable, caller-fenced preparation in bounded pages.
     pub fn validate_page(&self, after: Option<&[u8]>, limit: usize) -> Result<Option<Vec<u8>>> {
-        if limit == 0 || limit > 64 {
+        if !(1..=64).contains(&limit) {
             return Err(Error::LimitExceeded);
         }
+        self.validate_records(after, limit)
+    }
+
+    fn validate_records(&self, after: Option<&[u8]>, limit: usize) -> Result<Option<Vec<u8>>> {
         let tx = self.database.begin_read()?;
         let mut last = None;
-        let mut count = 0;
-        for row in tx.iter_from(after.unwrap_or_default()) {
-            let (key, value) = row?;
-            if Some(key.as_ref()) == after {
-                continue;
+        let mut more = false;
+        let mut remaining = limit;
+        let mut scratch = Vec::new();
+        tx.visit(after.unwrap_or_default(), after.is_some(), |key, value| {
+            if remaining == 0 {
+                more = true;
+                return Ok::<_, Error>(false);
             }
-            if count == limit {
-                return Ok(last);
+            self.validate_record(&tx, key, value.len(), &mut scratch)?;
+            remaining -= 1;
+            if remaining == 0 {
+                last = Some(key.to_vec());
             }
-            self.validate_record(&tx, &key, &value)?;
-            last = Some(key.to_vec());
-            count += 1;
-        }
-        Ok(None)
+            Ok(true)
+        })?;
+        Ok(if more { last } else { None })
     }
-    fn validate_record(&self, tx: &kvdb::ReadTxn<'_, S>, key: &[u8], value: &[u8]) -> Result<()> {
+
+    fn validate_record(
+        &self,
+        tx: &kvdb::ReadTxn<'_, S>,
+        key: &[u8],
+        value_len: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
         if key == b"ap-bloblog-commit-v1" {
-            return if value.len() == 8 {
+            return if value_len == 8 {
                 Ok(())
             } else {
                 Err(Error::corrupt("invalid AP log checkpoint"))
             };
         }
-        if key == b"remote-cursor" {
-            return self.validate_cursor(&crate::store::catalog::decode(value)?);
-        }
         let key = std::str::from_utf8(key)
             .map_err(|_| Error::corrupt("bloblog record key is not UTF-8"))?;
-        if key.starts_with("e/") {
-            let entry = self.open(key, value)?;
-            let (arrival, _) = tx
-                .get_with_clock(key.as_bytes())?
-                .ok_or(Error::corrupt("bloblog entry clock is missing"))?;
-            let index = format!("l/{}/{:016x}/{}", self.entry, arrival.as_u64(), entry.id);
+        if key.starts_with("c/") {
+            return parts::validate(tx, key, value_len, self.entry);
+        }
+        let primary = key.starts_with("e/");
+        let reference;
+        let record = if primary {
+            key
+        } else {
+            if value_len > kvdb::KEY_SIZE_MAX {
+                return Err(Error::corrupt("invalid bloblog index value length"));
+            }
+            reference =
+                tx.get(key.as_bytes())?.ok_or(Error::corrupt("missing bloblog index value"))?;
+            if key == "remote-cursor" {
+                return self.validate_cursor(&crate::store::catalog::decode(&reference)?);
+            }
+            std::str::from_utf8(&reference)
+                .map_err(|_| Error::corrupt("bloblog reference is not UTF-8"))?
+        };
+        let stored = parts::Stored::open(tx, record)?;
+        let arrival =
+            stored.arrival.ok_or(Error::corrupt("referenced bloblog entry clock is missing"))?;
+        let id = if self.encryption_key.is_some() {
+            let value = tx
+                .get(record.as_bytes())?
+                .ok_or(Error::corrupt("missing encrypted bloblog record"))?;
+            self.open_stored(record, &value, load_parts!(tx))?.id
+        } else {
+            let header = stored.header(self.entry)?;
+            // Each primary row verifies its content once. Secondary rows check the same snapshot.
+            if primary {
+                stored.verify(header, scratch)?;
+            }
+            header.id
+        };
+        let index = format!("l/{}/{:016x}/{id}", self.entry, arrival.as_u64());
+        if primary {
             if tx.get(index.as_bytes())?.as_deref() != Some(key.as_bytes()) {
                 return Err(Error::corrupt("bloblog arrival index does not reference its entry"));
             }
-        } else if key.starts_with("l/") || key.starts_with("p/") {
-            let reference = std::str::from_utf8(value)
-                .map_err(|_| Error::corrupt("bloblog reference is not UTF-8"))?;
-            let (arrival, stored) = tx
-                .get_with_clock(value)?
-                .ok_or(Error::corrupt("referenced bloblog entry is missing"))?;
-            let entry = self.open(reference, &stored)?;
-            let expected = if key.starts_with("l/") {
-                format!("l/{}/{:016x}/{}", self.entry, arrival.as_u64(), entry.id)
-            } else {
-                pending_key(&entry)
-            };
-            if key != expected {
-                return Err(Error::corrupt("bloblog index key does not match its entry"));
-            }
-        } else {
-            return Err(Error::corrupt("unknown bloblog record key"));
+        } else if key != index && key != format!("p/{}/{id}", self.entry) {
+            return Err(Error::corrupt("bloblog index key does not match its entry"));
         }
         Ok(())
     }
@@ -297,12 +356,22 @@ impl<S: Storage> Log<'_, S> {
             Ok(bytes)
         }
     }
+    fn open_stored(
+        &self,
+        key: &str,
+        value: &[u8],
+        fetch: impl FnMut(&str, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<Entry> {
+        self.open_value(key, parts::read(key, value, fetch)?)
+    }
+
     pub fn open(&self, entry_key: &str, bytes: &[u8]) -> Result<Entry> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut bytes = bytes.to_vec();
-        #[cfg(target_arch = "wasm32")]
-        let bytes = bytes.to_vec();
-        let plain = if let Some(key) = self.encryption_key {
+        self.open_value(entry_key, std::borrow::Cow::Borrowed(bytes))
+    }
+
+    fn open_value(&self, entry_key: &str, bytes: std::borrow::Cow<'_, [u8]>) -> Result<Entry> {
+        use std::borrow::Cow;
+        let bytes = if let Some(key) = self.encryption_key {
             #[cfg(target_arch = "wasm32")]
             {
                 let _ = key;
@@ -310,34 +379,52 @@ impl<S: Storage> Log<'_, S> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
+                let mut bytes = bytes.into_owned();
+                let nonce = bytes
+                    .first_chunk::<12>()
+                    .copied()
+                    .ok_or(Error::corrupt("encrypted bloblog entry is truncated"))?;
                 let key = blake3::derive_key("app.playbit.bloblog.encryption.v1", &key);
-                if bytes.len() < 28 {
-                    return Err(Error::corrupt("encrypted bloblog entry is truncated"));
-                }
-                let nonce = bytes[..12]
-                    .try_into()
-                    .expect("checked fixed-width field has the destination width");
                 let key = ring::aead::LessSafeKey::new(
                     ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key).map_err(|_| {
                         Error::Internal("could not construct the bloblog encryption key")
                     })?,
                 );
                 let aad = format!("playbit/bloblog/1/{}/{entry_key}", self.volume);
-                key.open_in_place(
-                    ring::aead::Nonce::assume_unique_for_key(nonce),
-                    ring::aead::Aad::from(aad.as_bytes()),
-                    &mut bytes[12..],
-                )
-                .map_err(|_| Error::corrupt("bloblog entry authentication failed"))?
+                let length = key
+                    .open_within(
+                        ring::aead::Nonce::assume_unique_for_key(nonce),
+                        ring::aead::Aad::from(aad.as_bytes()),
+                        &mut bytes,
+                        12..,
+                    )
+                    .map_err(|_| Error::corrupt("bloblog entry authentication failed"))?
+                    .len();
+                bytes.truncate(length);
+                Cow::Owned(bytes)
             }
         } else {
-            bytes.as_slice()
+            bytes
         };
-        let mut entries = decode(plain)?;
-        if entries.len() != 1 {
+        let prefix = 4 + ENTRY_HEADER_BYTES;
+        if bytes.len() < prefix || bytes[..4] != 1u32.to_le_bytes() {
             return Err(Error::corrupt("bloblog record must contain exactly one entry"));
         }
-        let entry = entries.pop().expect("the decoded entry count was checked as one");
+        let header = EntryHeader::decode(bytes[4..prefix].try_into().expect("entry header width"))?;
+        if header.length as usize != bytes.len() - prefix
+            || header.id != identity(header.log, header.clock, header.nonce, &bytes[prefix..])
+        {
+            return Err(Error::corrupt("invalid stored bloblog entry"));
+        }
+        let data = match bytes {
+            Cow::Borrowed(bytes) => bytes[prefix..].to_vec(),
+            Cow::Owned(mut bytes) => {
+                bytes.copy_within(prefix.., 0);
+                bytes.truncate(header.length as usize);
+                bytes
+            }
+        };
+        let entry = header.entry(data);
         if entry.log != self.entry || entry_key != self::entry_key(&entry) {
             return Err(Error::corrupt("bloblog entry identity differs from its record key"));
         }
@@ -386,29 +473,34 @@ impl<S: Storage> Log<'_, S> {
         pending: bool,
         evidence: impl FnOnce(&mut kvdb::WriteTxn<'_, S>) -> Result<bool>,
     ) -> Result<bool> {
-        encode(entries)?;
-        let sealed = entries.iter().map(|e| self.seal(e)).collect::<Result<Vec<_>>>()?;
+        if entries.len() > MAX_BLOBS {
+            return Err(Error::LimitExceeded);
+        }
         let mut tx = self.database.begin_write(self.now)?;
         let mut arrival = tx.clock();
         let mut changed = false;
-        for (entry, sealed) in entries.iter().zip(sealed) {
-            let key = entry_key(entry);
-            if let Some(existing) = tx.get(key.as_bytes())? {
-                if self.open(&key, &existing)? != *entry {
-                    return Err(Error::InvalidInput("bloblog entry identity collision"));
+        for entry in entries {
+            let header = EntryHeader::from_entry(entry)?;
+            if self.encryption_key.is_none() {
+                let record = parts::Record::new(entry, header)?;
+                changed |= self.apply_record(&mut tx, header, &record, &mut arrival, pending)?;
+            } else {
+                let key = entry_key(entry);
+                if let Some(existing) = tx.get(key.as_bytes())? {
+                    if self.open_stored(&key, &existing, load_parts!(tx))? != *entry {
+                        return Err(Error::InvalidInput("bloblog entry identity collision"));
+                    }
+                    continue;
                 }
-                continue;
+                let sealed = self.seal(entry)?;
+                changed |= self.apply_record(
+                    &mut tx,
+                    header,
+                    &kvdb::storage::SliceValue(&sealed),
+                    &mut arrival,
+                    pending,
+                )?;
             }
-            arrival = arrival.recv(Clock::from_u64(entry.clock), self.now)?;
-            // Persist the local arrival clock as well as the originating clock.
-            // The next transaction cannot assign an earlier arrival after reopen.
-            tx.put_with_clock(key.as_bytes(), &sealed, arrival)?;
-            let index = format!("{:016x}/{}", arrival.as_u64(), entry.id);
-            tx.put(format!("l/{}/{index}", entry.log).as_bytes(), key.as_bytes())?;
-            if pending {
-                tx.put(pending_key(entry).as_bytes(), key.as_bytes())?;
-            }
-            changed = true;
         }
         let evidence_changed = evidence(&mut tx)?;
         if changed || evidence_changed {
@@ -416,6 +508,31 @@ impl<S: Storage> Log<'_, S> {
         }
         Ok(changed)
     }
+    pub(super) fn apply_record(
+        &self,
+        tx: &mut kvdb::WriteTxn<'_, S>,
+        header: EntryHeader,
+        record: &dyn kvdb::ValueRead,
+        arrival: &mut Clock,
+        pending: bool,
+    ) -> Result<bool> {
+        if header.log != self.entry {
+            return Err(Error::InvalidInput("entry belongs to another log"));
+        }
+        let key = format!("e/{}/{}", header.log, header.id);
+        if parts::matches(tx, &key, record)? {
+            return Ok(false);
+        }
+        *arrival = arrival.recv(Clock::from_u64(header.clock), self.now)?;
+        parts::put_record(tx, &key, record, *arrival)?;
+        let index = format!("l/{}/{:016x}/{}", header.log, arrival.as_u64(), header.id);
+        tx.put(index.as_bytes(), key.as_bytes())?;
+        if pending {
+            tx.put(format!("p/{}/{}", header.log, header.id).as_bytes(), key.as_bytes())?;
+        }
+        Ok(true)
+    }
+
     /// Replay from the start of this local replica.
     pub fn start_cursor(&self) -> Cursor {
         cursor(self.database, self.volume, self.entry, 0, Id::from_bytes([0; 16]))
@@ -432,78 +549,204 @@ impl<S: Storage> Log<'_, S> {
         )
     }
     pub fn get(&self, after: Option<&Cursor>) -> Result<Page> {
-        self.get_page(after, false)
+        self.get_page(after, false, u64::MAX)
     }
 
     /// Legacy pending entries are retained for explicit recovery, never confirmed reads.
     pub fn get_committed(&self, after: Option<&Cursor>) -> Result<Page> {
-        self.get_page(after, true)
+        self.get_committed_limited(after, u64::MAX)
     }
 
-    fn get_page(&self, after: Option<&Cursor>, committed: bool) -> Result<Page> {
+    /// The bound includes the canonical entry header and is checked before loading the payload.
+    pub fn get_committed_limited(&self, after: Option<&Cursor>, max_entry: u64) -> Result<Page> {
+        self.get_page(after, true, max_entry)
+    }
+
+    fn get_page(
+        &self,
+        after: Option<&Cursor>,
+        committed_only: bool,
+        max_entry: u64,
+    ) -> Result<Page> {
+        let (entries, cursor, more) =
+            self.read_page(after, committed_only, max_entry, 0, |stored, _| {
+                let (tx, key) = (stored.tx, stored.key);
+                let stored = tx
+                    .get(key.as_bytes())?
+                    .ok_or(Error::corrupt("referenced bloblog entry is missing"))?;
+                let entry = self.open_stored(key, &stored, load_parts!(tx))?;
+                Ok((entry.id, entry, false))
+            })?;
+        Ok(Page { entries, cursor, more })
+    }
+
+    /// Visit canonical singleton records in arrival order under one committed snapshot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn visit_committed_page(
+        &self,
+        after: Option<&Cursor>,
+        mut visit: impl FnMut(EntryHeader, &dyn kvdb::ValueRead) -> Result<()>,
+    ) -> Result<(Cursor, bool)> {
+        if self.encryption_key.is_some() {
+            return Err(Error::Unsupported(
+                "canonical page reads require an unencrypted projection",
+            ));
+        }
+        let (_, cursor, more) = self.read_page(after, true, u64::MAX, 0, |stored, _| {
+            let header = stored.header(self.entry)?;
+            visit(header, stored)?;
+            Ok((header.id, (), false))
+        })?;
+        Ok((cursor, more))
+    }
+
+    /// Read a range of an immutable canonical record selected by visit_committed_page.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_record_range(
+        &self,
+        header: EntryHeader,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
+        if self.encryption_key.is_some() || header.log != self.entry {
+            return Err(Error::InvalidInput("record does not belong to this unencrypted log"));
+        }
+        let tx = self.database.begin_read()?;
+        let key = format!("e/{}/{}", self.entry, header.id);
+        let stored = parts::Stored::open(&tx, &key)?;
+        if stored.len != (4 + ENTRY_HEADER_BYTES) as u64 + u64::from(header.length) {
+            return Err(Error::corrupt("stored bloblog record length changed"));
+        }
+        Ok(stored.read_range(offset, out)?)
+    }
+
+    /// A nonzero offset includes the cursor's entry. A replacement replica replays from the start.
+    #[cfg(any(test, target_arch = "wasm32", feature = "native-runtime", feature = "wasm-runtime"))]
+    pub(crate) fn guest_read(&self, after: Option<&Cursor>, offset: u64) -> Result<Vec<u8>> {
+        use playbit_api::abi::bloblog as abi;
+        if self.encryption_key.is_some() {
+            return Err(Error::Unsupported("guest reads require an unencrypted local projection"));
+        }
+        if offset > u64::from(u32::MAX) || (offset != 0 && after.is_none()) {
+            return Err(Error::InvalidInput("invalid bloblog chunk position"));
+        }
+        let (chunks, next, more) =
+            self.read_page(after, true, u64::MAX, offset, |stored, offset| {
+                // The immutable projection verified the complete digest at admission.
+                let header = stored.header(self.entry)?;
+                let length = u64::from(header.length);
+                if offset != 0 && offset >= length {
+                    return Err(Error::InvalidInput("bloblog chunk offset is past the entry"));
+                }
+                let mut bytes = vec![0; (length - offset).min(abi::PAGE_BYTES as u64) as usize];
+                stored.read_range((4 + ENTRY_HEADER_BYTES) as u64 + offset, &mut bytes)?;
+                let incomplete = offset + (bytes.len() as u64) < length;
+                if offset == 0
+                    && !incomplete
+                    && header.id != identity(header.log, header.clock, header.nonce, &bytes)
+                {
+                    return Err(Error::corrupt("invalid stored bloblog entry"));
+                }
+                Ok((header.id, (header, offset, bytes), incomplete))
+            })?;
+        let entries = chunks.iter().map(|(header, offset, bytes)| abi::Entry {
+            log: *header.log.as_bytes(),
+            id: *header.id.as_bytes(),
+            clock: header.clock,
+            nonce: *header.nonce.as_bytes(),
+            total_length: u64::from(header.length),
+            offset: *offset,
+            data: bytes,
+        });
+        guest_frame(entries, &next, more)
+    }
+
+    pub(super) fn read_page<T>(
+        &self,
+        after: Option<&Cursor>,
+        committed_only: bool,
+        max_entry: u64,
+        offset: u64,
+        mut load: impl FnMut(&parts::Stored<'_, '_, S>, u64) -> Result<(Id, T, bool)>,
+    ) -> Result<(Vec<T>, Cursor, bool)> {
         let log = self.entry;
-        let (clock, id) = cursor_position(self.database, self.volume, log, after)?;
+        let (clock, id, local) = cursor_position(self.database, self.volume, log, after)?;
+        let offset = if local { offset } else { 0 };
         let prefix = format!("l/{log}/");
         let start = format!("{prefix}{clock:016x}/{id}");
         let tx = self.database.begin_read()?;
         let mut entries = Vec::new();
-        let mut size = 4;
+        let mut encoded = 4u64;
         let mut next = cursor(self.database, self.volume, log, clock, id);
         let mut more = false;
         for row in tx.iter_from(start.as_bytes()) {
-            let (key, value) = row?;
+            let (key, reference) = row?;
             if !key.starts_with(prefix.as_bytes()) {
                 break;
             }
-            if &*key == start.as_bytes() {
+            if entries.is_empty() {
+                if offset != 0 && &*key != start.as_bytes() {
+                    break;
+                }
+                if offset == 0 && &*key == start.as_bytes() {
+                    continue;
+                }
+            }
+            if committed_only && !committed(&tx, &reference)? {
                 continue;
             }
-            let reference = std::str::from_utf8(&value)
-                .map_err(|_| Error::corrupt("bloblog reference is not UTF-8"))?;
-            let stored =
-                tx.get(&value)?.ok_or(Error::corrupt("referenced bloblog entry is missing"))?;
-            let entry = self.open(reference, &stored)?;
-            if committed && tx.get(pending_key(&entry).as_bytes())?.is_some() {
-                continue;
-            }
-            let length = 59 + entry.data.len();
-            if entries.len() == MAX_BLOBS || size + length > MAX_BYTES {
+            if entries.len() == PAGE_ENTRIES
+                || encoded >= PAGE_BYTES as u64
+                || (offset != 0 && !entries.is_empty())
+            {
                 more = true;
                 break;
             }
-            let suffix = std::str::from_utf8(&key[prefix.len()..])
-                .map_err(|_| Error::corrupt("bloblog arrival index key is not UTF-8"))?;
-            let arrival_hex = suffix
-                .get(..16)
-                .ok_or(Error::corrupt("bloblog arrival index clock is truncated"))?;
-            let arrival = u64::from_str_radix(arrival_hex, 16)
-                .map_err(|_| Error::corrupt("bloblog arrival index clock is not hexadecimal"))?;
-            next = cursor(self.database, self.volume, log, arrival, entry.id);
-            size += length;
-            entries.push(entry);
+            let reference = std::str::from_utf8(&reference)
+                .map_err(|_| Error::corrupt("invalid bloblog entry reference"))?;
+            let stored = parts::Stored::open(&tx, reference)?;
+            let bytes = stored.entry_bytes(self.encryption_key.is_some())?;
+            if !entries.is_empty() && (bytes > PAGE_BYTES as u64 - encoded || bytes > max_entry) {
+                more = true;
+                break;
+            }
+            if bytes > max_entry {
+                return Err(Error::LimitExceeded);
+            }
+
+            let (id, item, incomplete) = load(&stored, offset)?;
+            let clock = indexed_clock(&key[prefix.len()..], id)?;
+            next = cursor(self.database, self.volume, log, clock, id);
+            entries.push(item);
+            encoded += bytes;
+            if incomplete {
+                more = true;
+                break;
+            }
         }
-        Ok(Page { entries, cursor: next, more })
+        if offset != 0 && entries.is_empty() {
+            return Err(Error::InvalidInput(
+                "bloblog chunk cursor does not identify a committed entry",
+            ));
+        }
+        Ok((entries, next, more))
     }
+
     pub fn pending(&self) -> Result<Vec<Entry>> {
         let tx = self.database.begin_read()?;
         let mut entries = Vec::new();
-        let mut size = 4;
         for row in tx.iter_from(b"p/") {
             let (key, value) = row?;
-            if !key.starts_with(b"p/") {
+            if !key.starts_with(b"p/") || entries.len() == MAX_BLOBS {
                 break;
             }
             let reference = std::str::from_utf8(&value)
                 .map_err(|_| Error::corrupt("bloblog reference is not UTF-8"))?;
-            let entry = self.open(
+            let entry = self.open_stored(
                 reference,
                 &tx.get(&value)?.ok_or(Error::corrupt("referenced bloblog entry is missing"))?,
+                load_parts!(tx),
             )?;
-            let length = 59 + entry.data.len();
-            if entries.len() == MAX_BLOBS || size + length > MAX_BYTES {
-                break;
-            }
-            size += length;
             entries.push(entry);
         }
         Ok(entries)
@@ -554,7 +797,7 @@ impl<S: Storage> Log<'_, S> {
             let (arrival, value) = tx
                 .get_with_clock(&reference)?
                 .ok_or(Error::corrupt("referenced bloblog entry is missing"))?;
-            let entry = self.open(text, &value)?;
+            let entry = self.open_stored(text, &value, load_parts!(tx))?;
             if entry.log != self.entry || key.as_slice() != pending_key(&entry).as_bytes() {
                 return Err(Error::corrupt("pending bloblog entry does not match its index"));
             }
@@ -564,7 +807,7 @@ impl<S: Storage> Log<'_, S> {
             }
             drop(value);
             tx.del(key)?;
-            tx.del(&reference)?;
+            parts::remove(&mut tx, text)?;
             tx.del(index.as_bytes())?;
         }
         let count = keys.len();

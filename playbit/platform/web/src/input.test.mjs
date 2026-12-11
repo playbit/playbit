@@ -237,22 +237,22 @@ for (const failure of [false, true]) test(`Close fences page input and preserves
     ui.edit("Retained private draft"); await tick();
     const close = ui.close(); assert.equal(ui.close(), close);
     assert.equal(ui.calls.length, 1); assert.equal(field.readOnly, true);
-    await assert.rejects(ui.raw(14, 1, new Uint8Array()), /not accepted/);
+    await assert.rejects(ui.raw(14, 1, new Uint8Array()), /input didn’t go through/);
     ui.finish(0, "Retained private draft"); await tick();
     assert.equal(ui.calls[1].method, "close");
     assert.equal(ui.field(), field); assert.equal(field.value, "Retained private draft");
     assert.equal(ui.button().disabled, true); assert.equal(ui.checkbox().disabled, true);
     if (failure) {
-        ui.calls[1].reject(new Error("Some accepted work failed. Review the app before closing it."));
-        await assert.rejects(close, /accepted work failed/);
-        assert.equal(ui.terminated(), 0); assert.match(ui.error.textContent, /accepted work failed/);
+        ui.calls[1].reject(new Error("The app couldn’t finish some of its work. Review it before closing it."));
+        await assert.rejects(close, /couldn’t finish some of its work/);
+        assert.equal(ui.terminated(), 0); assert.match(ui.error.textContent, /couldn’t finish some of its work/);
         assert.equal(ui.status.textContent, "App needs attention");
     } else {
         ui.calls[1].resolve({ closed: true }); assert.equal((await close).closed, true);
         assert.equal(ui.terminated(), 1); assert.match(ui.status.textContent, /App closed/);
     }
     assert.equal(ui.field(), field); assert.equal(field.value, "Retained private draft");
-    assert.equal(ui.error.actions.at(-1).label, "Reopen app");
+    assert.equal(ui.error.actions.at(-1).label, "Reopen App");
 });
 
 test("Close locks every current interactive canvas and any replacement scene", async () => {
@@ -269,7 +269,7 @@ test("Close locks every current interactive canvas and any replacement scene", a
         assert.equal(canvas.tabIndex, -1);
     }
     assert.equal(canvases[2].inert, undefined, "decorative canvas has no input authority");
-    await assert.rejects(ui.raw(11, 17, new Uint8Array()), /not accepted/);
+    await assert.rejects(ui.raw(11, 17, new Uint8Array()), /input didn’t go through/);
     ui.renderScene({ kind: "column", children: [surface(19)] });
     assert.equal(ui.main.children[0].children[0].inert, true);
     assert.equal(ui.frames.size, 0);
@@ -500,7 +500,7 @@ test("web browsers without JSPI open the local app with either DOM reorder imple
         ui.calls[0].resolve(result);
         assert.equal(await opening, result);
         assert.equal(ui.recoveryIdentity(), result.identity);
-        assert.equal(ui.status.textContent, "Saved on this web browser · Local execution");
+        assert.equal(ui.status.textContent, "Saved in this browser · Running locally");
         assert.equal(ui.error.textContent, undefined);
     }
 });
@@ -558,7 +558,7 @@ test("web browsers without moveBefore can open a local app", async () => {
     ui.calls[0].resolve(result);
     assert.equal(await opening, result);
     assert.equal(ui.recoveryIdentity(), result.identity);
-    assert.equal(ui.status.textContent, "Saved on this web browser · Local execution");
+    assert.equal(ui.status.textContent, "Saved in this browser · Running locally");
     assert.equal(ui.error.textContent, undefined);
 });
 
@@ -799,7 +799,7 @@ test("oversized native drafts report the limit and retain text for recovery", as
     ui.edit("x".repeat(MAX_TEXT_BYTES + 1)); await tick();
     assert.equal(ui.calls.length, 0);
     assert.equal(ui.field().value.length, MAX_TEXT_BYTES + 1);
-    assert.match(ui.error.textContent, /limit/);
+    assert.match(ui.error.textContent, /256 KiB/);
     ui.edit("Recovered"); await tick();
     assert.equal(ui.calls.length, 1);
     ui.finish(0, "Recovered"); await tick();
@@ -818,7 +818,7 @@ test("large native paste delivers, oversized replacement retains it, and deletio
     ui.edit("x".repeat(MAX_TEXT_BYTES + 1)); await tick();
     assert.equal(ui.calls.length, 1);
     assert.equal(field.value, large);
-    assert.match(ui.error.textContent, /limit/);
+    assert.match(ui.error.textContent, /256 KiB/);
     field.selectionStart = 0; field.selectionEnd = large.length; before();
     ui.edit(""); await tick();
     assert.equal(decodeTextInput(ui.calls[1].args.data).text, "");

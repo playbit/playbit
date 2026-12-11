@@ -92,7 +92,10 @@ pub fn arm(
 ) -> Result<()> {
     let from = installation.release()?;
     if !package::newer(release, &from)? {
-        return Err("The prepared update is not newer than this installation".into());
+        return Err(
+            "The prepared update is the same version as this installation or an earlier one."
+                .into(),
+        );
     }
     Journal { channel, from, to: release.clone(), phase: Phase::Ready, adjacent: None }
         .write(installation)
@@ -130,7 +133,7 @@ fn start_waiter(mut command: Command) -> Result<()> {
     let mut message = [0; 5];
     ready.read_exact(&mut message)?;
     if message != *b"READY" {
-        return Err("Updater could not accept the installation".into());
+        return Err("The updater couldn’t accept this installation.".into());
     }
     Ok(())
 }
@@ -210,18 +213,20 @@ fn finish(installation: &Installation) -> Result<()> {
     if let Err(error) = result {
         let message = match state {
             InstallState::Installed if reopening => {
-                format!("The update was installed, but Playbit could not reopen.\n\n{error}")
+                format!("The update was installed, but Playbit couldn’t reopen.\n\n{error}")
             }
             InstallState::Installed => format!("The update was installed.\n\n{error}"),
-            InstallState::NoJournal => format!("Playbit could not reopen.\n\n{error}"),
+            InstallState::NoJournal => format!("Playbit couldn’t reopen.\n\n{error}"),
             InstallState::Pending => format!(
-                "The update couldn't be installed automatically.\n\n{error}\n\nDownload and install the update manually, or try Check for Updates again."
+                "Playbit couldn’t install the update automatically.\n\n{error}\n\nDownload and install the update manually, or choose Check for Updates to try again."
             ),
         };
         if let Err(write) = installation
             .write("error.txt", message.chars().take(2048).collect::<String>().as_bytes())
         {
-            return Err(format!("{message}\n\nCould not save the update notice: {write}").into());
+            return Err(
+                format!("{message}\n\nPlaybit couldn’t save the update notice: {write}").into()
+            );
         }
         return Err(message.into());
     }
@@ -334,7 +339,7 @@ fn wait_readable(fd: &impl std::os::fd::AsRawFd, timeout: Duration) -> Result<()
     let mut event = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: initialized event and one borrowed descriptor; no ownership transfer.
     if unsafe { libc::poll(&mut event, 1, timeout.as_millis() as i32) } <= 0 {
-        return Err("Updater did not acknowledge the quit request".into());
+        return Err("The updater didn’t confirm the request to quit.".into());
     }
     Ok(())
 }
@@ -375,6 +380,10 @@ fn reopen(app: &Path, bytes: &[u8]) -> Result<()> {
 
 fn reopen_command(app: &Path, selection: Option<&UpdateReopen>) -> Result<Command> {
     let mut command = Command::new("/usr/bin/open");
+    // Launch sign-in settings end with the process that read them.
+    for name in crate::ui::desktop::sign_in::automation::ENVIRONMENT {
+        command.env_remove(name);
+    }
     let Some(selection) = selection else {
         // Released clients used an empty flag and the waiter's launch environment.
         command.arg(app);

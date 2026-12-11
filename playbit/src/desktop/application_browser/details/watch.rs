@@ -110,11 +110,13 @@ fn watch(
     loop {
         let notice = ipc::Response::new(ipc::codec::read(&mut socket, 4096)?)?;
         if !notice.archived().matches_request(&request) {
-            return Err("Unexpected app history observer reply".into());
+            return Err("Playbit received an unexpected response while checking for changes to the app’s history.".into());
         }
         let crate::engine::reply::ArchivedReply::AppBuildsNotice { error } = notice.archived()
         else {
-            return Err("Unexpected app release note observer notice".into());
+            return Err(
+                "Playbit received an unexpected notification about the app’s release notes.".into(),
+            );
         };
         if notices
             .force_send(error.as_ref().map_or(Ok(()), |error| Err(error.to_string())))

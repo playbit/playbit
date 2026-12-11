@@ -22,7 +22,7 @@ export function advisoryOperation(method: string, operation?: ApOperation): Advi
 
 // A service JSON response the worker has already checked for `ok: true` and a
 // matching `operation_id`.
-export interface ApResponse { timing: ApTiming[]; operation_id: string; ok: true; data?: unknown; [key: string]: unknown }
+export interface ApResponse { bloblogBatch?: Uint8Array<ArrayBuffer>; timing: ApTiming[]; operation_id: string; ok: true; data?: unknown; [key: string]: unknown }
 
 // Authenticated advisory support information, bounded to one result per connection.
 export interface ApDescription {

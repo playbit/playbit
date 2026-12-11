@@ -260,6 +260,14 @@ pub trait Host {
     ) -> HostResult<crate::store::bloblog::Cursor> {
         Err(HostError::Unsupported)
     }
+    fn bloblog_read_chunk(
+        &mut self,
+        _entry: EntryAddress,
+        _cursor: Option<&crate::store::bloblog::Cursor>,
+        _offset: u64,
+    ) -> HostResult<Vec<u8>> {
+        Err(HostError::Unsupported)
+    }
     fn bloblog_read(
         &mut self,
         _entry: EntryAddress,

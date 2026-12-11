@@ -142,7 +142,7 @@ impl Setup {
                 replaces: None,
                 handle: self.handle.clone(),
                 errors: self.errors.take().expect("first setup view owns errors"),
-                title: "Set up app".into(),
+                title: "Set Up App".into(),
                 view: Some(view),
                 logs: vec![],
                 quit_on_last_window: true,
@@ -244,7 +244,7 @@ impl Drop for Setup {
 
 fn read_value(bytes: &[u8]) -> Result<String, String> {
     if bytes.len() > 4096 {
-        return Err("Setup input exceeds 4096 bytes".into());
+        return Err("Setup input can contain up to 4096 bytes.".into());
     }
     std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| "Setup input must be UTF-8".into())
 }

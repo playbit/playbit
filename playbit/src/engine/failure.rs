@@ -132,21 +132,19 @@ fn diagnostic(profile: &Path, error: &(dyn Error + 'static), opening_profile: bo
     text.push_str(&format!("\nProfile: {profile:?}"));
     if (opening_profile || local) && super::is_corrupt_store_open_error(error) {
         text.push_str(
-            "\nRecovery: quit Playbit and stop its engine, \
-             then back up this profile directory before moving it aside. \
-             Reopen Playbit and sign in again. Resetting removes local changes that have \
-             not synced; your online account is unchanged.",
+            "\nRecovery: Quit Playbit and stop its engine, then back up this profile directory before \
+             moving it aside. Reopen Playbit and sign in again. Resetting removes local changes that \
+             haven’t synced. Your online account stays the same.",
         );
     } else if matches!(store, StoreError::Internal(_)) {
         text.push_str(
-            "\nRecovery: restart Playbit and its engine. \
-             Check whether your last action was saved before repeating it. \
-             Keep the profile for diagnosis if this recurs.",
+            "\nRecovery: Restart Playbit and its engine. Check whether your last action was saved \
+             before repeating it. If this happens again, keep the profile for troubleshooting.",
         );
     } else if matches!(store, StoreError::Credentials(_)) {
         text.push_str(&format!("\n{}", super::ipc::PROFILE_OPEN_ERROR));
     }
-    text.push_str("\nHint: set PLAYBIT_PROFILE=/path/to/new-profile to use a separate store.");
+    text.push_str("\nTo use a separate store, set PLAYBIT_PROFILE=/path/to/new-profile.");
     match crate::paths::Paths::diagnostic_log(profile) {
         Ok(path) => text.push_str(&format!("\nEngine log: {path:?}")),
         Err(error) => text.push_str(&format!("\nEngine log path unavailable: {error}")),
@@ -193,7 +191,7 @@ mod tests {
         assert!(text.contains("read profile identity from profile.kvdb"));
         assert!(text.contains(&format!("{profile:?}")));
         assert!(text.contains("back up"));
-        assert!(text.contains("have not synced"));
+        assert!(text.contains("haven’t synced"));
         assert!(text.contains("PLAYBIT_PROFILE="));
         assert!(text.contains("logs/engine.log"));
         assert!(!profile.exists(), "diagnostics must not initialize a profile");

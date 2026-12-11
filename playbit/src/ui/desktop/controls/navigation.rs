@@ -120,7 +120,7 @@ impl Control {
         let secondary = selected && !self.navigation_selection_active;
         let inactive = !window.is_window_active() || secondary;
         let icon_opacity = if inactive && !secondary { 0.6 } else { 1. };
-        let foreground = if secondary {
+        let foreground = if secondary && !super::super::has_custom_management_theme() {
             gpui::black()
         } else if selected && inactive {
             color(Role::ColumnSelectionInactiveText)
@@ -248,7 +248,11 @@ impl Control {
                         .inset_0()
                         .rounded(sp(4.))
                         .border(sp(2.))
-                        .border_color(rgba(0x000000b3)),
+                        .border_color(if super::super::has_custom_management_theme() {
+                            self.color(Role::FocusRing)
+                        } else {
+                            rgba(0x000000b3).into()
+                        }),
                 )
             })
             .when(focused, |v| v.child(self.navigation_focus_ring(window)))
@@ -277,30 +281,63 @@ impl Control {
         let inactive = !window.is_window_active();
         let icon_opacity = if inactive && !self.disabled { 0.6 } else { 1. };
         let hovered = self.press.hovered && !self.disabled && !self.sidebar_muted && !inactive;
-        let foreground = rgba(if self.disabled {
-            0x0000004d
-        } else if active && inactive {
-            0x000000cc
-        } else if active && !self.sidebar_muted {
-            0xffffffff
-        } else if pressed || hovered {
-            0x000000ff
-        } else if focused {
-            0x000000e6
+        let custom = super::super::has_custom_management_theme();
+        let (foreground, background) = if custom {
+            let foreground = self.color(if self.disabled {
+                Role::TextDisabled
+            } else if active && (self.sidebar_muted || inactive) {
+                Role::ColumnSelectionInactiveText
+            } else if active {
+                Role::MenuSelectionText
+            } else if pressed || hovered || focused {
+                Role::Text
+            } else {
+                Role::TextSecondary
+            });
+            let mut background = if self.disabled {
+                gpui::transparent_black()
+            } else if active {
+                self.color(if self.sidebar_muted || inactive {
+                    Role::ColumnSelectionInactive
+                } else {
+                    Role::MenuSelection
+                })
+            } else if pressed || hovered {
+                self.color(Role::ControlPressed)
+            } else {
+                gpui::transparent_black()
+            };
+            if pressed && self.press.active() {
+                background = background.blend(foreground.alpha(0.14));
+            }
+            (foreground, background)
         } else {
-            0x000000cc
-        });
-        let background = rgba(if self.disabled {
-            0
-        } else if active {
-            if self.sidebar_muted || inactive { 0x00000033 } else { 0x000000b3 }
-        } else if pressed {
-            0x00000033
-        } else if hovered {
-            0x00000014
-        } else {
-            0
-        });
+            let foreground = rgba(if self.disabled {
+                0x0000004d
+            } else if active && inactive {
+                0x000000cc
+            } else if active && !self.sidebar_muted {
+                0xffffffff
+            } else if pressed || hovered {
+                0x000000ff
+            } else if focused {
+                0x000000e6
+            } else {
+                0x000000cc
+            });
+            let background = rgba(if self.disabled {
+                0
+            } else if active {
+                if self.sidebar_muted || inactive { 0x00000033 } else { 0x000000b3 }
+            } else if pressed {
+                0x00000033
+            } else if hovered {
+                0x00000014
+            } else {
+                0
+            });
+            (foreground.into(), background.into())
+        };
         let mut surface = div()
             .h(sp(24.))
             .w(sp(24.))
@@ -319,10 +356,10 @@ impl Control {
             SidebarIcon::Update => surface
                 .rounded(sp(12.))
                 .bg(gpui::Hsla::from(rgb(UPDATE_GREEN)).blend(gpui::black().alpha(
-                    if self.popup_open {
-                        0.
-                    } else if pressed {
+                    if pressed && (if custom { self.press.active() } else { !self.popup_open }) {
                         0.2
+                    } else if self.popup_open {
+                        0.
                     } else if hovered {
                         0.1
                     } else {
@@ -346,7 +383,9 @@ impl Control {
                     .rounded(sp(8.))
                     .border(sp(1.5))
                     .border_color(foreground)
-                    .when(active && !inactive, |v| v.bg(gpui::white()).text_color(rgba(0x000000b3)))
+                    .when(!custom && active && !inactive, |v| {
+                        v.bg(gpui::white()).text_color(rgba(0x000000b3))
+                    })
                     .text_size(sp(11.))
                     .letter_spacing(zoom::scaled(window, 0.11))
                     .line_height(sp(16.))

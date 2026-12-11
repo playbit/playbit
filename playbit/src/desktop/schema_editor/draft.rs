@@ -43,7 +43,8 @@ pub(super) enum Edit {
     FieldPresence(usize, usize, usize, Option<(Field, FieldMember)>),
     TypeProperties(usize, String, Mode),
     FieldProperties(usize, usize, String, FieldKind),
-    SwapFields(usize, usize, usize),
+    MoveField(usize, usize, usize),
+    MoveType(usize, usize),
 }
 
 impl Default for Draft {
@@ -60,6 +61,7 @@ impl Default for Draft {
 }
 
 impl Draft {
+    #[cfg(test)]
     pub fn from_saved_schema(schema: &Schema) -> Self {
         Self::from_schema(schema.clone()).expect("the saved schema passed draft validation")
     }
@@ -107,6 +109,11 @@ impl Draft {
                 .extend(members.fields.iter().enumerate().map(|(index, field)| (field.id, index)));
         }
         positions
+    }
+
+    pub fn member_id(&self, declaration: usize, field: Option<usize>) -> usize {
+        let members = &self.members[declaration];
+        field.map_or(members.id, |index| members.fields[index].id)
     }
 
     pub fn original_type(&self, index: usize) -> Option<usize> {
@@ -255,10 +262,24 @@ impl Draft {
         Edit::FieldPresence(index, position, member.bytes, Some((field, member)))
     }
 
-    pub fn swap_fields(&mut self, index: usize, from: usize, to: usize) -> Edit {
-        Arc::make_mut(&mut self.schema)[index].fields.swap(from, to);
-        self.members[index].fields.swap(from, to);
-        Edit::SwapFields(index, to, from)
+    pub fn move_field(&mut self, index: usize, from: usize, to: usize) -> Edit {
+        move_item(&mut Arc::make_mut(&mut self.schema)[index].fields, from, to);
+        move_item(&mut self.members[index].fields, from, to);
+        Edit::MoveField(index, to, from)
+    }
+
+    pub fn move_type(&mut self, from: usize, to: usize) -> Edit {
+        move_item(Arc::make_mut(&mut self.schema).as_mut_slice(), from, to);
+        move_item(&mut self.members, from, to);
+        Edit::MoveType(to, from)
+    }
+}
+
+fn move_item<T>(items: &mut [T], from: usize, to: usize) {
+    if from < to {
+        items[from..=to].rotate_left(1);
+    } else {
+        items[to..=from].rotate_right(1);
     }
 }
 
@@ -311,13 +332,17 @@ impl Edit {
                 .edit_field(index, position, &key, kind)
                 .expect("history restores a validated field")
                 .expect("history contains a field change"),
-            Self::SwapFields(index, from, to) => draft.swap_fields(index, from, to),
+            Self::MoveField(index, from, to) => draft.move_field(index, from, to),
+            Self::MoveType(from, to) => draft.move_type(from, to),
         }
     }
 }
 
 impl Members {
     fn check_field(&self, key: &str, kind: FieldKind, mode: Mode) -> Result<(), &'static str> {
+        if key.is_empty() {
+            return Err("Enter a field key.");
+        }
         if key.len() > MAX_NAME_BYTES || !field_identifier(key) || !kind.is_scalar() && keyword(key)
         {
             return Err("Enter a valid Rust field key.");
@@ -350,6 +375,9 @@ impl Members {
 }
 
 fn check_type(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("Enter a type name.");
+    }
     if name.len() > MAX_NAME_BYTES || !identifier(name) || keyword(name) {
         Err("Enter a valid Rust type name.")
     } else {
@@ -586,7 +614,7 @@ mod tests {
         assert_eq!(draft.bytes, json_len(draft.schema.as_ref()));
         draft.remove_field(0, 0);
         assert!(matches!(draft.add_field(0), Ok((0, _))));
-        draft.swap_fields(0, 0, 0);
+        draft.move_field(0, 0, 0);
         draft.remove_type(0);
         assert_eq!(draft.bytes, 2);
     }

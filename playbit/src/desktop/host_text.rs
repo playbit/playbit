@@ -17,6 +17,8 @@ pub(super) enum Text {
     NameDialogLabel,
     EmptySessions,
     EmptyVolumes,
+    EmptyVolumesTitle,
+    EmptyVolumesHint,
     VolumePage,
     ArtworkError,
     PanelTitle,
@@ -48,7 +50,7 @@ pub(super) fn element(
 }
 
 pub(super) fn element_with_value(
-    text: SharedString,
+    text: impl IntoElement,
     value: SharedString,
     id: gpui::accesskit::NodeId,
     heading: bool,
@@ -95,6 +97,7 @@ impl Shell {
                 | Text::RecentApps
                 | Text::FeaturedApps
                 | Text::Templates
+                | Text::EmptyVolumesTitle
         );
         let live = matches!(
             key,
@@ -192,6 +195,7 @@ mod tests {
         let (host, window, _) = test_support::host(cx);
         host.update(cx, |host, cx| {
             host.sessions = vec![SessionRow {
+                app: test_support::app_identity(),
                 reference: String::new(),
                 id: "saved".into(),
                 resolved_build_id: crate::identifier::encode(&[0xab; 32]),
@@ -215,7 +219,7 @@ mod tests {
                 .iter()
                 .find(|(_, node)| {
                     node.value()
-                        == Some("Build download failed: blob service temporarily unavailable")
+                        == Some("Playbit couldn’t download the build: blob service temporarily unavailable")
                 })
                 .unwrap();
             assert_eq!(notice.live(), Some(Live::Polite));
@@ -226,17 +230,27 @@ mod tests {
     fn recent_app_reopens_its_most_recent_session(cx: &mut gpui::TestAppContext) {
         let (host, window, requests) = test_support::host(cx);
         host.update(cx, |host, cx| {
-            host.sessions = ["older", "newer"]
-                .into_iter()
-                .map(|id| SessionRow {
-                    reference: String::new(),
-                    id: id.into(),
-                    resolved_build_id: crate::identifier::encode(&[0xab; 32]),
-                    build_state: crate::engine::builds::BuildState::Ready,
-                    app_name: Some("Example".into()),
-                })
-                .collect();
-            host.recent_sessions = vec!["newer".into(), "older".into()];
+            host.sessions = [
+                ("older", 1, "example", 1),
+                ("newer", 1, "example", 2),
+                ("other-publisher", 2, "example", 3),
+                ("other-app", 1, "another", 4),
+            ]
+            .into_iter()
+            .map(|(id, publisher, app_id, build)| SessionRow {
+                app: crate::package::AppIdentity {
+                    publisher: crate::store::Id::from_bytes([publisher; 16]),
+                    app_id: app_id.into(),
+                },
+                reference: String::new(),
+                id: id.into(),
+                resolved_build_id: crate::identifier::encode(&[build; 32]),
+                build_state: crate::engine::builds::BuildState::Ready,
+                app_name: Some("Example".into()),
+            })
+            .collect();
+            host.recent_sessions =
+                vec!["newer".into(), "other-publisher".into(), "older".into(), "other-app".into()];
             cx.notify();
         });
         cx.run_until_parked();
@@ -246,7 +260,7 @@ mod tests {
                 .iter()
                 .any(|(_, n)| n.role() == Role::Heading && n.label() == Some("Recent apps"))
         );
-        assert_eq!(nodes.iter().filter(|(_, n)| n.label() == Some("Example")).count(), 1);
+        assert_eq!(nodes.iter().filter(|(_, n)| n.label() == Some("Example")).count(), 3);
         cx.update(|cx| {
             window
                 .update(cx, |host, window, cx| {
@@ -275,7 +289,7 @@ mod tests {
             .collect();
         assert!(headings.contains(&"Featured apps") && headings.contains(&"Templates"));
         assert!(!headings.contains(&"Recent apps"));
-        for label in ["Little List", "Football", "Make an app"] {
+        for label in ["Little List", "Football", "Make an App…"] {
             assert!(
                 nodes.iter().any(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
             );
@@ -315,7 +329,7 @@ mod tests {
                 );
             }
             assert!(!nodes.iter().any(|(_, n)| n.label() == Some("Account & recovery")));
-            assert!(!nodes.iter().any(|(_, n)| n.label() == Some("Open invitation")));
+            assert!(!nodes.iter().any(|(_, n)| n.label() == Some("Open Invitation")));
         }
         assert!(requests.try_recv().is_err());
     }
@@ -338,16 +352,16 @@ mod tests {
         let mut identity = None;
         for (state, text) in [
             (InvitationState::WaitingRegistration, "Waiting for the sender"),
-            (InvitationState::WaitingApp, "Waiting for the app upload"),
+            (InvitationState::WaitingApp, "Waiting for the app to finish uploading"),
             (InvitationState::WaitingDatabase, "Waiting for shared data"),
-            (InvitationState::WaitingPeer, "authorized participant online"),
+            (InvitationState::WaitingPeer, "authorized participant needs to be online"),
             (
                 InvitationState::Failed { message: "Details — café 🌱".into() },
-                "Couldn’t check this invitation",
+                "Playbit couldn’t check this invitation",
             ),
             (
                 InvitationState::Denied { message: "Details — café 🌱".into() },
-                "Access is unavailable",
+                "You can’t access this session",
             ),
             (InvitationState::Ready { build_id: "fixture".into() }, "Ready to join."),
         ] {
@@ -372,7 +386,7 @@ mod tests {
                 nodes
                     .iter()
                     .any(|(_, n)| n.role() == Role::Heading
-                        && n.label() == Some("Join this session"))
+                        && n.label() == Some("Join This Session"))
             );
             assert!(nodes.iter().any(|(_, n)| {
                 n.value().is_some_and(|v| v.contains("personal volumes stay private"))
@@ -388,7 +402,7 @@ mod tests {
         assert!(host.read_with(cx, |host, _| {
             host.host_text_ids[Text::InvitationStatus as usize].is_none()
         }));
-        assert!(nodes.iter().any(|(_, n)| n.value() == Some("New session")));
+        assert!(nodes.iter().any(|(_, n)| n.value() == Some("New Session")));
         assert!(requests.try_recv().is_err(), "projecting status does not trigger network work");
     }
 }

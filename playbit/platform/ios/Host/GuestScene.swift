@@ -32,7 +32,7 @@ struct GuestScene: Equatable {
     static func read(_ pointer: OpaquePointer) throws -> GuestScene {
         let node = pb_ios_scene_node(pointer)
         guard let kind = Kind(rawValue: node.kind) else {
-            throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native guest scene"])
+            throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the app view from the native runtime."])
         }
         let children = try (0..<node.children).map { index in
             guard let child = pb_ios_scene_child(pointer, index) else {
@@ -53,11 +53,11 @@ struct GuestScene: Equatable {
                       item.pixels_len <= 32 * 1024 * 1024,
                       UInt64(item.source_width) * UInt64(item.source_height) * 4 == item.pixels_len,
                       let pixels = item.pixels else {
-                    throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native packed pixels"])
+                    throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the packed pixel data from the native runtime."])
                 }
                 return .pixels(bounds, width: item.source_width, height: item.source_height,
                     rgba: Data(bytes: pixels, count: item.pixels_len))
-            default: throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native canvas item"])
+            default: throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the canvas item from the native runtime."])
             }
         }
         return GuestScene(kind: kind, id: node.id, windowInput: node.window_input, style: node.style, state: node.state,

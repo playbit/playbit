@@ -1,6 +1,7 @@
 //! One current blob raster and one background read/decode, even across browser replacement.
 //! Existing tool contexts retain file authority and exact request/reply correlation.
 use super::{read::Cancellation, *};
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::{
     desktop::worker_queue::Gate,
     engine::tool_client::DataContext,
@@ -9,6 +10,7 @@ use crate::{
 };
 use gpui::{AnyWindowHandle, EntityId, Global, RenderImage, WeakEntity};
 use image::ImageDecoder;
+use playbit_api::ui::ThemeColor;
 use std::{io::Cursor, path::Path};
 
 const INPUT_BYTES_MAX: u64 = 8 * 1024 * 1024;
@@ -179,7 +181,7 @@ impl Browser {
             div()
                 .text_size(crate::ui::desktop::zoom::length(14.))
                 .line_height(crate::ui::desktop::zoom::length(20.))
-                .text_color(gpui::black().alpha(0.2))
+                .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::black().alpha(0.2)))
                 .child("No preview")
                 .into_any_element()
         };
@@ -306,7 +308,7 @@ fn check_metadata(
         {
             Ok(())
         }
-        _ => Err("Blob changed while preparing its preview".into()),
+        _ => Err("The blob changed while Playbit was preparing its preview.".into()),
     }
 }
 
@@ -316,7 +318,7 @@ fn read_bytes(
     check: impl Fn() -> crate::engine::Result<()>,
 ) -> crate::engine::Result<Vec<u8>> {
     if !(1..=INPUT_BYTES_MAX).contains(&target.len_bytes) {
-        return Err("Blob exceeds the preview byte limit".into());
+        return Err("This blob is too large to preview.".into());
     }
     check()?;
     check_metadata(target, execute)?;
@@ -330,20 +332,20 @@ fn read_bytes(
             limit: crate::store::BLOB_CHUNK_BYTES as u32,
         })?
         else {
-            return Err("Unexpected blob preview chunk".into());
+            return Err("Playbit received an unexpected part of the blob preview.".into());
         };
         if chunk.total_bytes != target.len_bytes
             || chunk.bytes.is_empty()
             || chunk.bytes.len() > crate::store::BLOB_CHUNK_BYTES
             || chunk.bytes.len() as u64 > target.len_bytes - bytes.len() as u64
         {
-            return Err("Blob changed while preparing its preview".into());
+            return Err("The blob changed while Playbit was preparing its preview.".into());
         }
         hash.update(&chunk.bytes);
         bytes.extend_from_slice(&chunk.bytes);
     }
     if *hash.finalize().as_bytes() != target.digest {
-        return Err("Blob preview content does not match its digest".into());
+        return Err("The blob preview doesn’t match its expected digest.".into());
     }
     check()?;
     check_metadata(target, execute)?;
@@ -352,7 +354,7 @@ fn read_bytes(
 
 fn decode(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
     if bytes.is_empty() || bytes.len() as u64 > INPUT_BYTES_MAX {
-        return Err("Blob exceeds the preview byte limit".into());
+        return Err("This blob is too large to preview.".into());
     }
     let format = image::guess_format(bytes).map_err(|error| error.to_string())?;
     if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
@@ -377,7 +379,7 @@ fn decode(bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
                 | image::ColorType::Rgba8
         )
     {
-        return Err("Image exceeds the preview pixel limit".into());
+        return Err("This image has too many pixels to preview.".into());
     }
     let grayscale = matches!(decoder.color_type(), image::ColorType::L8 | image::ColorType::La8);
     let orientation = decoder.orientation().map_err(|error| error.to_string())?;

@@ -67,13 +67,21 @@ impl BuildState {
     pub fn message(&self) -> Option<String> {
         match self {
             Self::Checking => Some("Checking local build…".into()),
-            Self::NotDownloaded => Some("Build not downloaded yet".into()),
+            Self::NotDownloaded => Some("The build hasn’t been downloaded yet".into()),
             Self::Downloading => Some("Downloading build…".into()),
             Self::Ready => None,
-            Self::Unreadable { error } => Some(format!("Cannot read local build: {error}")),
-            Self::Invalid { error } => Some(format!("Invalid local build: {error}")),
-            Self::DownloadFailed { error } => Some(format!("Build download failed: {error}")),
-            Self::MetadataFailed { error } => Some(format!("Could not save app name: {error}")),
+            Self::Unreadable { error } => {
+                Some(format!("Playbit couldn’t read the local build: {error}"))
+            }
+            Self::Invalid { error } => {
+                Some(format!("Playbit couldn’t verify the local build: {error}"))
+            }
+            Self::DownloadFailed { error } => {
+                Some(format!("Playbit couldn’t download the build: {error}"))
+            }
+            Self::MetadataFailed { error } => {
+                Some(format!("Playbit couldn’t save the app name: {error}"))
+            }
         }
     }
 }
@@ -330,21 +338,25 @@ pub(super) async fn refresh_downloaded_publisher(
     path: PathBuf,
     build: String,
 ) -> Result<()> {
-    let issuer =
-        connection.publisher_issuer().ok_or("authenticated AP publisher issuer is unavailable")?;
+    let issuer = connection.publisher_issuer().ok_or(
+        "Playbit couldn’t identify the authenticated issuer for the sync service’s publisher.",
+    )?;
     let (publisher, signer) = tokio::task::spawn_blocking(move || -> Result<_> {
         let package = crate::package::Package::open(&path)?;
         if package.id()? != build {
-            return Err("downloaded build changed before publisher status admission".into());
+            return Err(
+                "The downloaded build changed before Playbit finished verifying its publisher."
+                    .into(),
+            );
         }
         let certificate =
-            package.publisher_certificate().ok_or("package has no publisher signature")?;
+            package.publisher_certificate().ok_or("Package has no publisher signature")?;
         Ok((certificate.claims.publisher, certificate.claims.signer))
     })
     .await
     .unwrap_or_else(|error| {
         if error.is_cancelled() {
-            return Err("build publisher probe cancelled".into());
+            return Err("The build’s publisher check was canceled.".into());
         }
         std::panic::resume_unwind(error.into_panic())
     })?;
@@ -360,10 +372,10 @@ pub(super) async fn refresh_downloaded_publisher(
         status: Vec<u8>,
     }
     let status: Status =
-        serde_json::from_value(reply.data.ok_or("publisher status reply is missing")?)?;
+        serde_json::from_value(reply.data.ok_or("Publisher status reply is missing")?)?;
     let binding = crate::network::ap::publisher::KeyStatus::from_bytes(&status.status)?;
     if binding.claims.publisher != publisher || binding.claims.signer != signer {
-        return Err("publisher status differs from requested signing key".into());
+        return Err("The publisher response doesn’t match the requested signing key.".into());
     }
     tokio::task::spawn_blocking(move || {
         store.cache_publisher_status(issuer, &status.status, crate::store::now_unix_secs())
@@ -371,7 +383,9 @@ pub(super) async fn refresh_downloaded_publisher(
     .await
     .unwrap_or_else(|error| {
         if error.is_cancelled() {
-            return Err(crate::store::Error::Internal("build publisher metadata worker cancelled"));
+            return Err(crate::store::Error::Internal(
+                "The background check for the build’s publisher information was canceled.",
+            ));
         }
         std::panic::resume_unwind(error.into_panic())
     })?;
@@ -391,7 +405,7 @@ async fn remember(
             store.cache_package_admission(
                 &admission,
                 crate::identifier::decode::<32>(&build)
-                    .map_err(|_| crate::store::Error::InvalidInput("invalid build identity"))?,
+                    .map_err(|_| crate::store::Error::InvalidInput("Invalid build identity"))?,
                 crate::store::now_unix_secs(),
             )?;
         }
@@ -408,7 +422,9 @@ async fn remember(
     .await
     .unwrap_or_else(|error| {
         if error.is_cancelled() {
-            return Err(crate::store::Error::Internal("build metadata worker cancelled"));
+            return Err(crate::store::Error::Internal(
+                "The background check for the build information was canceled.",
+            ));
         }
         std::panic::resume_unwind(error.into_panic())
     }) {
@@ -435,26 +451,30 @@ async fn probe(path: PathBuf, build: String) -> std::result::Result<String, Buil
             .map_err(|error| BuildState::Unreadable { error: error_text(error) })?
             .is_file()
         {
-            return Err(BuildState::Unreadable { error: "build is not a regular file".into() });
+            return Err(BuildState::Unreadable { error: "Build is not a regular file".into() });
         }
         let length = file
             .metadata()
             .map_err(|error| BuildState::Unreadable { error: error_text(error) })?
             .len();
         if length > MAX_BUILD_BYTES as u64 {
-            return Err(BuildState::Invalid { error: "build exceeds package size limit".into() });
+            return Err(BuildState::Invalid {
+                error: "The build exceeds the package size limit.".into(),
+            });
         }
         let verified = crate::package::codec::verify(&mut file)
             .map_err(|error| BuildState::Invalid { error: error_text(error) })?;
         if crate::identifier::encode(&verified.digest) != build {
-            return Err(BuildState::Invalid { error: "build content hash mismatch".into() });
+            return Err(BuildState::Invalid {
+                error: "The build’s contents don’t match its expected hash.".into(),
+            });
         }
         Ok(verified.name)
     })
     .await
     .unwrap_or_else(|error| {
         if error.is_cancelled() {
-            return Err(BuildState::Unreadable { error: "build probe cancelled".into() });
+            return Err(BuildState::Unreadable { error: "The build check was canceled.".into() });
         }
         std::panic::resume_unwind(error.into_panic())
     })

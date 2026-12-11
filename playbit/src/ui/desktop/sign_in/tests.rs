@@ -588,6 +588,7 @@ fn saved_key_profile_failure_has_its_own_layout_and_retries_the_profile_read(
         let heading = visual.debug_bounds("sign-in-heading").unwrap();
         let actions = visual.debug_bounds("sign-in-error-actions").unwrap();
         assert_eq!(heading.left(), panel.left());
+        assert!(heading.bottom() <= panel.top());
         assert_eq!(actions.left(), panel.left());
         assert_eq!(actions.size.width, panel.size.width);
         assert!(actions.top() > panel.bottom());
@@ -664,7 +665,7 @@ fn failed_key_sign_in_restores_editing_and_long_key_feedback(cx: &mut gpui::Test
     cx.run_until_parked();
     let work = sent.borrow_mut().pop().unwrap();
     view.update(cx, |view, cx| {
-        view.receive(work.ticket, Err("Email or account key is incorrect".into()), cx)
+        view.receive(work.ticket, Err("The email address or account key is incorrect.".into()), cx)
     });
     cx.run_until_parked();
     window
@@ -687,7 +688,8 @@ fn failed_key_sign_in_restores_editing_and_long_key_feedback(cx: &mut gpui::Test
             assert!(
                 window
                     .accessibility_nodes_for_test()
-                    .any(|(_, n)| n.label() == Some("Account key too long") && n.is_disabled())
+                    .any(|(_, n)| n.label() == Some("The account key is too long.")
+                        && n.is_disabled())
             );
         })
         .unwrap();
@@ -704,12 +706,12 @@ fn tab_cycles_fields_and_enabled_button_in_both_directions(cx: &mut gpui::TestAp
         .update(cx, |_, window, _| {
             assert!(
                 window.accessibility_nodes_for_test().any(|(_, n)| {
-                    n.placeholder() == Some("Account key (leave empty to sign up)")
+                    n.placeholder() == Some("Account key (leave blank to sign up)")
                 })
             );
             let (_, submit) = window
                 .accessibility_nodes_for_test()
-                .find(|(_, n)| n.label() == Some("Sign up..."))
+                .find(|(_, n)| n.label() == Some("Sign Up…"))
                 .unwrap();
             assert!(submit.is_disabled());
             let (_, link) = window
@@ -754,7 +756,7 @@ fn tab_cycles_fields_and_enabled_button_in_both_directions(cx: &mut gpui::TestAp
             assert!(
                 window
                     .accessibility_nodes_for_test()
-                    .any(|(_, n)| { n.label() == Some("Sign up...") && !n.is_disabled() })
+                    .any(|(_, n)| { n.label() == Some("Sign Up…") && !n.is_disabled() })
             );
             assert!(
                 view.primary.read(cx).keyboard_focus_visible(window),
@@ -1011,7 +1013,7 @@ fn account_id_copy_supports_pointer_keyboard_and_accessibility(cx: &mut gpui::Te
         .update(cx, |_, window, _| {
             let (_, node) = window
                 .accessibility_nodes_for_test()
-                .find(|(_, n)| n.label() == Some("Copy account ID"))
+                .find(|(_, n)| n.label() == Some("Copy Account ID"))
                 .unwrap();
             let bounds = node.bounds().unwrap();
             gpui::Bounds::from_corners(
@@ -1036,7 +1038,7 @@ fn account_id_copy_supports_pointer_keyboard_and_accessibility(cx: &mut gpui::Te
         .update(cx, |view, window, cx| {
             let (_, node) = window
                 .accessibility_nodes_for_test()
-                .find(|(_, n)| n.label() == Some("Copy account ID"))
+                .find(|(_, n)| n.label() == Some("Copy Account ID"))
                 .unwrap();
             assert_eq!(node.role(), gpui::accesskit::Role::Button);
             assert_eq!(node.description(), Some(format!("Account ID copied: {account}").as_str()));
@@ -1072,7 +1074,7 @@ fn account_id_copy_supports_pointer_keyboard_and_accessibility(cx: &mut gpui::Te
             .update(cx, |_, window, _| {
                 let (_, node) = window
                     .accessibility_nodes_for_test()
-                    .find(|(_, n)| n.label() == Some("Copy account ID"))
+                    .find(|(_, n)| n.label() == Some("Copy Account ID"))
                     .unwrap();
                 assert_eq!(node.description(), Some(account), "departure {departure}");
                 window.activate_window();
@@ -1094,7 +1096,7 @@ fn account_id_copy_supports_pointer_keyboard_and_accessibility(cx: &mut gpui::Te
         .update(cx, |_, window, _| {
             let (_, node) = window
                 .accessibility_nodes_for_test()
-                .find(|(_, n)| n.label() == Some("Copy account ID"))
+                .find(|(_, n)| n.label() == Some("Copy Account ID"))
                 .unwrap();
             assert_eq!(node.description(), Some("fedcba9876543210fedcba9876543210"));
         })
@@ -1408,10 +1410,181 @@ fn saved_account_fills_untouched_fields_without_submitting(cx: &mut gpui::TestAp
             assert!(
                 window
                     .accessibility_nodes_for_test()
-                    .any(|(_, n)| { n.label() == Some("Sign in") && !n.is_disabled() })
+                    .any(|(_, n)| { n.label() == Some("Sign In") && !n.is_disabled() })
             );
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn launch_settings_submit_each_screen_once(cx: &mut gpui::TestAppContext) {
+    // Settings replace saved-account fill and use the form's own submissions.
+    // A failure leaves the filled screen to the person instead of resubmitting.
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let dispatch = sent.clone();
+    let completed = Rc::new(Cell::new(0));
+    let completion = completed.clone();
+    let key = crate::store::account_key::format(&[9; 16]);
+    let automation = automation::Automation {
+        account: Some(crate::engine::reply::SavedAccount {
+            email: "test@testing.playbit.invalid".into(),
+            account_key: key.clone(),
+        }),
+        accept_agreement: true,
+        display_name: Some("Test Person".into()),
+    };
+    // Like the host, supply the settings before the form's deferred first send.
+    let view = cx.update(|cx| {
+        let (_, view) = open(
+            ReleaseChannel::Testing,
+            false,
+            Rc::new(move |work, _| {
+                dispatch.borrow_mut().push(work);
+                Ok(())
+            }),
+            Rc::new(move |_| completion.set(completion.get() + 1)),
+            cx,
+        )
+        .unwrap();
+        view.update(cx, |view, cx| view.automate(automation, cx));
+        view
+    });
+    let reply = |result: Result<Reply, String>, cx: &mut gpui::TestAppContext| {
+        cx.run_until_parked();
+        let work = sent.borrow_mut().pop().unwrap();
+        assert!(sent.borrow().is_empty(), "one submission and no saved-account lookup");
+        view.update(cx, |view, cx| view.receive(work.ticket, result, cx));
+        cx.run_until_parked();
+        work.command
+    };
+    let command = reply(Err("Playbit's service is unavailable".into()), cx);
+    assert!(matches!(command, flow::Command::SignInWithKey { ref email, key: ref value }
+        if email == "test@testing.playbit.invalid" && *value == key));
+    assert!(sent.borrow().is_empty());
+    view.update(cx, |view, cx| {
+        assert_eq!(view.flow.step, Step::Entry);
+        assert_eq!(view.email.read(cx).text(), "test@testing.playbit.invalid");
+        assert_eq!(view.key.read(cx).text(), key);
+        view.submit(cx);
+    });
+    let signed_in = Reply::SignedIn(crate::engine::reply::SignInReply {
+        replacement_required: false,
+        signed_in: true,
+        recovery: None,
+        recovery_error: None,
+    });
+    assert!(matches!(reply(Ok(signed_in), cx), flow::Command::SignInWithKey { .. }));
+    let ready = crate::engine::reply::RecoveryStatus::Ready {
+        revision: 1,
+        pending_save: false,
+        restored_sessions: None,
+        restored_volumes: None,
+    };
+    let command = reply(Ok(Reply::Recovery(ready)), cx);
+    assert!(matches!(command, flow::Command::RestoreKey(ref value) if *value == key));
+    let account = crate::store::Id::from_bytes([1; 16]);
+    let profile = |agreement_required| Reply::Profile {
+        account: account.to_string(),
+        email: "test@testing.playbit.invalid".into(),
+        profile: crate::engine::reply::AccountProfile {
+            agreement_required,
+            replacement_required: false,
+            unlocked: true,
+            initialized: true,
+            display_name: None,
+        },
+    };
+    assert!(matches!(reply(Ok(profile(true)), cx), flow::Command::Profile));
+    let command = reply(Ok(Reply::AgreementAccepted), cx);
+    assert!(matches!(command, flow::Command::AcceptAgreement(id) if id == account));
+    assert!(matches!(reply(Ok(profile(false)), cx), flow::Command::Profile));
+    let command = reply(Ok(Reply::NameSaved), cx);
+    assert!(matches!(command, flow::Command::SaveName(ref name) if name == "Test Person"));
+    assert_eq!(completed.get(), 1);
+}
+
+#[gpui::test]
+fn launch_settings_leave_a_replacement_to_the_person(cx: &mut gpui::TestAppContext) {
+    // Declining a replacement returns to a signed-out form. Launch settings
+    // must not sign in from it, or set up the account a person chooses there.
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let dispatch = sent.clone();
+    let view = cx.update(|cx| {
+        let (_, view) = open(
+            ReleaseChannel::Testing,
+            false,
+            Rc::new(move |work, _| {
+                dispatch.borrow_mut().push(work);
+                Ok(())
+            }),
+            Rc::new(|_| {}),
+            cx,
+        )
+        .unwrap();
+        view.update(cx, |view, cx| {
+            view.profile(
+                &crate::engine::reply::AccountProfile {
+                    agreement_required: false,
+                    replacement_required: true,
+                    unlocked: false,
+                    initialized: false,
+                    display_name: None,
+                },
+                cx,
+            );
+            view.automate(
+                automation::Automation {
+                    account: Some(crate::engine::reply::SavedAccount {
+                        email: "test@testing.playbit.invalid".into(),
+                        account_key: crate::store::account_key::format(&[9; 16]),
+                    }),
+                    accept_agreement: true,
+                    display_name: Some("Test Person".into()),
+                },
+                cx,
+            );
+        });
+        view
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        assert_eq!(view.flow.step, Step::Replace);
+        let work = view.flow.decline_replacement();
+        view.send(work, cx);
+    });
+    cx.run_until_parked();
+    let work = sent.borrow_mut().pop().unwrap();
+    assert!(matches!(
+        work.command,
+        flow::Command::ChangeProfile(flow::ProfileChange::Replace(false))
+    ));
+    view.update(cx, |view, cx| {
+        view.receive(work.ticket, Ok(Reply::ReplacementResolved(false)), cx)
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        assert_eq!(view.flow.step, Step::Entry);
+        assert!(view.key.read(cx).text().is_empty());
+        // The person then signs in to an account that has not accepted the agreement.
+        view.flow.account = crate::store::Id::from_bytes([1; 16]).to_string();
+        view.flow.step = Step::Profile;
+        view.profile(
+            &crate::engine::reply::AccountProfile {
+                agreement_required: true,
+                replacement_required: false,
+                unlocked: true,
+                initialized: false,
+                display_name: None,
+            },
+            cx,
+        );
+        assert_eq!(view.flow.step, Step::Agreement);
+    });
+    cx.run_until_parked();
+    assert!(!sent.borrow().iter().any(|work| matches!(
+        work.command,
+        flow::Command::SignInWithKey { .. } | flow::Command::AcceptAgreement(_)
+    )));
 }
 
 #[gpui::test]

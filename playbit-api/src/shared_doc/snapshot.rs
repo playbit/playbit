@@ -1,5 +1,4 @@
 //! One atomically replaced File in the device-local session volume.
-use crate::abi::bloblog::MAX_BLOB_BYTES;
 use crate::abi::files::{
     FILE_PUBLISHED, FILE_READ, FILE_WRITE, MAX_FILE_EXTENT, MAX_FILE_READ, MAX_FILE_WRITE,
 };
@@ -23,13 +22,17 @@ pub(super) struct Replica {
 }
 
 impl Replica {
+    const PACKET_BYTES: usize = 32 * 1024;
+
     pub(super) fn queue_edit(
         &mut self,
         context: &mut Context<'_>,
         transaction_id: [u8; 16],
     ) -> io::Result<()> {
         let mut rng = TransactionId(Some(transaction_id));
-        while let Some(bytes) = self.sync.query_bounded(&mut self.doc, &mut rng, MAX_BLOB_BYTES)? {
+        while let Some(bytes) =
+            self.sync.query_bounded(&mut self.doc, &mut rng, Self::PACKET_BYTES)?
+        {
             let mut append_id = [0; 16];
             context
                 .random_fill(&mut append_id)
@@ -89,7 +92,7 @@ impl Replica {
             bytes.read_exact(&mut id)?;
             bytes.read_exact(&mut word)?;
             let len = u32::from_le_bytes(word) as usize;
-            if len == 0 || len > MAX_BLOB_BYTES || len > bytes.len() {
+            if len == 0 || len > Self::PACKET_BYTES || len > bytes.len() {
                 return Err(io::Error::other("Invalid offline sync packet"));
             }
             let (packet, rest) = bytes.split_at(len);

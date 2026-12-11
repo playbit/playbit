@@ -1,7 +1,7 @@
 //! Explicit, session-scoped personal-volume consent. Editing never sends a grant.
 use super::*;
 use crate::store::{Id, PersonalVolumeGrant, Volume};
-use playbit_api::ui::{CheckState, Theme, ThemeColor};
+use playbit_api::ui::{CheckState, ThemeColor};
 
 /// A received consent snapshot. Keep the engine's typed values while the user
 /// edits a separate draft; only Save sends the selected grants back.
@@ -130,8 +130,9 @@ mod tests {
                         assert!(nodes.iter().any(|(_, n)| n.role() == Role::Heading
                             && n.label() == Some("Personal volume access")));
                         assert!(nodes.iter().any(|(_, n)| {
-                            n.value()
-                                .is_some_and(|v| v.contains("Mounts persist across app updates"))
+                            n.value().is_some_and(|v| {
+                                v.contains("choices still apply after an app update")
+                            })
                         }));
                         if count == 0 {
                             assert!(nodes.iter().any(|(_, n)| n.value()
@@ -295,7 +296,7 @@ mod tests {
             assert!(host.personal.is_some());
             assert!(host.personal_save.is_none());
             assert_eq!(host.personal_grants.get(&id), Some(&false));
-            assert!(host.error.contains("Access was not confirmed"));
+            assert!(host.error.contains("couldn’t confirm the access change"));
         });
     }
     #[gpui::test]
@@ -389,14 +390,14 @@ impl Shell {
             }
             let volumes = &value.volumes;
             if volumes.len() > 128 {
-                return Err("Personal volume access supports at most 128 volumes.".into());
+                return Err("You can grant access to up to 128 personal volumes.".into());
             }
             let mut ids = std::collections::BTreeSet::new();
             let mut names = 0;
             for volume in volumes {
                 let id = volume.id;
                 if !ids.insert(id) {
-                    return Err("Duplicate personal volume".into());
+                    return Err("The same personal volume appears more than once.".into());
                 }
                 if volume.name.len() > 64 * 1024 - names {
                     return Err("Personal volume names exceed 64 KiB.".into());
@@ -413,7 +414,8 @@ impl Shell {
                     || selected.insert(grant.volume, grant.write).is_some()
                 {
                     return Err(
-                        "Personal access contains an unavailable or duplicate volume.".into()
+                        "A selected personal volume is unavailable or appears more than once."
+                            .into(),
                     );
                 }
             }
@@ -473,7 +475,7 @@ impl Shell {
         if result != Ok(true) {
             self.error = result
                 .err()
-                .unwrap_or("Access was not confirmed. Review your choices and retry.")
+                .unwrap_or("Playbit couldn’t confirm the access change. Review your choices and try again.")
                 .into();
             return;
         }
@@ -507,7 +509,8 @@ impl Shell {
         let grant = self.personal_grants.get(&id).copied();
         let checked = if write { grant == Some(true) } else { grant.is_some() };
         let disabled = self.personal_save.is_some() || write && grant.is_none();
-        let theme = Theme::light();
+        let theme = crate::ui::desktop::appearance::management_theme()
+            .unwrap_or_else(playbit_api::ui::Theme::light);
         let properties = controls::Properties {
             kind: controls::Kind::Checkbox(if checked { CheckState::On } else { CheckState::Off }),
             label: if write { "Write" } else { "Read" },
@@ -550,7 +553,8 @@ impl Shell {
 
     pub fn personal_panel(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let _timing = crate::trace::Span::new("ui.personal.build");
-        let theme = Theme::light();
+        let theme = crate::ui::desktop::appearance::management_theme()
+            .unwrap_or_else(playbit_api::ui::Theme::light);
         let mut panel = div()
             .flex()
             .flex_col()
@@ -558,14 +562,13 @@ impl Shell {
             .child(self.host_text(HostText::ConsentTitle, "Personal volume access", cx).text_2xl())
             .child(self.host_text(
                 HostText::ConsentInstructions,
-                "Choose the volumes this session may use. Mounts persist across app updates.",
+                "Choose which volumes this session can use. Your choices still apply after an app update.",
                 cx,
             ))
             .child(
                 self.host_text(
                     HostText::ConsentHint,
-                    "Unchecked volumes stay private. Write access also requires Read. \
-                     Changes apply when you save.",
+                    "Unselected volumes stay private. To allow writing, select both Read and Write.",
                     cx,
                 )
                 .text_size(crate::ui::desktop::zoom::length(12.))
@@ -610,7 +613,7 @@ impl Shell {
                 .gap_2()
                 .child(self.host_callback(
                     "save-volume-access",
-                    if saving { "Saving access…" } else { "Save access" },
+                    if saving { "Saving access…" } else { "Save Access" },
                     saving,
                     |this, _| this.save_personal(),
                     cx,

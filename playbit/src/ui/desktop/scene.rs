@@ -203,14 +203,30 @@ impl Scene {
         window: &mut Window,
         cx: &mut App,
     ) -> gpui::AnyElement {
+        self.render_with_window_scroll(view, None, window, cx)
+    }
+
+    pub(super) fn render_with_window_scroll(
+        &mut self,
+        view: Option<&ViewNode>,
+        window_scroll: Option<u32>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui::AnyElement {
         self.text_index = 0;
         self.context_index = 0;
         self.canvas_index = 0;
         self.canvas_bounds.borrow_mut().clear();
         let content = match view {
             Some(view) => {
-                let content =
-                    self.render_node(view, &playbit_api::ui::Theme::light(), window, cx, false);
+                let content = self.render_node(
+                    view,
+                    &playbit_api::ui::Theme::light(),
+                    window,
+                    cx,
+                    false,
+                    window_scroll,
+                );
                 if contains_scroll(view) {
                     div().size_full().flex().flex_col().child(content).into_any_element()
                 } else {
@@ -231,10 +247,11 @@ impl Scene {
         window: &mut Window,
         cx: &mut App,
         inline: bool,
+        window_scroll: Option<u32>,
     ) -> gpui::AnyElement {
         match node {
             ViewNode::Theme { child, theme, .. } => {
-                self.render_node(child, theme, window, cx, inline)
+                self.render_node(child, theme, window, cx, inline, window_scroll)
             }
             ViewNode::Scroll { id, complex_background, child } => {
                 let bars = self
@@ -247,7 +264,7 @@ impl Scene {
                 bars.update(cx, |bars, _| bars.set_complex_background(*complex_background));
                 let content = self
                     .virtual_checkbox_column(child, theme, window, cx)
-                    .unwrap_or_else(|| self.render_node(child, theme, window, cx, false));
+                    .unwrap_or_else(|| self.render_node(child, theme, window, cx, false, None));
                 div()
                     .relative()
                     .flex_1()
@@ -256,6 +273,9 @@ impl Scene {
                     .child(
                         div()
                             .id(("scroll", *id))
+                            .when(window_scroll == Some(*id), |viewport| {
+                                viewport.p(zoom::length(super::surface::CONTENT_PADDING))
+                            })
                             .absolute()
                             .size_full()
                             .when(contains_scroll(child), |v| v.flex().flex_col())
@@ -286,7 +306,7 @@ impl Scene {
                 image.into_any_element()
             }
             ViewNode::ContextMenu { items, child } => {
-                let content = self.render_node(child, theme, window, cx, inline);
+                let content = self.render_node(child, theme, window, cx, inline, window_scroll);
                 let items = items.clone();
                 let activate = self.activate.clone();
                 if self.context_index == self.context_ids.len() {
@@ -357,7 +377,7 @@ impl Scene {
                 let horizontal = matches!(node, ViewNode::Row(_));
                 let children = nodes
                     .iter()
-                    .map(|n| self.render_node(n, theme, window, cx, horizontal))
+                    .map(|n| self.render_node(n, theme, window, cx, horizontal, window_scroll))
                     .collect::<Vec<_>>();
                 div()
                     .flex()
@@ -585,7 +605,9 @@ impl Scene {
                     },
                 )
             }
-            _ => div().child("This control is not supported by this host").into_any_element(),
+            _ => div()
+                .child("This version of Playbit doesn’t support this control.")
+                .into_any_element(),
         }
     }
     fn update_controls(&mut self, view: &ViewNode, theme: &playbit_api::ui::Theme, cx: &mut App) {
@@ -1162,6 +1184,7 @@ mod rendering_tests {
         use gpui::accesskit::{Action, ActionRequest, Role, Toggled, TreeId};
         use playbit_api::ui::CheckState;
 
+        cx.set_auto_hide_scrollbars(false);
         let make_view = |count: u32| ViewNode::Scroll {
             id: 1,
             complex_background: false,
@@ -1191,8 +1214,8 @@ mod rendering_tests {
         let (handle, target, retired) = window
             .update(&mut visual, |owner, window, cx| {
                 let handle = owner.scene.scrolls[&1].read(cx).handle();
-                assert_eq!(handle.bounds().size.height, px(124.));
-                assert_eq!(handle.max_offset().height, px(192. * 36. - 12. - 124.));
+                assert_eq!(handle.bounds().size, gpui::size(px(382.), px(140.)));
+                assert_eq!(handle.max_offset().height, px(192. * 36. - 12. - 140.));
                 let nodes: Vec<_> = window
                     .accessibility_nodes_for_test()
                     .filter(|(_, node)| node.role() == Role::CheckBox)

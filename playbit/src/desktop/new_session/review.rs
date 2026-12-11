@@ -1,8 +1,10 @@
 //! Launch review keeps app identity and device-local directory grants together until consent.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::runtime::MenuEntry;
 use crate::{package::AppIdentity, store::ReceivedInvitation};
 use gpui::{AnimationExt, AnyElement, FontWeight, RenderImage};
+use playbit_api::ui::ThemeColor;
 
 pub(super) struct AppReview {
     pub name: String,
@@ -214,7 +216,7 @@ impl Form {
         write: bool,
         cx: &mut Context<Self>,
     ) -> Entity<controls::Control> {
-        let labels = ["Read only", "Read + Write"];
+        let labels = ["Read Only", "Read and Write"];
         let control = self.control(
             (id, 1),
             controls::Kind::Popup,
@@ -249,7 +251,7 @@ impl Form {
         let disabled = self.editing_disabled();
         let add = self.button(
             (0, 1),
-            "Add folder…",
+            "Add Folder…",
             disabled || self.rows.len() == MAX_MOUNTS,
             |form, cx| form.pick(None, cx),
             cx,
@@ -273,7 +275,7 @@ impl Form {
             .flex_col()
             .gap(ui(8.))
             .rounded(ui(8.))
-            .bg(rgb(0xf7f7f7))
+            .bg(theme_color_or(ThemeColor::PanelBackground, gpui::rgb(0xf7f7f7)))
             .pt(ui(8.))
             .pl(ui(12.))
             .pr(ui(8.))
@@ -285,7 +287,7 @@ impl Form {
                     .justify_between()
                     .h(ui(24.))
                     .child(
-                        self.text((0, 1), "Local directories".into(), true, false, cx)
+                        self.text((0, 1), "Local folders".into(), true, false, cx)
                             .text_size(ui(14.))
                             .line_height(ui(16.))
                             .font_weight(FontWeight::SEMIBOLD),
@@ -303,11 +305,11 @@ impl Form {
                 .map(|relative| Path::new("~").join(relative))
                 .unwrap_or_else(|| row.path.clone());
             let label = row.label.clone();
-            label.update(cx, |editor, cx| editor.set_read_only(disabled, &theme(), cx));
+            label.update(cx, |editor, cx| editor.set_read_only(disabled, theme::light_theme(), cx));
             let access = self.directory_permission(id, write, cx);
             let remove = self.button(
                 (id, 2),
-                "Remove folder",
+                "Remove Folder",
                 disabled,
                 move |form, _| {
                     if !form.editing_disabled() {
@@ -343,10 +345,13 @@ impl Form {
                                     .path("app-browser-local")
                                     .size(ui(16.))
                                     .flex_none()
-                                    .text_color(rgb(0x000000)),
+                                    .text_color(theme_color_or(
+                                        ThemeColor::Text,
+                                        gpui::rgb(0x000000),
+                                    )),
                             )
                             .child(div().flex_1().h(ui(24.)).min_w_0().child(label))
-                            .child(div().w(ui(112.)).flex_none().child(access))
+                            .child(div().w(ui(132.)).flex_none().child(access))
                             .child(remove),
                     )
                     .child(
@@ -355,13 +360,19 @@ impl Form {
                             .flex()
                             .items_center()
                             .gap(ui(8.))
-                            .text_color(rgba(0x00000066))
+                            .text_color(theme_color_or(
+                                ThemeColor::TextSecondary,
+                                gpui::rgba(0x00000066),
+                            ))
                             .child(
                                 gpui::svg()
                                     .path("entry-directory")
                                     .size(ui(16.))
                                     .flex_none()
-                                    .text_color(rgba(0x00000066)),
+                                    .text_color(theme_color_or(
+                                        ThemeColor::TextSecondary,
+                                        gpui::rgba(0x00000066),
+                                    )),
                             )
                             .child(
                                 self.text((id, 0), path.display().to_string(), false, false, cx)
@@ -399,7 +410,7 @@ impl Form {
             None => gpui::svg()
                 .path("app-default")
                 .size(ui(48.))
-                .text_color(rgba(0x000000cc))
+                .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000cc)))
                 .into_any_element(),
         };
         div()
@@ -464,7 +475,8 @@ impl Form {
             .child(self.directories(window, cx));
         if !self.error.is_empty() {
             content = content.child(
-                self.text((0, 2), self.error.clone(), false, true, cx).text_color(rgb(0xa32820)),
+                self.text((0, 2), self.error.clone(), false, true, cx)
+                    .text_color(crate::desktop::theme::error_color(gpui::rgb(0xa32820))),
             );
         }
         let mut footer =
@@ -487,7 +499,7 @@ impl Form {
                     gpui::svg()
                         .path("progress-spinner")
                         .size(ui(16.))
-                        .text_color(rgb(0x000000))
+                        .text_color(theme_color_or(ThemeColor::Text, gpui::rgb(0x000000)))
                         .with_animation(
                             "session-launch-progress",
                             gpui::Animation::new(std::time::Duration::from_secs(1)).repeat(),
@@ -511,7 +523,7 @@ impl Form {
             .flex_col()
             .text_size(ui(11.))
             .line_height(ui(16.))
-            .text_color(rgba(0x000000e6))
+            .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000e6)))
             .child(title)
             .child(
                 div()

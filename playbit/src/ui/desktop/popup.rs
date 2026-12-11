@@ -27,6 +27,7 @@ use std::{
 
 const ITEM_HEIGHT: f32 = 24.;
 const PANEL_PAD: f32 = 4.;
+const CONTROL_MODIFIER: usize = 1 << 18;
 static MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_modal_active() -> bool {
@@ -101,7 +102,7 @@ impl Request {
         control: WeakEntity<controls::Control>,
         cx: &App,
     ) -> Self {
-        let origin = window.bounds().origin;
+        let origin = content_origin(window.bounds(), window.viewport_size());
         let screen_bounds =
             Bounds::new(point(origin.x + bounds.origin.x, origin.y + bounds.origin.y), bounds.size);
         Self {
@@ -160,7 +161,7 @@ impl Request {
         activate: controls::Activate,
         cx: &App,
     ) -> Self {
-        let origin = window.bounds().origin;
+        let origin = content_origin(window.bounds(), window.viewport_size());
         let at = point(origin.x + position.x, origin.y + position.y);
         Self {
             owner: window.window_handle(),
@@ -203,6 +204,12 @@ struct ActiveMenu {
     control: Option<WeakEntity<controls::Control>>,
     opened_at: Instant,
     opening_press: bool,
+}
+
+// Element coordinates start at the content view. An opaque system title bar
+// puts that below the top of the window frame; the bottom edges coincide.
+fn content_origin(frame: Bounds<Pixels>, content: gpui::Size<Pixels>) -> gpui::Point<Pixels> {
+    point(frame.origin.x, frame.bottom() - content.height)
 }
 
 fn item_height(item: &MenuEntry) -> f32 {
@@ -621,29 +628,38 @@ fn finish(cx: &mut App) {
     crate::trace::mark("ui.menu.close");
 }
 
-fn opening_gesture(kind: NativeGesture, cx: &mut App) {
+fn menu_gesture(kind: NativeGesture, cx: &mut App) {
     let Some(active) = &mut cx.global_mut::<Coordinator>().active else { return };
-    if !active.opening_press {
-        return;
-    }
-    let held = active.opened_at.elapsed() >= std::time::Duration::from_millis(200);
+    let menu = active.menu;
+    let opening = active.opening_press;
+    let held = opening && active.opened_at.elapsed() >= std::time::Duration::from_millis(200);
     match kind {
-        NativeGesture::Drag(position) if held => {
-            let menu = active.menu;
+        NativeGesture::Drag(position) => {
             let _ = menu.update(cx, |view, window, cx| {
-                view.drag_from_button(position, window, cx);
+                if held {
+                    view.drag_from_button(position, window, cx);
+                } else {
+                    view.pointer_moved(position, window, cx);
+                }
             });
         }
         NativeGesture::Release(position) => {
-            active.opening_press = false;
-            if held {
-                let menu = active.menu;
+            if opening {
+                active.opening_press = false;
+                if let Some(control) = active.control.clone() {
+                    let _ = control.update(cx, |control, cx| control.cancel_pointer_press(cx));
+                }
+            }
+            if !opening || held {
                 let _ = menu.update(cx, |view, window, cx| {
-                    view.release_held_opening_press(position, window, cx);
+                    if held && let Some(position) = position {
+                        view.release_held_opening_press(position, window, cx);
+                    } else {
+                        view.release_press(position, window, cx);
+                    }
                 });
             }
         }
-        _ => {}
     }
 }
 
@@ -790,6 +806,9 @@ impl MenuView {
         self.submenu_task = None;
         self.panels[panel].selected = index;
         self.panels.truncate(panel + 1);
+        if self.armed.is_some_and(|(armed_panel, _)| armed_panel > panel) {
+            self.armed = None;
+        }
         if self.keyboard_panel != panel {
             self.last_typeahead = None;
         }
@@ -942,6 +961,7 @@ impl MenuView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pointer = Some(position + self.bounds.origin);
         let hit = self.hit(position, window).filter(|(p, i)| self.panels[*p].enabled(*i));
         if let Some((p, i)) = hit {
             self.select(p, Some(i), window, cx);
@@ -958,15 +978,15 @@ impl MenuView {
         // The opening hold arms the row under the release even if no drag event
         // occurred after the 200ms threshold (including the current value).
         self.drag_from_button(position, window, cx);
-        self.release_from_button(position, window, cx);
+        self.release_press(Some(position), window, cx);
     }
-    fn release_from_button(
+    fn release_press(
         &mut self,
-        position: gpui::Point<Pixels>,
+        position: Option<gpui::Point<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let hit = self.hit(position, window);
+        let hit = position.and_then(|position| self.hit(position, window));
         if let Some((p, i)) = self.armed.take().filter(|armed| Some(*armed) == hit) {
             self.activate_index(p, i, window, cx);
         }
@@ -1117,8 +1137,25 @@ impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(16. * self.scale));
         let edge = zoom::pixels(window, 0.5);
-        let color = |role| Hsla::from(rgba(playbit_api::ui::Theme::light().color(role).0));
+        let management = super::appearance::management_theme();
+        let theme = management.clone().unwrap_or_else(playbit_api::ui::Theme::light);
+        let color = |role| Hsla::from(rgba(theme.color(role).0));
         use playbit_api::ui::ThemeColor as Role;
+        let [normal_text, disabled_text, selected_text, selection] = if management.is_some() {
+            [
+                color(Role::Text),
+                color(Role::TextDisabled),
+                color(Role::MenuSelectionText),
+                color(Role::MenuSelection),
+            ]
+        } else {
+            [
+                color(Role::Text).alpha(0.8),
+                color(Role::Text).alpha(0.3),
+                gpui::white(),
+                gpui::black().alpha(0.7),
+            ]
+        };
         let panels = self.panels.iter().enumerate().map(|(p, panel)| {
             let check_column = has_check_column(&panel.items);
             let rows = menu_rows(&panel.items).enumerate().map(|(index,(item,icons))| {
@@ -1135,13 +1172,21 @@ impl Render for MenuView {
                     MenuEntry::Separator => unreachable!(),
                 };
                 let update = p == 0 && matches!(item, MenuEntry::Action { id, .. } if Some(*id) == self.update_action);
-                let foreground = if disabled {color(Role::Text).alpha(0.3)} else if update || highlight {gpui::white()} else {color(Role::Text).alpha(0.8)};
+                let foreground = if disabled {
+                    disabled_text
+                } else if update {
+                    gpui::white()
+                } else if highlight {
+                    selected_text
+                } else {
+                    normal_text
+                };
                 let entity = cx.entity().downgrade();
                 let accessible_label = label.to_owned();
                 div().id(("menu-item",p*512+index)).relative().h(h).w_full().flex_none()
                     .flex().items_center().gap(zoom::pixels(window,4.))
                     .pl(zoom::pixels(window,if check_column { 4. } else { 12. })).pr(zoom::pixels(window,8.))
-                    .when(highlight && !update,|v| v.bg(gpui::black().alpha(0.7)))
+                    .when(highlight && !update, |v| v.bg(selection))
                     .text_color(foreground)
                     .when(update, |v| v.child(div().absolute().inset_0().left(zoom::pixels(window,4.)).right(zoom::pixels(window,4.))
                         .rounded(zoom::pixels(window,2.)).bg(Hsla::from(gpui::rgb(controls::UPDATE_GREEN))
@@ -1194,13 +1239,11 @@ impl Render for MenuView {
                             }))));
                         });
                     },|_,_,_,_| {}).absolute().size_full())
-                    .on_mouse_down(MouseButton::Left,cx.listener(move |this,_,window,cx| {
+                    .on_mouse_down(MouseButton::Left,cx.listener(move |this, event: &gpui::MouseDownEvent, window,cx| {
                         window.prevent_default();
+                        this.pointer = Some(event.position + this.bounds.origin);
                         this.armed = this.panels[p].enabled(index).then_some((p,index));
                         this.select(p,Some(index),window,cx);
-                    }))
-                    .on_mouse_up(MouseButton::Left,cx.listener(move |this,_,window,cx| {
-                        if this.armed.take() == Some((p,index)) {this.activate_index(p,index,window,cx);}
                         cx.notify();
                     })).into_any_element()
             }).collect::<Vec<_>>();
@@ -1274,13 +1317,6 @@ impl Render for MenuView {
                         this.running.set(false);
                         cx.defer(finish);
                     }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.armed = None;
-                    cx.notify();
                 }),
             )
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -1503,11 +1539,32 @@ fn install_deactivation_observer(running: Rc<Cell<bool>>, cx: &App) -> *mut Obje
 #[derive(Clone, Copy)]
 enum NativeGesture {
     Drag(gpui::Point<Pixels>),
-    Release(gpui::Point<Pixels>),
+    Release(Option<gpui::Point<Pixels>>),
 }
 
-unsafe fn menu_pointer(menu: *mut Object) -> gpui::Point<Pixels> {
-    let location: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventGetUnflippedLocation(event: *const std::ffi::c_void) -> NSPoint;
+}
+
+unsafe fn menu_event_position(
+    event: *mut Object,
+    target: *mut Object,
+    menu: *mut Object,
+) -> gpui::Point<Pixels> {
+    // AppKit can route a queued gesture to a different window. The Quartz
+    // event retains its original screen position.
+    let quartz: *const std::ffi::c_void = unsafe { msg_send![event, CGEvent] };
+    let location = if quartz.is_null() {
+        let point: NSPoint = unsafe { msg_send![event, locationInWindow] };
+        if target.is_null() {
+            point
+        } else {
+            unsafe { msg_send![target, convertPointToScreen: point] }
+        }
+    } else {
+        unsafe { CGEventGetUnflippedLocation(quartz) }
+    };
     let frame: NSRect = unsafe { msg_send![menu, frame] };
     point(
         px((location.x - frame.origin.x) as f32),
@@ -1529,7 +1586,7 @@ fn install_modal_monitor(
             let target: *mut Object = msg_send![event, window];
             if kind == 10 {
                 let flags: usize = msg_send![event, modifierFlags];
-                if flags & ((1 << 20) | (1 << 18)) != 0 {
+                if flags & ((1 << 20) | CONTROL_MODIFIER) != 0 {
                     return std::ptr::null_mut();
                 }
             }
@@ -1552,13 +1609,17 @@ fn install_modal_monitor(
                 }
                 return std::ptr::null_mut();
             }
-            if kind == 6 {
-                let position = menu_pointer(menu);
-                let _ = cx.update(|cx| opening_gesture(NativeGesture::Drag(position), cx));
-            }
-            if kind == 2 {
-                let position = menu_pointer(menu);
-                let _ = cx.update(|cx| opening_gesture(NativeGesture::Release(position), cx));
+            if matches!(kind, 2 | 6) {
+                let position = menu_event_position(event, target, menu);
+                let gesture = if kind == 2 {
+                    let flags: usize = msg_send![event, modifierFlags];
+                    // Match GPUI's macOS Control-click normalization.
+                    NativeGesture::Release((flags & CONTROL_MODIFIER == 0).then_some(position))
+                } else {
+                    NativeGesture::Drag(position)
+                };
+                let _ = cx.update(|cx| menu_gesture(gesture, cx));
+                return std::ptr::null_mut();
             }
             if target == menu || !(1..=12).contains(&kind) && !(17..=34).contains(&kind) {
                 return event;
@@ -1623,6 +1684,13 @@ mod tests {
         };
         assert!(!guest_menu_present(&disabled_popup, &same));
         assert!(!guest_menu_present(&text(), &same));
+    }
+
+    #[test]
+    fn content_origin_is_below_an_opaque_title_bar_only() {
+        let frame = Bounds::new(point(px(100.), px(50.)), size(px(640.), px(480.)));
+        assert_eq!(content_origin(frame, frame.size), frame.origin);
+        assert_eq!(content_origin(frame, size(px(640.), px(448.))), point(px(100.), px(82.)));
     }
 
     #[gpui::test]
@@ -1758,7 +1826,14 @@ mod tests {
                         point(px((bounds.x0 + 12.) as f32), px((bounds.y0 + 12.) as f32))
                     })
                     .unwrap();
-                visual.simulate_click(position, Default::default());
+                visual.simulate_mouse_down(position, MouseButton::Left, Default::default());
+                handle
+                    .update(&mut visual, |view, window, cx| {
+                        // Test windows do not have the native modal monitor.
+                        assert_eq!(view.armed, Some((0, 0)));
+                        view.release_press(Some(position), window, cx);
+                    })
+                    .unwrap();
             }
             handle
                 .update(&mut visual, |view, _, _| {
@@ -2208,14 +2283,37 @@ mod tests {
                 };
                 let first = at(view, 0);
                 let last = at(view, 2);
-                view.release_from_button(first, window, cx);
+                view.release_press(Some(first), window, cx);
                 assert_eq!(view.result.get(), None, "unarmed release cannot activate");
                 view.drag_from_button(first, window, cx);
-                view.release_from_button(last, window, cx);
+                view.release_press(Some(last), window, cx);
                 assert_eq!(view.result.get(), None, "release on another item cancels");
                 view.drag_from_button(first, window, cx);
-                view.release_from_button(first, window, cx);
+                view.release_press(Some(point(px(-1.), px(-1.))), window, cx);
+                assert!(view.armed.is_none(), "release outside the menu disarms the row");
+                view.drag_from_button(first, window, cx);
+                view.release_press(None, window, cx);
+                assert!(view.armed.is_none(), "Control-modified release disarms the row");
+                assert_eq!(view.result.get(), None);
+                view.drag_from_button(first, window, cx);
+                view.release_press(Some(first), window, cx);
                 assert_eq!(view.result.get(), Some(1));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn replacing_a_submenu_cancels_a_press_in_its_old_panel(cx: &mut gpui::TestAppContext) {
+        let handle = menu(cx);
+        handle
+            .update(cx, |view, window, cx| {
+                view.select(0, Some(1), window, cx);
+                view.open_child(0, window, cx);
+                assert_eq!(view.panels.len(), 2);
+                view.armed = Some((1, 0));
+                view.select(0, Some(0), window, cx);
+                assert_eq!(view.panels.len(), 1);
+                assert!(view.armed.is_none());
             })
             .unwrap();
     }
@@ -2289,7 +2387,7 @@ mod tests {
                     view.panels[0].row_top(0, window) - view.bounds.top() + px(23.),
                 );
                 view.drag_from_button(at, window, cx);
-                view.release_from_button(at, window, cx);
+                view.release_press(Some(at), window, cx);
                 assert_eq!(view.result.get(), Some(1), "the bottom of a 24dp row is clickable");
             })
             .unwrap();

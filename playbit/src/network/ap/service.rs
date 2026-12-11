@@ -12,9 +12,13 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 /// Bulk data frames retain flags zero. Optional extensions do not change this.
 pub const PROTOCOL: u8 = 1;
 pub const INCOMPATIBLE_FLAGS: u8 = 4;
+/// Largest released base64url batch inside the 88 KiB JSON record.
+pub const BLOBLOG_INLINE_BYTES: usize = (88 * 1024 - 2) * 3 / 4;
+pub const BLOBLOG_OBJECTS: &str = "bloblog-objects.v1";
 /// Exact optional AP support preconditions. Baseline algorithm names are separate.
 pub const OPTIONAL_FEATURES: &[&str] = &[
     "bloblog-append-v1",
+    BLOBLOG_OBJECTS,
     SHARED_SESSION,
     SESSION_PARTICIPANTS_ACL,
     WORLD_REPLICA,
@@ -38,7 +42,7 @@ pub use admission::{
     admit_request, validate_features,
 };
 pub use description::{DESCRIPTION_LIMIT, ServiceDescription};
-pub const INCOMPATIBLE_PROTOCOL: &str = "Playbit and its sync service need compatible updates before they can connect. Your saved data has been kept.";
+pub const INCOMPATIBLE_PROTOCOL: &str = "Playbit and its sync service need compatible updates to connect. Your saved data is still available.";
 
 pub const SHARED_SERVICE_UPGRADE_REQUIRED: &str = "This session needs an updated sync service. Your local data has been kept. Try again after the service is updated.";
 
@@ -117,6 +121,7 @@ pub(super) fn required_features(request: &ServiceRequest) -> &'static [&'static 
         }
         ServiceRequest::GetAccountDisplayNames { .. } => &[ACCOUNT_DISPLAY_NAMES],
         ServiceRequest::WorldReplica { .. } => &[WORLD_REPLICA],
+        ServiceRequest::GetBloblog { binary: true, .. } => &["bloblog-append-v1", BLOBLOG_OBJECTS],
         ServiceRequest::PublishBloblog { .. } | ServiceRequest::GetBloblog { .. } => {
             &["bloblog-append-v1"]
         }
@@ -145,7 +150,7 @@ pub fn request_with_features(
         body.push(b'}');
     }
     if body.len() > MAX_REQUEST_BYTES {
-        return Err("AP request exceeds limit".into());
+        return Err("The request to the sync service is too large.".into());
     }
     Ok(Frame::new(frame_type::DIRECT, PROTOCOL, [], SERVICE_DESTINATION, body)?)
 }
@@ -171,7 +176,7 @@ pub(crate) fn validated_response(
     operation_id: &str,
 ) -> Result<ServiceResponse> {
     if response.operation_id != operation_id {
-        return Err("AP response operation identity differs".into());
+        return Err("The ID in the sync service response doesn’t match the operation.".into());
     }
     if let Some(denial) = &response.denial {
         denial.validate()?;

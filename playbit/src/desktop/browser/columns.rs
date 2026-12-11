@@ -1,7 +1,9 @@
 //! Volume, content and permission headers align with the native titlebar.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::zoom::length as ui;
 use gpui::svg;
+use playbit_api::ui::ThemeColor;
 
 impl Browser {
     pub(super) fn column_header(
@@ -72,7 +74,7 @@ impl Browser {
             .map_or_else(|| "create-entry-menu".to_owned(), |id| format!("create-entry-menu-{id}"));
         let add = self.popup(
             &key,
-            "New entry",
+            "New Entry",
             disabled,
             &items,
             move |id, this, cx| match id {
@@ -218,7 +220,10 @@ impl Browser {
                     column.child(
                         self.text("entry-permissions-refresh", "Refreshing permissions…", cx)
                             .m(ui(12.))
-                            .text_color(gpui::black().alpha(0.5)),
+                            .text_color(theme_color_or(
+                                ThemeColor::TextSecondary,
+                                gpui::black().alpha(0.5),
+                            )),
                     )
                 });
         }

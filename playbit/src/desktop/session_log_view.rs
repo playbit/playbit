@@ -1,10 +1,12 @@
 //! Session log rows, timestamps, run markers, history, and scrolling.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::store::Id;
 use crate::ui::desktop::scrollbar::Scrollbars;
 use crate::ui::desktop::typography::tabular_numerals;
 use crate::ui::desktop::zoom::{length as ui, scaled};
 use gpui::{AvailableSpace, Pixels};
+use playbit_api::ui::ThemeColor;
 
 mod selection;
 
@@ -50,6 +52,7 @@ pub(super) struct LogView {
     timestamps: Arc<Vec<String>>,
     rows: Vec<RowContent>,
     layout_key: Option<(Pixels, Pixels, f32)>,
+    full_width_height: Option<(Pixels, Pixels, f32, Pixels)>,
     message_heights: Vec<Pixels>,
     // The final offset is the bottom of the last row.
     offsets: Vec<Pixels>,
@@ -76,6 +79,7 @@ impl LogView {
             timestamps: Arc::new(Vec::new()),
             rows: Vec::new(),
             layout_key: None,
+            full_width_height: None,
             message_heights: Vec::new(),
             offsets: Vec::new(),
             follow_pending: false,
@@ -159,6 +163,7 @@ impl LogView {
             }
         }
         self.rows = rows;
+        self.full_width_height = None;
         self.rebuild_selection_text();
         self.offsets.clear();
         let ids = Arc::make_mut(&mut self.text_ids);
@@ -179,6 +184,7 @@ impl LogView {
         self.timestamps = Arc::new(Vec::new());
         self.markers = Arc::new(Vec::new());
         self.rows.clear();
+        self.full_width_height = None;
         self.offsets.clear();
         self.message_heights.clear();
         self.follow_pending = false;
@@ -350,7 +356,12 @@ impl LogView {
             RowContent::Marker(marker_index) => {
                 let marker = &self.markers[marker_index];
                 if marker.kind == MarkerKind::Started {
-                    let rule = || div().flex_1().h(ui(1.)).bg(rgba(0x0000001a));
+                    let rule = || {
+                        div()
+                            .flex_1()
+                            .h(ui(1.))
+                            .bg(theme_color_or(ThemeColor::Separator, gpui::rgba(0x0000001a)))
+                    };
                     return container
                         .h(ui(32.))
                         .flex()
@@ -361,7 +372,10 @@ impl LogView {
                         .text_size(ui(11.))
                         .line_height(ui(16.))
                         .letter_spacing(scaled(window, 0.11))
-                        .text_color(rgba(0x0000004d))
+                        .text_color(theme_color_or(
+                            ThemeColor::TextSecondary,
+                            gpui::rgba(0x0000004d),
+                        ))
                         .child(rule())
                         .child(
                             tabular_numerals(self.selectable_text(
@@ -398,13 +412,13 @@ impl LogView {
             .text_size(ui(13.))
             .line_height(ui(20.))
             .letter_spacing(scaled(window, 0.13))
-            .text_color(rgba(if stopped {
-                0x0042c7b3
+            .text_color(if stopped {
+                theme_color_or(ThemeColor::FocusRing, rgba(0x0042c7b3))
             } else if error {
-                0xcc3333b3
+                theme::error_color(rgba(0xcc3333b3))
             } else {
-                0x000000b3
-            }))
+                theme_color_or(ThemeColor::Text, rgba(0x000000b3))
+            })
             .when(!timestamp.is_empty(), |row| {
                 row.child(
                     self.selectable_text(
@@ -415,11 +429,10 @@ impl LogView {
                     )
                     .flex_none()
                     .whitespace_nowrap()
-                    .text_color(rgba(if error {
-                        0xcc333380
-                    } else {
-                        0x00000059
-                    })),
+                    .text_color(theme_color_or(
+                        ThemeColor::TextSecondary,
+                        rgba(if error { 0xcc333380 } else { 0x00000059 }),
+                    )),
                 )
             })
             .child(
@@ -437,17 +450,14 @@ impl LogView {
             )
     }
 
-    fn viewport(
+    fn measure_rows(
         &mut self,
-        bounds: Bounds<Pixels>,
+        width: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let width =
-            (bounds.size.width - self.scrollbars.read(cx).gutter_width(window, cx)).max(px(0.));
+    ) -> Pixels {
         let key = (width, window.rem_size(), window.scale_factor());
-        let resized = self.layout_key != Some(key);
-        if resized {
+        if self.layout_key != Some(key) {
             self.layout_key = Some(key);
             self.message_heights.clear();
             self.offsets.clear();
@@ -477,8 +487,45 @@ impl LogView {
                 self.offsets.push(self.offsets[index] + height);
             }
         }
+        self.offsets[self.rows.len()] + scaled(window, 4.) * 2.
+    }
+
+    fn viewport(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let full_width = bounds.size.width;
+        let gutter = self.scrollbars.read(cx).gutter_width(window, cx);
+        let previous = self.layout_key;
         let inset = scaled(window, 4.);
-        let height = self.offsets[self.rows.len()] + inset * 2.;
+        let mut width = full_width;
+        if gutter > px(0.) {
+            // Long logs overflow even with every message on a single line. Only probe
+            // wrapping at full width when it can decide whether a rail is necessary.
+            let scale = window.scale_factor();
+            // Each measured message row can round down to a backing pixel.
+            let minimum_row = (scaled(window, 20.) * scale).floor() / scale;
+            let minimum = minimum_row * self.rows.len() as f32 + inset * 2.;
+            let fits = minimum <= bounds.size.height && {
+                let rem = window.rem_size();
+                let height = match self.full_width_height {
+                    Some((w, r, s, h)) if (w, r, s) == (full_width, rem, scale) => h,
+                    _ => {
+                        let h = self.measure_rows(full_width, window, cx);
+                        self.full_width_height = Some((full_width, rem, scale, h));
+                        h
+                    }
+                };
+                height <= bounds.size.height
+            };
+            if !fits {
+                width = (full_width - gutter).max(px(0.));
+            }
+        }
+        let height = self.measure_rows(width, window, cx);
+        let resized = self.layout_key != previous;
         let maximum = (height - bounds.size.height).max(px(0.));
         self.drag_scroll(bounds, window);
         let at_bottom = self.scroll.offset().y + self.scroll.max_offset().height <= px(0.5);
@@ -506,7 +553,7 @@ impl LogView {
         div()
             .size_full()
             .relative()
-            .bg(rgb(0xf6f6f6))
+            .bg(theme_color_or(ThemeColor::PanelBackground, gpui::rgb(0xf6f6f6)))
             .child(
                 div()
                     .id("session-log")
@@ -678,6 +725,7 @@ mod tests {
     #[gpui::test]
     fn messages_reflow_beside_the_timestamp_when_the_pane_resizes(cx: &mut gpui::TestAppContext) {
         // Inspect rendered text bounds at two widths, including the row after the wrap.
+        cx.set_auto_hide_scrollbars(false);
         cx.text_system()
             .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
                 "../../assets/JetBrainsMonoNL-Medium.ttf"
@@ -721,6 +769,8 @@ mod tests {
                             .bounds()
                             .unwrap()
                     };
+                    assert_eq!(view.scroll.max_offset().height, px(0.));
+                    assert_eq!(view.layout_key.unwrap().0, px(width));
                     let timestamp = bounds(&view.timestamps[0]);
                     let body = bounds(message);
                     let next = bounds("Next message");

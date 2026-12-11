@@ -428,7 +428,7 @@ fn missing_note_is_empty_and_preserves_typing_during_initial_load() {
         fixture.ready(1, Err(HostError::NotFound));
         assert_eq!(fixture.draft(), "First draft");
         assert!(fixture.text("0 bytes · Shared file"));
-        assert!(!fixture.text("Could not open or save the note: NotFound"));
+        assert!(!fixture.text("Couldn’t open or save the note: NotFound"));
         fixture.input(EventKind::Submit, 1, b"First draft");
         fixture.open(2, FILE_WRITE);
         fixture
@@ -436,7 +436,7 @@ fn missing_note_is_empty_and_preserves_typing_during_initial_load() {
         // Absence after a successful publication is a readback failure, not an empty note.
         fixture.ready(5, Err(HostError::NotFound));
         assert_eq!(fixture.draft(), "First draft");
-        assert!(fixture.text("Could not open or save the note: NotFound"));
+        assert!(fixture.text("Couldn’t open or save the note: NotFound"));
     }
 }
 #[test]
@@ -532,9 +532,9 @@ fn failed_file_keeps_loaded_note_and_draft_until_explicit_reload() {
                 recovery: None,
             }),
         );
-        assert!(
-            fixture.text("File unavailable. Reconnect and choose Reload to read current data.")
-        );
+        assert!(fixture.text(
+            "The file is unavailable. Reconnect and choose Reload to read the latest version."
+        ));
         assert_eq!(fixture.draft(), "Retained draft");
         assert!(fixture.text("Original"));
         let count = fixture.records.lock().unwrap().calls.len();

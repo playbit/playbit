@@ -81,6 +81,21 @@ fn launch_arguments(
     args
 }
 
+/// A wrapper takes its profile from its installation record, and Launch
+/// Services does not promise to pass the app's environment. Pass offline mode
+/// explicitly, or the wrapper refuses the app's offline engine or starts an
+/// online one.
+fn launch_environment(
+    profile: &Path,
+    offline: bool,
+) -> Result<Vec<(&'static str, String)>, String> {
+    if !offline {
+        return Ok(Vec::new());
+    }
+    let profile = profile.to_str().ok_or("The profile path is not UTF-8")?;
+    Ok(vec![(crate::engine::offline_mode::ENV, "1".into()), ("PLAYBIT_PROFILE", profile.into())])
+}
+
 pub(super) enum Outcome {
     Delivered,
     Rejected(String),
@@ -120,6 +135,7 @@ pub(super) fn arguments() -> Result<Vec<std::ffi::OsString>, String> {
 /// Called on a management worker, never on AppKit's main thread. AppKit invokes
 /// completion on a concurrent queue. A missing completion preserves reservation.
 pub(super) fn submit(
+    profile: &Path,
     bundle: &Path,
     instance: crate::store::Id,
     focus_window: bool,
@@ -129,6 +145,7 @@ pub(super) fn submit(
     let _submission = crate::trace::Span::new("guest.launch.submit");
     let path = bundle.to_str().ok_or("The app bundle path is not UTF-8")?;
     let arguments = launch_arguments(instance, focus_window, fuel_limit, incognito);
+    let environment = launch_environment(profile, crate::desktop::shell_view::offline_mode())?;
     let (send, receive) = mpsc::sync_channel(1);
     // SAFETY: the pool retains configuration inputs until dispatch; AppKit copies
     // the heap block and retains its inputs. Completion copies the borrowed error
@@ -146,6 +163,22 @@ pub(super) fn submit(
         let _: () = msg_send![config, setActivates: if focus_window { YES } else { NO }];
         let _: () = msg_send![config, setAddsToRecentItems: NO];
         let _: () = msg_send![config, setArguments: args];
+        if !environment.is_empty() {
+            let (keys, values): (Vec<_>, Vec<_>) = environment
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        NSString::alloc(nil).init_str(key).autorelease(),
+                        NSString::alloc(nil).init_str(value).autorelease(),
+                    )
+                })
+                .unzip();
+            let keys = NSArray::arrayWithObjects(nil, &keys);
+            let values = NSArray::arrayWithObjects(nil, &values);
+            let environment: id =
+                msg_send![class!(NSDictionary), dictionaryWithObjects: values forKeys: keys];
+            let _: () = msg_send![config, setEnvironment: environment];
+        }
         let completion = ConcreteBlock::new(move |app: id, error: id| {
             crate::trace::mark("guest.launch.callback");
             let outcome = if app != nil && error == nil {
@@ -246,6 +279,19 @@ mod tests {
         }
         let zero = intent(&["--gas-limit=0".into()], true).expect("explicit unlimited launch");
         assert_eq!(zero.fuel_limit, None);
+    }
+
+    #[test]
+    fn offline_mode_reaches_the_wrapper_with_its_profile() {
+        let profile = Path::new("/tmp/offline/profile");
+        assert!(launch_environment(profile, false).expect("online launch").is_empty());
+        assert_eq!(
+            launch_environment(profile, true).expect("UTF-8 profile"),
+            [
+                (crate::engine::offline_mode::ENV, "1".to_string()),
+                ("PLAYBIT_PROFILE", "/tmp/offline/profile".to_string())
+            ]
+        );
     }
 
     #[test]

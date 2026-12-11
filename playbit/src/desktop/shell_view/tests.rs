@@ -19,13 +19,13 @@ fn shell_zoom_scales_templates_modals_and_native_minimum(cx: &mut gpui::TestAppC
                 assert_eq!(window.min_size(), Some(sessions_min_size(scale)));
                 let template = window
                     .accessibility_nodes_for_test()
-                    .find(|(_, node)| node.label() == Some("Make an app"))
+                    .find(|(_, node)| node.label() == Some("Make an App…"))
                     .expect("welcome template")
                     .1
                     .bounds()
                     .expect("template bounds");
-                assert!((template.width() - f64::from(200. * scale)).abs() < 1.);
-                assert!((template.height() - f64::from(146. * scale)).abs() < 1.);
+                assert!((template.width() - f64::from(184. * scale)).abs() < 1.);
+                assert!((template.height() - f64::from(44. * scale)).abs() < 1.);
                 let example = window
                     .accessibility_nodes_for_test()
                     .find(|(_, node)| node.label() == Some("Little List"))
@@ -33,10 +33,10 @@ fn shell_zoom_scales_templates_modals_and_native_minimum(cx: &mut gpui::TestAppC
                     .1
                     .bounds()
                     .expect("example bounds");
-                assert!((example.width() - f64::from(96. * scale)).abs() < 1.);
-                assert!((example.height() - f64::from(80. * scale)).abs() < 1.);
-                assert!((template.x0 - example.x0 - f64::from(8. * scale)).abs() < 1.);
-                assert!((template.y0 - example.y0 - f64::from(140. * scale)).abs() < 2.);
+                assert!((example.width() - f64::from(124. * scale)).abs() < 1.);
+                assert!((example.height() - f64::from(100. * scale)).abs() < 1.);
+                assert!((template.x0 - example.x0).abs() < 1.);
+                assert!(template.y0 - example.y1 >= f64::from(24. * scale));
             })
             .unwrap();
         host.update(cx, |host, cx| host.open_join_dialog(cx));
@@ -96,7 +96,10 @@ fn sign_out_confirmation_cancels_without_changing_the_account(cx: &mut gpui::Tes
     });
     assert_eq!(
         cx.pending_prompt(),
-        Some(("Sign out?".into(), "Signing out leaves all local data as is".into()))
+        Some((
+            "Sign out?".into(),
+            "Your local data stays on this device when you sign out.".into()
+        ))
     );
     cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
@@ -120,6 +123,7 @@ fn saved_status(mut status: serde_json::Value) -> super::WorkerResponse {
             sessions
                 .iter()
                 .map(|session| super::SessionRow {
+                    app: test_support::app_identity(),
                     reference: String::new(),
                     id: session["id"].as_str().unwrap().into(),
                     resolved_build_id: session["resolved_build_id"].as_str().unwrap_or("").into(),
@@ -501,7 +505,7 @@ fn engine_startup_timeout_shows_a_dialog_without_an_account_window(cx: &mut gpui
     let (title, body) =
         alert::message(Kind::EngineStartup, error, std::path::Path::new("/profile"));
     assert_eq!(title, "Playbit couldn’t start its background engine");
-    assert!(body.contains("startup timed out"));
+    assert!(body.contains("took too long to start"));
     assert!(body.contains("Login Items & Extensions"));
 }
 
@@ -649,7 +653,7 @@ fn status_refresh_preserves_welcome_and_invitation_navigation(cx: &mut gpui::Tes
                 assert!(
                     window
                         .accessibility_nodes_for_test()
-                        .any(|(_, node)| node.value() == Some("New session"))
+                        .any(|(_, node)| node.value() == Some("New Session"))
                 );
             })
             .unwrap()
@@ -807,7 +811,7 @@ fn welcome_leaves_paused_and_pending_open_without_canceling_other_apps(
                     assert!(
                         window
                             .accessibility_nodes_for_test()
-                            .any(|(_, node)| node.value() == Some("New session"))
+                            .any(|(_, node)| node.value() == Some("New Session"))
                     );
                 })
                 .unwrap()
@@ -852,6 +856,7 @@ fn cli_url_registers_open_intent_before_worker_response(cx: &mut gpui::TestAppCo
             initialized: true,
         };
         host.sessions = vec![SessionRow {
+            app: test_support::app_identity(),
             reference: String::new(),
             id: id.clone(),
             resolved_build_id: String::new(),

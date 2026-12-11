@@ -7,6 +7,52 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+pub(super) fn guest_operations(owned_files: bool) -> &'static [Opcode] {
+    let operations: &'static [Opcode] = &[
+        Opcode::ChannelOpen,
+        Opcode::ChannelBegin,
+        Opcode::ChannelTake,
+        Opcode::BloblogAppendBegin,
+        Opcode::BloblogAppendTake,
+        Opcode::BloblogReadBegin,
+        Opcode::BloblogReadTake,
+        Opcode::KvKeysBegin,
+        Opcode::KvKeysTake,
+        Opcode::KvReadBegin,
+        Opcode::KvReadTake,
+        Opcode::KvPutBegin,
+        Opcode::KvPutTake,
+        Opcode::KvDeleteBegin,
+        Opcode::KvDeleteTake,
+        Opcode::EntryResolveBegin,
+        Opcode::EntryResolveTake,
+        Opcode::FileReadBegin,
+        Opcode::FileReadTake,
+        Opcode::FileWriteBegin,
+        Opcode::FileWriteTake,
+        Opcode::FileOpenBegin,
+        Opcode::FileOpenTake,
+        Opcode::FileStatusBegin,
+        Opcode::FileStatusTake,
+        Opcode::FileCloseBegin,
+        Opcode::FileCloseTake,
+        Opcode::FileListOpenBegin,
+        Opcode::FileListOpenTake,
+        Opcode::FileListNextBegin,
+        Opcode::FileListNextTake,
+        Opcode::FileListClose,
+        Opcode::OperationDispose,
+    ];
+    if owned_files {
+        return operations;
+    }
+    let owned = operations
+        .iter()
+        .position(|op| *op == Opcode::FileOpenBegin)
+        .expect("owned File operations follow the shared data operations");
+    &operations[..owned]
+}
+
 #[derive(Clone)]
 pub struct DataHost {
     pub store: Arc<LocalStore>,
@@ -41,6 +87,24 @@ impl Host for DataHost {
             .map_err(error)?;
         Err(HostError::Unavailable)
     }
+    fn bloblog_read_chunk(
+        &mut self,
+        entry: crate::runtime::host::EntryAddress,
+        cursor: Option<&crate::store::bloblog::Cursor>,
+        offset: u64,
+    ) -> HostResult<Vec<u8>> {
+        let entry = database_address(entry)?;
+        let frame = self
+            .store
+            .bloblog_guest_read(&self.access, entry.volume, entry.entry, cursor, offset)
+            .map_err(error)?;
+        if playbit_api::abi::bloblog::decode_page(&frame)?.entries.len() == 0
+            && !self.store.is_incognito()
+        {
+            return Err(HostError::Unavailable);
+        }
+        Ok(frame)
+    }
     fn bloblog_read(
         &mut self,
         entry: crate::runtime::host::EntryAddress,
@@ -49,7 +113,13 @@ impl Host for DataHost {
         let entry = database_address(entry)?;
         let page = self
             .store
-            .bloblog_get(&self.access, entry.volume, entry.entry, cursor)
+            .bloblog_get_limited(
+                &self.access,
+                entry.volume,
+                entry.entry,
+                cursor,
+                crate::runtime::host::MAX_RETAINED_DATA_BYTES as u64,
+            )
             .map_err(error)?;
         if page.entries.is_empty() && !self.store.is_incognito() {
             return Err(HostError::Unavailable);

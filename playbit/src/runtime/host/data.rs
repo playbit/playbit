@@ -2,7 +2,7 @@
 //! No guest pointers, storage transactions or process ownership live here.
 use super::{FileChunk, HostError, HostResult, Id, VolumeRights};
 #[path = "data_bloblog.rs"]
-#[cfg(any(target_arch = "wasm32", feature = "wasm-runtime", feature = "native-runtime"))]
+#[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
 mod bloblog;
 #[path = "data_kv.rs"]
 #[cfg(any(target_arch = "wasm32", feature = "wasm-runtime", feature = "native-runtime"))]
@@ -208,6 +208,12 @@ pub enum DataOperation {
         log: [u8; 15],
         cursor: Option<crate::store::bloblog::Cursor>,
     },
+    BloblogReadChunk {
+        #[cfg_attr(feature = "app-host", serde(with = "crate::identifier::serde"))]
+        log: [u8; 15],
+        cursor: Option<crate::store::bloblog::Cursor>,
+        offset: u64,
+    },
     ChannelEvents {
         instance: [u8; 16],
     },
@@ -262,6 +268,7 @@ pub enum DataResult {
     ChannelEvents(Vec<crate::session_channel::Event>),
     ChannelCompleted,
     BloblogCachedEnd,
+    BloblogFrame(Vec<u8>),
 }
 
 #[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
@@ -321,6 +328,7 @@ impl DataCall {
             ) => self.validate_kv_result(result),
             (
                 DataOperation::BloblogAppend { .. }
+                | DataOperation::BloblogReadChunk { .. }
                 | DataOperation::BloblogRead { .. }
                 | DataOperation::InspectBloblog { .. },
                 _,
@@ -391,6 +399,9 @@ impl DataCall {
             DataOperation::BloblogAppend { log, append_id, blobs } => DataResult::BloblogAppended(
                 host.bloblog_append(address(volume, *log), *append_id, blobs)?,
             ),
+            DataOperation::BloblogReadChunk { log, cursor, offset } => DataResult::BloblogFrame(
+                host.bloblog_read_chunk(address(volume, *log), cursor.as_ref(), *offset)?,
+            ),
             DataOperation::BloblogRead { log, cursor } => {
                 DataResult::BloblogPage(host.bloblog_read(address(volume, *log), cursor.as_ref())?)
             }
@@ -417,6 +428,7 @@ impl DataOperation {
             | Self::FileWrite { entry_id, .. }
             | Self::FileTransferStart { entry_id, .. } => Some(*entry_id),
             Self::BloblogAppend { log, .. }
+            | Self::BloblogReadChunk { log, .. }
             | Self::BloblogRead { log, .. }
             | Self::InspectBloblog { log, .. } => Some(*log),
             _ => None,
@@ -437,7 +449,9 @@ impl DataOperation {
             Self::FileTransferChunk { .. } => DataKind::FileTransferChunk,
             Self::FileTransferCommit { .. } => DataKind::FileTransferCommit,
             Self::BloblogAppend { .. } => DataKind::BloblogAppend,
-            Self::BloblogRead { .. } | Self::InspectBloblog { .. } => DataKind::BloblogRead,
+            Self::BloblogReadChunk { .. }
+            | Self::BloblogRead { .. }
+            | Self::InspectBloblog { .. } => DataKind::BloblogRead,
             Self::ChannelEvents { .. } => DataKind::ChannelEvents,
             Self::ChannelCommand { .. } => DataKind::ChannelCommand,
         }
@@ -493,7 +507,14 @@ impl DataOperation {
             Self::BloblogAppend { blobs, .. } => {
                 playbit_api::abi::bloblog::validate_lengths(blobs.iter().map(Vec::len))
             }
-            Self::BloblogRead { cursor, .. } | Self::InspectBloblog { cursor, .. } => {
+            Self::BloblogReadChunk { cursor, offset, .. }
+                if *offset > u64::from(u32::MAX) || (*offset != 0 && cursor.is_none()) =>
+            {
+                Err(HostError::InvalidArgument)
+            }
+            Self::BloblogReadChunk { cursor, .. }
+            | Self::BloblogRead { cursor, .. }
+            | Self::InspectBloblog { cursor, .. } => {
                 if let Some(cursor) = cursor {
                     crate::store::bloblog::Cursor::validate(cursor.as_str())
                         .map_err(|_| HostError::InvalidArgument)?;

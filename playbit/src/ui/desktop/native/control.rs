@@ -53,6 +53,9 @@ struct Snapshot {
     next: u64,
     handle: Option<Handle>,
     failure: Option<String>,
+    /// The engine admitted this owner but its app never opened. Its log, its
+    /// failure and Quit remain; it has no interface to wait for or show.
+    unopened: bool,
     quitting: bool,
 }
 fn retain_logs(logs: &mut Vec<app_control::LogEntry>) {
@@ -63,6 +66,10 @@ fn retain_logs(logs: &mut Vec<app_control::LogEntry>) {
         first += 1;
     }
     logs.drain(..first);
+}
+fn unopened_error(state: &Snapshot) -> String {
+    let failure = state.failure.as_deref().unwrap_or_default();
+    format!("This app instance could not open. Quit it before opening its session again: {failure}")
 }
 #[derive(Clone)]
 pub(super) struct Publisher {
@@ -82,6 +89,7 @@ impl Publisher {
             next: 0,
             handle: Some(handle),
             failure: None,
+            unopened: false,
             quitting: false,
         };
         drop(state);
@@ -114,6 +122,29 @@ impl Publisher {
         drop(state);
         self.notify();
     }
+    /// The engine admitted this owner but its app could not open. Tools address
+    /// the owner by `generation`, so they can read the failure and ask for Quit.
+    pub fn unopened(&self, generation: u64, build: String, error: &str) {
+        let message = super::super::alert::bounded_failure_details(error);
+        let mut state = self.snapshot.lock().expect("app control snapshot lock poisoned");
+        *state = Snapshot {
+            generation,
+            build,
+            scene: Arc::new(vec![]),
+            legacy_canvas_input: false,
+            logs: vec![app_control::LogEntry::recorded(
+                message.clone(),
+                app_control::LogSeverity::Error,
+            )],
+            next: 1,
+            handle: None,
+            failure: Some(message),
+            unopened: true,
+            quitting: false,
+        };
+        drop(state);
+        self.notify();
+    }
     pub fn stopped(&self, error: Option<&str>) {
         let mut state = self.snapshot.lock().expect("app control snapshot lock poisoned");
         state.handle = None;
@@ -135,6 +166,10 @@ impl Publisher {
         let state = self.snapshot.lock().expect("app control snapshot lock poisoned");
         match wait {
             Wait::Build(build) => {
+                // A later owner generation can only follow this owner's quit.
+                if state.unopened && state.generation <= generation {
+                    return Err(unopened_error(&state).into());
+                }
                 if state.generation < generation {
                     return Ok(None);
                 }
@@ -188,6 +223,7 @@ impl Publisher {
             }
         }
     }
+    #[allow(deprecated, reason = "The host keeps serving released canvas input.")]
     fn respond(
         &self,
         generation: u64,
@@ -283,6 +319,9 @@ impl Publisher {
                 Ok(Reply::Accepted { instance: self.instance, generation })
             }
             Operation::Show { presentation } => {
+                if state.unopened {
+                    return Err(unopened_error(&state).into());
+                }
                 if state.quitting {
                     return Err("The app is quitting; its interface was not restored".into());
                 }
@@ -341,6 +380,7 @@ impl Server {
                 next: 0,
                 handle: None,
                 failure: None,
+                unopened: false,
                 quitting: false,
             })),
             poller: Arc::new(Poller::new()?),
@@ -916,6 +956,7 @@ mod tests {
                 next: 0,
                 handle: None,
                 failure: None,
+                unopened: false,
                 quitting: false,
             })),
             poller: Arc::new(Poller::new().unwrap()),
@@ -964,6 +1005,7 @@ mod tests {
                 next: 0,
                 handle: None,
                 failure: None,
+                unopened: false,
                 quitting: false,
             })),
             poller: Arc::new(Poller::new().unwrap()),

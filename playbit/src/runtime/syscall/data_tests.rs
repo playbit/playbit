@@ -131,11 +131,19 @@ fn named_presentation_features_participate_in_admission_and_discovery() {
     let scene = view.finish();
     assert_eq!(control::view_submit(&mut admitted, &scene), Ok(()));
 
+    // The refusal names a feature this host lacks, not one it has.
+    let refused = State::new(context.clone(), Box::new(Features(&[CANVAS_PIXELS_FEATURE])))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        features
+            .iter()
+            .any(|name| *name != CANVAS_PIXELS_FEATURE && refused.contains(&format!("`{name}`"))),
+        "{refused}"
+    );
+    assert!(!refused.contains(&format!("`{CANVAS_PIXELS_FEATURE}`")), "{refused}");
     let pixels_only = Features(&[CANVAS_PIXELS_FEATURE]);
-    assert!(matches!(
-        crate::runtime::instance::validate_context(&context, &pixels_only),
-        Err(HostError::Unsupported)
-    ));
     let mut ordinary = State::new(baseline.context.clone(), Box::new(pixels_only)).unwrap();
     assert_eq!(control::view_submit(&mut ordinary, &scene), Err(HostError::Unsupported));
 

@@ -7,8 +7,14 @@ fn every_file_boundary_retains_identity_and_recovers_without_replacing_edits() {
     // the first intent before any manifest, and every individual publication.
     let install = fixture();
     let executable = install.path().join("Playbit.app/Contents/MacOS/pb");
-    let paths =
-        template("Recovery", "recovery", &executable, playbit::package::Language::Rust).unwrap();
+    let paths = template(
+        "Recovery",
+        "recovery".into(),
+        &executable,
+        playbit::package::Language::Rust,
+        Template::List,
+    )
+    .unwrap();
     let mut failures =
         vec![INTENT.to_string(), "writing:.pb-init.json".into(), "published:.pb-init.json".into()];
     for path in paths.keys() {
@@ -50,6 +56,68 @@ fn every_file_boundary_retains_identity_and_recovers_without_replacing_edits() {
         resumed.validate().unwrap();
         assert_eq!(resumed.original_manifest().unwrap().app_id, root);
         assert_eq!(fs::read_to_string(source.path().join("src/app.rs")).unwrap(), "// User work\n");
+    }
+}
+
+#[test]
+fn selected_starter_survives_an_interrupted_attempt() {
+    // The intent retains the chosen starter's files and name. A retry completes
+    // that starter and refuses a different one instead of mixing two projects.
+    fn begin<'a>(
+        source: &'a Path,
+        starter: Option<Template>,
+        executable: &Path,
+    ) -> Result<Initialization<'a>> {
+        Initialization::begin_with_language(source, None, None, None, starter, executable, source)
+    }
+    let install = fixture();
+    let executable = install.path().join("Playbit.app/Contents/MacOS/pb");
+    for (starter, features) in [
+        (Template::Canvas, &["ui.canvas.pixels.v1", "ui.canvas.viewport.v1", "ui.input.v1"][..]),
+        (
+            Template::Multiplayer,
+            &[
+                "display-names.v1",
+                "identity.read",
+                "presence.read",
+                "session.channel",
+                "session.channel.begin",
+                "session.channel.take",
+                "session.read",
+                "ui.canvas.clear.v1",
+                "ui.canvas.pixels.v1",
+                "ui.canvas.window.v1",
+                "ui.input.v1",
+                "ui.window.style.v1",
+            ][..],
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path();
+        INTERRUPT.with_borrow_mut(|value| *value = "src/app.rs".into());
+        let interrupted =
+            begin(source, Some(starter), &executable).and_then(|mut attempt| attempt.scaffold());
+        INTERRUPT.with_borrow_mut(String::clear);
+        assert!(interrupted.is_err());
+        let other = if starter == Template::Canvas { Template::List } else { Template::Canvas };
+        let error = begin(source, Some(other), &executable).err().unwrap().to_string();
+        assert!(error.contains("retry without --template"), "{error}");
+        for retry in [None, Some(starter)] {
+            let mut resumed = begin(source, retry, &executable).unwrap();
+            resumed.scaffold().unwrap();
+            let (manifest, root) = resumed.validate().unwrap();
+            assert_eq!(manifest.required_host_features, features);
+            assert!(root.databases.is_empty() && root.blobs.is_empty());
+        }
+        assert!(!source.join("src/schema.rs").exists());
+        assert_eq!(source.join("src/room.rs").is_file(), starter == Template::Multiplayer);
+        let declaration: serde_json::Value = serde_json::from_slice(
+            &fs::read(source.join(playbit::package::VOLUME_INITIALIZERS_FILE)).unwrap(),
+        )
+        .unwrap();
+        // The room's channel publishes its session through the per-session Shared volume.
+        let role = if starter == Template::Multiplayer { "session" } else { "root" };
+        assert_eq!(declaration.as_object().unwrap().keys().collect::<Vec<_>>(), [role]);
     }
 }
 

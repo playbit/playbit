@@ -231,7 +231,7 @@ impl IosState {
                                     retained_developer =
                                         Some(developer::Payload::Display { build: build_id, name })
                                 }
-                                _ => return Err("unsupported iOS developer reply".into()),
+                                _ => return Err("This version of Playbit can’t handle this iOS developer response.".into()),
                             }
                             Ok(())
                         }
@@ -328,7 +328,7 @@ impl IosState {
                             Ok(())
                         }
                         Reply::Error { error } => Err(error.into()),
-                        _ => Err("unsupported iOS runtime reply".into()),
+                        _ => Err("This version of Playbit can’t handle this iOS runtime response.".into()),
                     }
                 }),
             )
@@ -365,7 +365,7 @@ fn owner_response(action: impl FnOnce() -> Result<ReplyData, String>) -> *mut Io
     let mut data =
         action().unwrap_or_else(|error| ReplyData { error: Some(error), ..ReplyData::default() });
     let error_code = if data.error.as_deref() == Some("corrupt_store") {
-        data.error = Some("The local store is corrupt.".into());
+        data.error = Some("The data store on this device is damaged.".into());
         2
     } else {
         1
@@ -450,7 +450,7 @@ pub unsafe extern "C" fn pb_ios_reply_completion(reply: *const IosReply) -> IosC
             request_id: 0,
             has_response: 0,
             error_code: 1,
-            error: c"missing reply".as_ptr(),
+            error: c"Missing reply".as_ptr(),
             background_error: std::ptr::null(),
         };
     };
@@ -527,7 +527,7 @@ fn bounded_error(error: String) -> CString {
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 unsafe fn string<'a>(value: *const c_char) -> Result<&'a str, String> {
     if value.is_null() {
-        return Err("missing string argument".into());
+        return Err("Missing string argument".into());
     }
     unsafe { CStr::from_ptr(value) }.to_str().map_err(|e| e.to_string())
 }
@@ -547,14 +547,14 @@ pub unsafe extern "C" fn pb_ios_open(
     let _timing = crate::trace::Span::new("ios.open");
     owner_response(|| {
         if output.is_null() {
-            return Err("missing output handle".into());
+            return Err("Missing output handle".into());
         }
         unsafe {
             *output = std::ptr::null_mut();
         }
         let profile = unsafe { string(profile)? };
         if !std::path::Path::new(profile).is_absolute() {
-            return Err("profile must be an absolute path".into());
+            return Err("Use an absolute path for the profile.".into());
         }
         let channel = match channel {
             0 => crate::release_channel::ReleaseChannel::Public,
@@ -610,26 +610,30 @@ pub unsafe extern "C" fn pb_ios_open(
                     .read_to_end(&mut bytes)
                     .map_err(|e| e.to_string())?;
                 if bytes.len() > 32768 {
-                    return Err("qualification AP configuration is too large".into());
+                    return Err(
+                        "The sync server configuration for qualification is too large.".into()
+                    );
                 }
                 let value: serde_json::Value =
                     serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                 let address: std::net::SocketAddr = value["address"]
                     .as_str()
-                    .ok_or("missing qualification address")?
+                    .ok_or("Missing qualification address")?
                     .parse()
                     .map_err(|_| "invalid qualification address")?;
                 let local = address.ip().is_loopback()
                     || matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_private());
                 if !local {
-                    return Err("qualification AP must be loopback or private LAN".into());
+                    return Err("For qualification, use a sync server on the loopback interface or a private LAN.".into());
                 }
                 let certificate: Vec<u8> = serde_json::from_value(value["certificate"].clone())
                     .map_err(|e| e.to_string())?;
                 engine
                     .remote
                     .as_mut()
-                    .ok_or("qualification AP requires idle network")?
+                    .ok_or(
+                        "Wait for network activity to finish before qualifying the sync server.",
+                    )?
                     .set_test_transport(crate::network::ap::ClientConfig::new(
                         address,
                         "localhost",
@@ -688,13 +692,13 @@ pub unsafe extern "C" fn pb_ios_app_input(
     data_len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         if !(16..=22).contains(&instance_len)
             || instance.is_null()
             || data_len > playbit_api::abi::syscall::MAX_EVENT_BYTES
             || (data_len != 0 && data.is_null())
         {
-            return Err("invalid input byte spans".into());
+            return Err("Invalid input byte spans".into());
         }
         let instance = unsafe { std::slice::from_raw_parts(instance, instance_len) };
         let instance = std::str::from_utf8(instance).map_err(|_| "invalid instance UTF-8")?;
@@ -725,9 +729,9 @@ pub unsafe extern "C" fn pb_ios_completion_descriptor(
 ) -> *mut c_char {
     use std::os::fd::IntoRawFd;
     native_result(|| {
-        let output = unsafe { output.as_mut() }.ok_or("missing descriptor output")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing descriptor output")?;
         *output = -1;
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         *output = state
             .engine
@@ -745,7 +749,7 @@ pub unsafe extern "C" fn pb_ios_completion_descriptor(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_complete_background(handle: *mut IosEngine) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         Ok(state.advance(true))
     })
@@ -759,14 +763,14 @@ pub unsafe extern "C" fn pb_ios_complete_background(handle: *mut IosEngine) -> *
 pub unsafe extern "C" fn pb_ios_suspend(handle: *mut IosEngine) -> *mut c_char {
     crate::trace::mark("ios.suspending");
     native_result(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         state.active = false;
         state.reclamation.set_active(false);
         let crate::engine::reply::Reply::Transfer { transfer } =
             state.engine.dispatch_reply(Request::CancelTransfer).map_err(|e| e.to_string())?
         else {
-            return Err("unexpected cancel-transfer reply".into());
+            return Err("Unexpected cancel-transfer reply".into());
         };
         if transfer.kind != crate::engine::reply::TransferKind::Canceling {
             state.engine.dispatch_reply(Request::Disconnect).map_err(|e| e.to_string())?;
@@ -783,7 +787,7 @@ pub unsafe extern "C" fn pb_ios_suspend(handle: *mut IosEngine) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_wake(handle: *mut IosEngine) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         Ok(state.advance(false))
     })
@@ -796,10 +800,10 @@ pub unsafe extern "C" fn pb_ios_wake(handle: *mut IosEngine) -> *mut IosReply {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_delivery_ready(handle: *mut IosEngine) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         if state.delivery_ready {
-            return Err("no iOS response awaits delivery".into());
+            return Err("No iOS response is waiting to be delivered.".into());
         }
         state.delivery_ready = true;
         Ok(state.advance(false))
@@ -812,7 +816,7 @@ pub unsafe extern "C" fn pb_ios_delivery_ready(handle: *mut IosEngine) -> *mut I
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_resume(handle: *mut IosEngine) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         if !state.active {
             state.active = true;
@@ -828,7 +832,7 @@ pub unsafe extern "C" fn pb_ios_resume(handle: *mut IosEngine) -> *mut IosReply 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_stop_for_sign_out(handle: *mut IosEngine) -> *mut c_char {
     native_result(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let IosState { owner, engine, .. } = &mut *state;
@@ -859,7 +863,7 @@ pub unsafe extern "C" fn pb_ios_keep_profile(profile: *const c_char) -> *mut c_c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_stop_for_replacement(handle: *mut IosEngine) -> *mut c_char {
     native_result(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         if !state.engine.replacement_required() {
             return Err("No account replacement is waiting for confirmation".into());
@@ -956,7 +960,7 @@ fn project(view: &ViewNode) -> Result<Value, String> {
             }).collect();
             json!({"kind":"canvas","id":id,"width":width,"height":height,"frames":*frames as u32,"items":items})
         }
-        _ => return Err("This iPhone renderer does not support the submitted control".into()),
+        _ => return Err("This iPhone can’t display the control the app requested.".into()),
     })
 }
 
@@ -976,7 +980,7 @@ fn qualification_offline_transport(engine: &mut Engine) -> Result<std::net::UdpS
     engine
         .remote
         .as_mut()
-        .ok_or("qualification starts before network work")?
+        .ok_or("Start qualification before network activity begins.")?
         .set_test_transport(config);
     Ok(offline)
 }
@@ -995,7 +999,7 @@ pub unsafe extern "C" fn pb_ios_qualification_seed(
     session_list: u8,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = handle.0.lock().map_err(|_| "runtime lock poisoned")?;
         let engine = &mut state.engine;
         let _offline_transport = qualification_offline_transport(engine)?;
@@ -1254,7 +1258,7 @@ mod tests {
             assert_eq!(completion.error_code, 2);
             assert_eq!(
                 CStr::from_ptr(completion.error).to_str().unwrap(),
-                "The local store is corrupt."
+                "The data store on this device is damaged."
             );
             pb_ios_reply_free(reply);
             assert_eq!(pb_ios_reply_completion(std::ptr::null()).error_code, 1);
@@ -1352,7 +1356,10 @@ mod tests {
         let error = unsafe { pb_ios_completion_descriptor(std::ptr::null_mut(), &mut descriptor) };
         assert_eq!(descriptor, -1);
         assert!(!error.is_null());
-        assert_eq!(unsafe { CStr::from_ptr(error) }.to_str().unwrap(), "local runtime is closed");
+        assert_eq!(
+            unsafe { CStr::from_ptr(error) }.to_str().unwrap(),
+            "The local runtime is closed."
+        );
         unsafe { pb_ios_string_free(error) };
         let error = unsafe { pb_ios_suspend(std::ptr::null_mut()) };
         assert!(!error.is_null());
@@ -2112,7 +2119,7 @@ mod tests {
                     data_len,
                 ))
             };
-            assert_eq!(result["error"], "invalid input byte spans");
+            assert_eq!(result["error"], "Invalid input byte spans");
         }
         assert_eq!(unsafe { request(handle, json!({"op":"status"})) }["ok"], true);
         unsafe { pb_ios_close(handle) };
@@ -2127,7 +2134,7 @@ mod tests {
         for count in [1, 257, usize::MAX] {
             assert_eq!(
                 unsafe { take(pb_ios_order_sessions(handle, 1, std::ptr::null(), count)) }["error"],
-                "invalid session order span"
+                "Invalid session order span"
             );
         }
         let version = crate::identifier::encode(&[0xaa; 32]);
@@ -2144,7 +2151,7 @@ mod tests {
                         count,
                     ))
                 }["error"],
-                "invalid personal-volume spans"
+                "Invalid personal-volume spans"
             );
         }
         let volume = crate::identifier::encode(&[0xbb; 16]);
@@ -2160,7 +2167,7 @@ mod tests {
                     1,
                 ))
             }["error"],
-            "invalid write flag"
+            "Invalid write flag"
         );
 
         assert_eq!(

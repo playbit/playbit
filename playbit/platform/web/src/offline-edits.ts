@@ -15,10 +15,10 @@ export function showOfflineEdits(container: HTMLElement, identity: RuntimeIdenti
         const node = document.createElement('label'); node.append(text, control); return node;
     };
     const button = (text: string) => { const node = document.createElement('button'); node.textContent = text; node.type = 'button'; return node; };
-    const load = button('Load offline edits'), next = button('Next saved set'), restore = button('Restore as new entry');
+    const load = button('Load Offline Edits'), next = button('Next Saved Set'), restore = button('Restore as New Entry');
     restore.type = 'submit'; next.disabled = true; restore.disabled = true; entries.size = 6;
     const description = document.createElement('p');
-    description.textContent = 'Recover edits kept on this web browser after sharing permissions changed. Restore creates a separate entry; the saved edits remain available.';
+    description.textContent = 'Recover edits saved in this browser after your sharing permissions changed. Restoring creates a new entry and keeps your original edits.';
     const choices = [{ id: identity.shared ?? identity.root, name: 'App data' }, ...personal];
     for (const item of choices) { const option = new Option(item.name || 'Untitled volume', item.id); volume.add(option); }
     const rows = document.createElement('div'); rows.className = 'row'; rows.append(load, next);
@@ -42,7 +42,7 @@ export function showOfflineEdits(container: HTMLElement, identity: RuntimeIdenti
             for (const item of items) entries.add(new Option(`${item.entry.name}${item.entry.deleted ? ' (deleted)' : ''}`, item.entry.id));
             if (items.length) entries.selectedIndex = 0;
             name.value = selected() ? `Recovered/${selected().entry.name}` : '';
-            message.textContent = items.length ? 'Choose an entry and a new name.' : cursor ? 'No readable entries in this saved set.' : after ? 'No more saved edits on this web browser.' : 'No saved edits on this web browser.';
+            message.textContent = items.length ? 'Choose an entry and a new name.' : cursor ? 'This set has no readable entries.' : after ? 'No more saved edits in this browser.' : 'No saved edits in this browser.';
         } catch (error) { message.textContent = (error as Error).message; }
         finally { busy = false; ready(); }
     };
@@ -53,7 +53,7 @@ export function showOfflineEdits(container: HTMLElement, identity: RuntimeIdenti
         busy = true; ready(); message.textContent = 'Restoring saved edits…';
         try {
             await call('offline_restore', { volume: volume.value, cut: item.cursor.cut, entry: item.entry.id, name: name.value });
-            message.textContent = `Restored as “${name.value}”. The original saved edits are retained.`;
+            message.textContent = `Restored as “${name.value}”. Your original edits are still available.`;
         } catch (error) { message.textContent = (error as Error).message; }
         finally { busy = false; ready(); }
     };

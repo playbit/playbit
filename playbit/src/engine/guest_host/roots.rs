@@ -617,43 +617,6 @@ pub(super) fn dispose(state: &mut super::State, lane: &mpsc::SyncSender<LaneWork
     }
 }
 
-pub(super) const OPERATIONS: &[crate::runtime::syscall::Opcode] = &[
-    crate::runtime::syscall::Opcode::ChannelOpen,
-    crate::runtime::syscall::Opcode::ChannelBegin,
-    crate::runtime::syscall::Opcode::ChannelTake,
-    // The same data operations plus the complete owned File surface.
-    crate::runtime::syscall::Opcode::KvKeysBegin,
-    crate::runtime::syscall::Opcode::KvKeysTake,
-    crate::runtime::syscall::Opcode::KvReadBegin,
-    crate::runtime::syscall::Opcode::KvReadTake,
-    crate::runtime::syscall::Opcode::KvPutBegin,
-    crate::runtime::syscall::Opcode::KvPutTake,
-    crate::runtime::syscall::Opcode::KvDeleteBegin,
-    crate::runtime::syscall::Opcode::KvDeleteTake,
-    crate::runtime::syscall::Opcode::EntryResolveBegin,
-    crate::runtime::syscall::Opcode::EntryResolveTake,
-    crate::runtime::syscall::Opcode::FileReadBegin,
-    crate::runtime::syscall::Opcode::FileReadTake,
-    crate::runtime::syscall::Opcode::FileWriteBegin,
-    crate::runtime::syscall::Opcode::FileWriteTake,
-    crate::runtime::syscall::Opcode::FileOpenBegin,
-    crate::runtime::syscall::Opcode::FileOpenTake,
-    crate::runtime::syscall::Opcode::FileStatusBegin,
-    crate::runtime::syscall::Opcode::FileStatusTake,
-    crate::runtime::syscall::Opcode::FileCloseBegin,
-    crate::runtime::syscall::Opcode::FileCloseTake,
-    crate::runtime::syscall::Opcode::FileListOpenBegin,
-    crate::runtime::syscall::Opcode::FileListOpenTake,
-    crate::runtime::syscall::Opcode::FileListNextBegin,
-    crate::runtime::syscall::Opcode::FileListNextTake,
-    crate::runtime::syscall::Opcode::FileListClose,
-    crate::runtime::syscall::Opcode::OperationDispose,
-    crate::runtime::syscall::Opcode::BloblogAppendBegin,
-    crate::runtime::syscall::Opcode::BloblogAppendTake,
-    crate::runtime::syscall::Opcode::BloblogReadBegin,
-    crate::runtime::syscall::Opcode::BloblogReadTake,
-];
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "Tests assert coherent root ownership and bounded cleanup.")]
 mod tests {

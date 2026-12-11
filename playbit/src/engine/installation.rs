@@ -326,7 +326,7 @@ impl Installation {
         Ok(paths)
     }
 
-    /// Atomic durable replacement. Callers hold either operation or registry lock.
+    /// Atomic durable replacement. Callers serialize writes to the same record.
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
         if bytes.len() > MAX_REGISTRY as usize {
             return Err("Update record exceeds limit".into());

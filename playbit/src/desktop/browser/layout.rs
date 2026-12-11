@@ -1,6 +1,8 @@
 //! Native columns show the volume's entries, selected content and permissions.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::zoom::length as ui;
+use playbit_api::ui::ThemeColor;
 
 impl Browser {
     pub(super) fn directory_columns(
@@ -94,7 +96,10 @@ impl Browser {
                         self.text(&format!("directory-empty-{parent:?}"), "Empty", cx)
                             .pl(ui(12.))
                             .pt(ui(4.))
-                            .text_color(gpui::black().alpha(0.2)),
+                            .text_color(theme_color_or(
+                                ThemeColor::TextSecondary,
+                                gpui::black().alpha(0.2),
+                            )),
                     );
                 } else {
                     let bars = viewport.bars.read(cx).handle();
@@ -143,7 +148,10 @@ impl Browser {
                     )
                     .pl(ui(12.))
                     .pt(ui(4.))
-                    .text_color(gpui::black().alpha(0.2)),
+                    .text_color(theme_color_or(
+                        ThemeColor::TextSecondary,
+                        gpui::black().alpha(0.2),
+                    )),
                 );
             }
             let bounds = viewport.bounds.clone();
@@ -189,7 +197,7 @@ impl Browser {
                 let pending = self.catalog.pending.is_some();
                 let first = self.button(
                     &format!("directory-first-{parent:?}"),
-                    "First page",
+                    "First Page",
                     pending || page.after.is_none(),
                     move |this, cx| this.page_directory(parent, true, cx),
                     cx,
@@ -201,7 +209,7 @@ impl Browser {
                         .is_none_or(|page| page.next.is_none());
                 let next = self.button(
                     &format!("directory-next-{parent:?}"),
-                    "Next page",
+                    "Next Page",
                     next_disabled,
                     move |this, cx| this.page_directory(parent, false, cx),
                     cx,
@@ -354,7 +362,7 @@ impl Browser {
                 {
                     panel
                         .child(self.text("entry-database", "Append log", cx))
-                        .child(self.docdb_panel(cx))
+                        .child(self.docdb_launcher(cx))
                 }
                 EntryKind::KvDb {} => {
                     panel.child(self.text("entry-database", "Key-value store", cx))
@@ -405,17 +413,17 @@ impl Browser {
             (
                 !details.entry.deleted && !details.backing_ready,
                 "unavailable",
-                "Content has not arrived on this device yet.",
+                "The content hasn’t reached this device yet.",
             ),
             (
                 !details.entry.deleted && !details.readable,
                 "read-denied",
-                "You do not have permission to read this entry.",
+                "You don’t have permission to read this entry.",
             ),
             (
                 details.entry.name_conflict,
                 "conflict",
-                "Another entry uses this name. Rename this entry to resolve the conflict.",
+                "Another entry has this name. Choose a different name for this entry.",
             ),
         ] {
             if condition {
@@ -447,7 +455,8 @@ impl Browser {
 
     pub(super) fn loading_label(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         if self.detail_loading.visible && self.detail_is_loading() {
-            self.text("detail-loading", "Loading...", cx).text_color(gpui::black().alpha(0.4))
+            self.text("detail-loading", "Loading…", cx)
+                .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::black().alpha(0.4)))
         } else {
             div()
         }

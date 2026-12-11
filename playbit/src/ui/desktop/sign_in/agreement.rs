@@ -145,7 +145,7 @@ impl SignIn {
         );
         self.agreement_button(
             &self.agreement_save,
-            "Save as…",
+            "Save As…",
             76.,
             ButtonStyle::Default,
             self.agreement.saving,
@@ -153,8 +153,8 @@ impl SignIn {
         );
         self.agreement_button(
             &self.agreement_decline,
-            "Decline & Quit",
-            100.,
+            "Decline and Quit",
+            112.,
             ButtonStyle::Default,
             busy,
             cx,

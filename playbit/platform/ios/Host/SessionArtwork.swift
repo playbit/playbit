@@ -101,14 +101,14 @@ final class SessionArtwork {
             defer { pb_ios_string_free(pointer) }
             throw invalid(String(cString: pointer))
         }
-        guard present <= 1 else { throw invalid("Invalid artwork result") }
+        guard present <= 1 else { throw invalid("Playbit couldn’t read the app artwork.") }
         guard present == 1 else { return nil }
         guard let provider = CGDataProvider(data: pixels as CFData),
               let color = CGColorSpace(name: CGColorSpace.sRGB),
               let image = CGImage(width: 120, height: 120, bitsPerComponent: 8, bitsPerPixel: 32,
                 bytesPerRow: 480, space: color, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-        else { throw invalid("Couldn’t construct app artwork") }
+        else { throw invalid("Playbit couldn’t display the app artwork.") }
         return UIImage(cgImage: image, scale: 3, orientation: .up)
     }
 }

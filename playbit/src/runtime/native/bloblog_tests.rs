@@ -29,7 +29,7 @@ fn native_bloblog_admits_caller_strides_and_rejects_unknown_semantics_before_app
         blob: bloblog::Blob,
         extension: [u8; 8],
     }
-    let stride = std::mem::size_of::<Extended>() as u32;
+    let stride = std::mem::size_of::<Extended>() as u64;
     let mut inputs = [
         Extended { blob: bloblog::Blob::default(), extension: [0xa5; 8] },
         Extended { blob: bloblog::Blob { size: stride, ..Default::default() }, extension: [0; 8] },
@@ -167,23 +167,33 @@ fn native_bloblog_owns_inputs_and_short_take_never_repeats_append() {
     let read = sdk.begin_bloblog_read(entry, Some(cursor.as_str())).unwrap();
     records.borrow_mut().results.insert(
         2,
-        Ok(Arc::new(DataResult::BloblogPage(crate::store::bloblog::Page {
-            entries: vec![],
-            cursor: cursor.clone(),
-            more: false,
-        }))),
+        Ok(Arc::new(DataResult::BloblogFrame(
+            crate::store::bloblog::Page { entries: vec![], cursor: cursor.clone(), more: false }
+                .guest_frame()
+                .unwrap(),
+        ))),
     );
     let mut bytes = [0xa5; 256];
-    assert!(matches!(sdk.take_bloblog_read(read, &mut bytes[..1]), Err(HostError::BufferTooSmall)));
+    let mut required = u64::MAX;
+    let short = sdk.take_bloblog_read_with_size(read, &mut bytes[..1], &mut required);
+    assert!(matches!(short, Err(HostError::BufferTooSmall)));
+    assert_eq!(required, 17 + cursor.as_str().len() as u64);
     assert_eq!(bytes, [0xa5; 256]);
-    let Completion::Ready(page) = sdk.take_bloblog_read(read, &mut bytes).unwrap() else {
+    let mut buffer = Vec::new();
+    let Completion::Ready(page) = sdk.take_bloblog_read_growing(read, &mut buffer).unwrap() else {
         panic!()
     };
     assert_eq!(page.cursor, cursor.as_str());
     assert_eq!(page.entries.len(), 0);
     assert!(!page.more);
+    assert_eq!(buffer.len() as u64, required);
     assert_eq!(records.borrow().calls.len(), 2);
     assert_eq!(records.borrow().released, [1, 2]);
+    let resumed = sdk.begin_bloblog_read_at(entry, Some(cursor.as_str()), 65_536).unwrap();
+    assert!(
+        matches!(&records.borrow().calls[2].operation, DataOperation::BloblogReadChunk { offset: 65_536, cursor: Some(actual), .. } if actual == &cursor)
+    );
+    sdk.dispose_operation(resumed).unwrap();
 }
 
 #[test]
@@ -208,7 +218,7 @@ fn native_bloblog_rejects_bad_inputs_and_authority_without_copying_output() {
     };
     assert_eq!(sdk.begin_bloblog_append(entry, &[1; 16], &[]), Err(HostError::InvalidArgument));
     assert_eq!(
-        sdk.begin_bloblog_append(entry, &[1; 16], &[&[] as &[u8]; bloblog::MAX_BLOBS + 1]),
+        sdk.begin_bloblog_append(entry, &[1; 16], &vec![&[] as &[u8]; bloblog::MAX_BLOBS + 1]),
         Err(HostError::LimitExceeded)
     );
     assert_eq!(sdk.begin_bloblog_read(entry, Some("invalid")), Err(HostError::InvalidArgument));

@@ -50,8 +50,8 @@ test("block boundaries and maximum File content use bounded file reads and write
             assert.deepEqual(contents(opened), content);
         }
         assert.equal(envelopeLength({ ...reference, len_bytes: MAX_PLAINTEXT }), MAX_ENVELOPE);
-        assert.throws(() => envelopeLength({ ...reference, len_bytes: MAX_PLAINTEXT + 1 }), /limit/);
-        assert.throws(() => envelopeLength({ ...reference, len_bytes: Number.MAX_SAFE_INTEGER }), /limit/);
+        assert.throws(() => envelopeLength({ ...reference, len_bytes: MAX_PLAINTEXT + 1 }), /too large/);
+        assert.throws(() => envelopeLength({ ...reference, len_bytes: Number.MAX_SAFE_INTEGER }), /too large/);
     } finally { disk.close(); }
 });
 test("every small envelope byte, wrong identity/key, truncation and extension are rejected", async () => {

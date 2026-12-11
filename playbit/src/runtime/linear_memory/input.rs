@@ -29,6 +29,7 @@ pub(crate) fn bloblog_blobs(
     count: u32,
     stride: u32,
     output: Option<Region>,
+    available: usize,
 ) -> HostResult<Vec<Vec<u8>>> {
     use super::layout::bloblog::blob;
     use playbit_api::abi::bloblog as log;
@@ -41,32 +42,20 @@ pub(crate) fn bloblog_blobs(
         log::MAX_BLOBS as u32,
         output,
     )?;
-    log::validate_lengths((0..count as usize).map(|index| {
-        records.slot(memory.data, index, stride).u32(memory.data, blob::LENGTH) as usize
-    }))?;
+    if count == 0 {
+        return Err(HostError::InvalidArgument);
+    }
+    let mut regions = Vec::with_capacity(count as usize);
     for index in 0..count as usize {
         let record = records.slot(memory.data, index, stride);
-        memory.input(
-            record.u32(memory.data, blob::DATA),
-            record.u32(memory.data, blob::LENGTH),
-            1,
-            1,
-            log::MAX_BLOB_BYTES as u32,
-            output,
-        )?;
+        let pointer = record.u32(memory.data, blob::DATA);
+        let length = u32::try_from(record.u64(memory.data, blob::LENGTH))
+            .map_err(|_| HostError::LimitExceeded)?;
+        regions.push(memory.input(pointer, length, 1, 1, log::MAX_BLOB_BYTES as u32, output)?);
     }
-    let mut blobs = Vec::with_capacity(count as usize);
-    for index in 0..count as usize {
-        let record = records.slot(memory.data, index, stride);
-        let bytes = memory.input(
-            record.u32(memory.data, blob::DATA),
-            record.u32(memory.data, blob::LENGTH),
-            1,
-            1,
-            log::MAX_BLOB_BYTES as u32,
-            output,
-        )?;
-        blobs.push(bytes.bytes(memory.data).to_vec());
-    }
+    let lengths = regions.iter().map(|region| region.len());
+    log::validate_lengths(lengths.clone())?;
+    crate::runtime::host::DataCall::admit_bloblog_copy(lengths, available)?;
+    let blobs = regions.into_iter().map(|region| region.bytes(memory.data).to_vec()).collect();
     Ok(blobs)
 }

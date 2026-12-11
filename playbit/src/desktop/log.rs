@@ -38,7 +38,7 @@ impl Drop for Watch {
 fn register(state: &Arc<Mutex<State>>, socket: UnixStream) -> Result<(), String> {
     let mut state = state.lock().expect("log observer lock poisoned");
     if state.stopped {
-        return Err("Log observation canceled".into());
+        return Err("Playbit stopped monitoring the log.".into());
     }
     state.socket = Some(socket);
     Ok(())
@@ -63,7 +63,7 @@ pub(super) fn retain(
             // history. The transport already supplies only that source's unread suffix.
             if batch.dropped > 0 {
                 lines.push(app_control::LogEntry::notice(format!(
-                    "{} earlier log messages are no longer retained.",
+                    "{} earlier log messages are no longer available.",
                     batch.dropped
                 )));
             }
@@ -92,7 +92,7 @@ impl Watch {
                 (count < MAX_OBSERVERS).then_some(count + 1)
             })
             .map_err(|_| {
-                "The previous log observer is closing. Select the session again.".to_string()
+                "The previous log is still closing. Select the session again.".to_string()
             })?;
         let credit = Credit;
         let state = Arc::new(Mutex::new(State::default()));
@@ -182,7 +182,7 @@ impl Watch {
                 })();
                 if result.is_err() && !shared.lock().expect("log observer lock poisoned").stopped {
                     let _ = send.send_blocking(Update::Notice(
-                        "Log observation stopped. Select the session again to attach.",
+                        "Live log updates stopped. Select the session again to reconnect.",
                     ));
                 }
             })

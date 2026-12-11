@@ -21,6 +21,8 @@ FILE_GROUPS = {
     'service/infra/test_release_controller.py': ('export',),
     'service/infra/release_state.py': ('export',),
     'service/infra/test_release_state.py': ('export',),
+    # The macOS app bundles the notes and the website serves them.
+    'release-notes.md': ('macos', 'website'),
     # The website consumes these definitions as well as the client builds.
     'playbit/src/channels.json': ('linux', 'macos', 'web', 'style', 'clippy', 'service', 'website'),
     # Website publication signs and verifies catalogs with this generator.
@@ -79,7 +81,7 @@ def select(changed, private=False):
         if path is None:
             affected = groups
             reason = 'Full run or unavailable change history'
-        elif prose(path) and not path.startswith('docs/manual/'):
+        elif prose(path) and path not in FILE_GROUPS and not path.startswith('docs/manual/'):
             continue
         else:
             affected = FILE_GROUPS.get(path)

@@ -92,11 +92,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 ```
 
-Use `None` to read from the beginning. Empty blobs are valid. Calls are bounded:
-1–128 blobs per put, at most 32 KiB per blob, and at most 64 KiB including binary
-framing per batch/page. A page has `entries`, `cursor`, and `more`; each entry
+Use `None` to read from the beginning. Empty blobs are valid. The format allows
+1–65,535 blobs per put, each up to 4,294,967,295 bytes. Each read returns at most 128 entries, targeting a 64 KiB encoded batch.
+A larger entry travels alone. The CLI shares the engine’s 16 MiB per-context
+retained memory budget, including operation metadata. A batch is an ordered stream and consumers may observe a prefix.
+A page has `entries`, `cursor`, and `more`. Each entry
 contains `data` plus immutable identity/origin metadata. The async library
-runs IPC off the Tokio executor, with at most eight admitted calls per process.
+runs IPC off the Tokio executor, with at most 16 admitted calls per process.
+Large payloads cross desktop IPC in bounded writes on a private socket. AP
+receives each blob whole and writes large entries to private object storage.
+Entry and byte totals per log are uncapped. Logs share the volume's 1,024
+namespace entries with other entry types.
 
 ## Cursor and durability semantics
 
@@ -193,14 +199,13 @@ cargo test --test bloblog
 PLAYBIT_QUALIFY_PERF=1 cargo test --release --test bloblog -- --nocapture
 ```
 
-The integration test uses three real local engine owners, authenticated loopback
-QUIC, simultaneous writers, caller-encrypted/empty/maximum-size payloads,
-inline/32-KiB updates, explicit same-ID replay, offline cache reads and reconnect,
-read-only authorization, cursor scoping, and the built CLI executable. Tests need
-permission to open local sockets. Unit tests cover binary/empty payloads,
-pagination, delayed clocks, peer changes, immutable identities, payload preservation,
-restart and bounds. Loopback/file tests do not establish deployed S3 throughput,
-WAN latency, native GUI presentation or multi-AP fanout performance.
+The integration tests use three local engines, authenticated loopback QUIC and the
+built CLI. They cover empty and caller-encrypted payloads, inline updates, a
+4 MiB plus one byte upload over IPC and QUIC, same-ID replay, reconnect, read-only
+access and cursor scoping. They require permission to open local sockets.
+The AP storage test `maximum_blob_commits_in_one_object_and_restores` exercises
+the full 4,294,967,295-byte payload using the local object backend. It runs
+separately because it requires 9 GiB of disk and a 4 GiB restore buffer.
 
 Historical measurements with AP-encrypted bloblog storage, September 16, 2026:
 Apple M5 Max MacBook Pro (Mac17,7), 128 GB,

@@ -35,10 +35,13 @@ def profile(path):
 
 
 def sign(bundle, entitlements, identity):
-    command = ["codesign", "--force", "--sign", identity, "--entitlements", str(entitlements)]
-    if identity != "-":
-        command += ["--timestamp", "--options", "runtime"]
-    subprocess.run(command + [str(bundle)], check=True)
+    arguments = ["--entitlements", str(entitlements), str(bundle)]
+    if identity == "-":
+        subprocess.run(["codesign", "--force", "--sign", identity, *arguments], check=True)
+    else:
+        from codesign_timestamp import sign as sign_with_timestamp
+
+        sign_with_timestamp(identity, "--options", "runtime", *arguments)
 
 
 def build(app, output):
@@ -53,8 +56,13 @@ def build(app, output):
     version = info["CFBundleVersion"]
     common = {"CFBundleVersion": version, "CFBundleShortVersionString": info["CFBundleShortVersionString"],
         "LSMinimumSystemVersion": "15.0"}
+    # Finder roots each domain at ~/Library/CloudStorage/<extension name>-<domain name>.
+    # Debug and release share domain identifiers, so a shared extension name would
+    # let one build's domain claim the other's folder. Release folders are stored
+    # paths: keep "Playbit" fixed rather than following the app's display name.
+    name = "Playbit Debug" if identifier.endswith(".debug") else "Playbit"
     write(extension / "Contents/Info.plist", {**common, "CFBundleIdentifier": provider_id,
-        "CFBundleName": "Playbit", "CFBundleDisplayName": "Playbit", "CFBundlePackageType": "XPC!",
+        "CFBundleName": name, "CFBundleDisplayName": name, "CFBundlePackageType": "XPC!",
         "CFBundleExecutable": "PlaybitFileProvider", "PlaybitProviderService": service_id,
         "UTImportedTypeDeclarations": info["UTExportedTypeDeclarations"],
         "PlaybitContainingAppIdentifier": identifier,

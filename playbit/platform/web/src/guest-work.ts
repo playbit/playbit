@@ -21,6 +21,7 @@ export interface WorkExports {
     pb_web_guest_cancel_wake(): number;
     pb_web_guest_reset(): number;
     pb_web_guest_state(): number;
+    pb_web_guest_available_bytes(): number;
     pb_web_guest_mutation(kind: number): number;
 }
 function checked(status: number): number {
@@ -48,6 +49,7 @@ export class GuestWork {
         catch (error) { this.reject(root); throw error; }
     }
     reject(root: bigint): void { checked(this.host().pb_web_guest_reject(root)); }
+    availableBytes(): number { return this.host().pb_web_guest_available_bytes(); }
     begin(kind: number, credit: number): bigint {
         if (!Number.isSafeInteger(credit) || credit < 0) throw new AbiError(-3);
         const handle = this.host().pb_web_guest_begin(kind, BigInt(credit));

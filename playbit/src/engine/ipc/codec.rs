@@ -25,7 +25,7 @@ pub const MAX_ARCHIVE: usize = MAX_MESSAGE - PREFIX_LEN;
 pub const MAX_SCRATCH: usize = 64 * 1024;
 const MAX_DEPTH: usize = 32;
 /// Framing revision. BUILD_ID automatically tracks source and dependency changes.
-pub const ABI: u32 = 3;
+pub const ABI: u32 = 4;
 include!(concat!(env!("OUT_DIR"), "/ipc_identity.rs"));
 pub const PREFIX: [u8; PREFIX_LEN] = {
     let mut bytes = [0; PREFIX_LEN];

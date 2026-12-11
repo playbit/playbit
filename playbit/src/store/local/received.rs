@@ -1018,13 +1018,8 @@ fn merge_append_log(
     let from = Log { database: source, volume, entry, encryption_key: None, now: now_unix_secs() };
     let to = Log { database: target, volume, entry, encryption_key: None, now: now_unix_secs() };
     let mut cursor = None;
-    loop {
-        let page = from.get(cursor.as_ref())?;
-        to.merge_entries(&from, &page.entries)?;
-        if !page.more {
-            break;
-        }
-        cursor = Some(page.cursor);
+    while let Some(next) = to.merge_page(&from, cursor.as_ref())? {
+        cursor = Some(next);
     }
     if let Some(cursor) = get::<Cursor>(source, b"remote-cursor")? {
         to.validate_cursor(&cursor)?;

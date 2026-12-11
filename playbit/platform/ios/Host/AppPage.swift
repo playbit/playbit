@@ -17,7 +17,7 @@ struct AppPage {
 
     enum Failure: LocalizedError {
         case invalid
-        var errorDescription: String? { "The app list is invalid or too large. The previous page is retained." }
+        var errorDescription: String? { "Playbit couldn’t display the app list. It’s invalid or too large. You can still see the previous page." }
     }
     init(_ value: [String: Any], after: String?) throws {
         guard let entries = value["apps"] as? [[String: Any]], entries.count <= 32,
@@ -45,6 +45,12 @@ struct AppPage {
     }
     static func validAppID(_ value: String) -> Bool {
         guard !value.isEmpty, value.utf8.count <= 64 else { return false }
+        let parts = value.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        return (validSymbolicID(parts[0]) || Identifier.valid(String(parts[0])))
+            && (parts.count == 1 || validSymbolicID(parts[1]))
+    }
+
+    private static func validSymbolicID(_ value: Substring) -> Bool {
         var separator = true
         for byte in value.utf8 {
             if (97...122).contains(byte) || (48...57).contains(byte) { separator = false }

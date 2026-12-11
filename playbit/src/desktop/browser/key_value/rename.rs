@@ -28,7 +28,7 @@ impl Browser {
     pub(super) fn accept_kv_rename(&mut self, pending: &Pending, root: Option<Root>) -> bool {
         let (Some(root), O::KvPut { key, value, .. }) = (root, &pending.call.operation) else {
             self.kv.uncertain = true;
-            self.error = "The rename receipt is incomplete; reload before retrying.".into();
+            self.error = "Reload before trying again. Playbit couldn’t confirm the rename.".into();
             return false;
         };
         self.kv.selected = Some(key.clone());

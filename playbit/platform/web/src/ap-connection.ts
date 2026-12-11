@@ -8,7 +8,7 @@ import { parseAccountKey, accountSigningKey, loginMessage } from "./account-key.
 import { WebApTransport } from "./ap-transport.ts";
 import type { ApTransport } from "./ap-transport.ts";
 import { failure, transportFailure } from "./errors.ts";
-import { AP, SERVICE_PROTOCOL, MAX_SERVICE_REQUEST, MAX_SERVICE_DESCRIPTION, FrameReader, encodeFrame, registrationFrame, registrationResponse, certificateRequest, text, utf8 } from "./ap-codec.ts";
+import { AP, SERVICE_PROTOCOL, MAX_FRAME_LENGTH, MAX_SERVICE_REQUEST, MAX_SERVICE_DESCRIPTION, FrameReader, encodeFrame, registrationFrame, registrationResponse, certificateRequest, text, utf8 } from "./ap-codec.ts";
 import type { FrameInput, Frame } from "./ap-codec.ts";
 import { MAX_REPLICA_EVENT, replicaInteger, snapshotInteger, bloblogInteger, subscriptionAck, replicaEvent } from "./replication.ts";
 import type { ApMethods, ApOperation, ApResponse, ApDescription, ApStatus, ApReplicaSubscription, ApPublicationAck, ApInvitationEvent } from "./ap-protocol.ts";
@@ -77,7 +77,7 @@ function deadline<T>(promise: Promise<T>, milliseconds: number, cancel: () => vo
     return Promise.race([promise, new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
             cancel();
-            reject(failure("ap-transport", "AP operation timed out"));
+            reject(failure("ap-transport", "Sync service operation timed out"));
         }, milliseconds);
     })]).finally(() => clearTimeout(timer));
 }
@@ -154,7 +154,7 @@ export class ApConnection {
         const transport = this.transport;
         await transport.ready.catch(error => { throw transportFailure(error); });
         requireStorageFormat();
-        if (this.transport !== transport) throw failure('ap-transport', 'AP connection closed during setup');
+        if (this.transport !== transport) throw failure('ap-transport', 'The connection to the sync service closed during setup.');
         return transport;
     }
 
@@ -193,7 +193,7 @@ export class ApConnection {
     async onboarding(stage: number): Promise<void> {
         if (!Number.isInteger(stage) || stage < 4 || stage > 7) throw Error("Invalid onboarding milestone");
         const identity = this.identity;
-        if (!identity || !this.ready) throw Error("Onboarding requires authentication");
+        if (!identity || !this.ready) throw Error("Sign in to continue setting up your account.");
         if (stage === 4 && !this.durableCredentials) return;
         identity.onboardingSeen = (identity.onboardingSeen ?? 0) | (1 << (stage - 4));
         await this.credentialStore("active", identity);
@@ -222,7 +222,7 @@ export class ApConnection {
     }
 
     async agreement({ account, revision, sha256, accept }: ApMethods["agreement"]["args"]): Promise<boolean> {
-        if (!this.identity || !account || this.account !== account) throw Error("Agreement requires the signed-in account");
+        if (!this.identity || !account || this.account !== account) throw Error("Use the signed-in account to accept the agreement.");
         if (!Number.isInteger(revision) || revision < 1 || revision > 255 || typeof accept !== "boolean") throw Error("Invalid agreement request");
         const digest = decodeId(sha256, 32);
         if (!this.ready) {
@@ -238,7 +238,7 @@ export class ApConnection {
 
     private async onboardingFrame(request: FrameInput): Promise<Frame> {
         const transport = this.transport;
-        if (!transport) throw failure("ap-transport", "AP is disconnected");
+        if (!transport) throw failure("ap-transport", "Disconnected from the sync service");
         let expired = false;
         let reader: FrameReader | undefined, writer: WritableStreamDefaultWriter<Uint8Array> | undefined;
         return deadline((async () => {
@@ -261,7 +261,7 @@ export class ApConnection {
     async requestCode({ email, instanceName = "Web" }: { email: string; instanceName?: string }): Promise<{ email: string; codeSent: true }> {
         email = String(email).trim().toLowerCase();
         if (!email.includes("@") || email.length > 254 || /\s/.test(email)) throw new Error("Enter a valid email address");
-        if (this.ready) throw new Error("This web browser is already signed in");
+        if (this.ready) throw new Error("You’re already signed in to Playbit in this browser.");
         return this.authenticate(async () => {
             let identity = await this.credentialStore("active");
             if (!identity || identity.email !== email || identity.authToken) {
@@ -293,8 +293,8 @@ export class ApConnection {
             const csr = await certificateRequest(identity.keyPair);
             const response = registrationResponse(await this.authenticationFrame(
                 registrationFrame(identity.email, identity.instanceName, code, csr)));
-            if (response.status !== 1) throw new Error(response.status === 2 ? "Invalid or expired sign-in code" : "Account sign-in is unavailable");
-            if (!response.instanceId.length) throw new Error("Invalid AP registration identity");
+            if (response.status !== 1) throw new Error(response.status === 2 ? "The sign-in code is incorrect or has expired." : "Account sign-in is unavailable");
+            if (!response.instanceId.length) throw new Error("Invalid sync service registration identity");
             this.bindAccount(response.authToken, account);
             Object.assign(identity, response);
             // `status` came along with the registration fields just merged in.
@@ -312,7 +312,7 @@ export class ApConnection {
         email = email.trim().toLowerCase();
         if (!email.includes("@") || email.length > 254 || /\s/.test(email)) throw Error("Enter a valid email address");
         const seed = parseAccountKey(accountKey);
-        if (this.ready) throw Error("This web browser is already signed in");
+        if (this.ready) throw Error("You’re already signed in to Playbit in this browser.");
         return this.authenticate(async () => {
             let identity = await this.credentialStore("active");
             if (!identity || identity.email !== email || identity.authToken) {
@@ -334,7 +334,7 @@ export class ApConnection {
                 const proof = new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, loginMessage(challenge.body, request.body!)));
                 await admittedWrite(writer, encodeFrame({ type: AP.KEY_PROOF, body: proof }));
                 const response = registrationResponse(authenticationReply(await reader.frame(4096)));
-                if (response.status !== 1) throw Error("Email or account key is incorrect");
+                if (response.status !== 1) throw Error("The email address or account key is incorrect.");
                 this.bindAccount(response.authToken);
                 Object.assign(identity, response);
                 delete (identity as { status?: number }).status;
@@ -350,7 +350,7 @@ export class ApConnection {
     }
 
     bindAccount(token: Uint8Array, expected?: string | null): void {
-        if (!(token instanceof Uint8Array) || token.length !== 72) throw new Error("Invalid AP authentication token");
+        if (!(token instanceof Uint8Array) || token.length !== 72) throw new Error("Invalid sync service authentication token");
         const account = encodeId(token.subarray(0, 16));
         if ((expected && account !== expected) || (this.account && this.account !== account)) {
             throw new Error("The signed-in account differs from the requested account");
@@ -360,15 +360,15 @@ export class ApConnection {
 
     async connect({ account = null }: { account?: string | null } = {}): Promise<ApStatus> {
         requireStorageFormat();
-        if (account !== null && !validId(account, 16)) throw new Error("Invalid AP account identity");
+        if (account !== null && !validId(account, 16)) throw new Error("Invalid sync service account identity");
         if (this.ready) {
             await this.ready;
-            if (account && this.account !== account) throw new Error("AP worker belongs to another account");
+            if (account && this.account !== account) throw new Error("Sync service worker belongs to another account");
             return this.status();
         }
         if (this.connecting) {
             await this.connecting;
-            if (account && this.account !== account) throw new Error("AP worker belongs to another account");
+            if (account && this.account !== account) throw new Error("Sync service worker belongs to another account");
             return this.status();
         }
         this.connecting = this.authenticate(async () => {
@@ -376,7 +376,7 @@ export class ApConnection {
             if (!identity?.authToken?.length) throw failure("authentication-required", "Sign in with your email address to continue");
             this.bindAccount(identity.authToken, account);
             const response = await this.authenticationFrame({ type: AP.HELLO, body: identity.authToken });
-            if (response.type !== AP.HELLO || response.flags !== 0) throw failure("authentication-required", "Sign-in expired. Request another email code");
+            if (response.type !== AP.HELLO || response.flags !== 0) throw failure("authentication-required", "Your sign-in expired. Request another code by email.");
             if (response.body.length) identity.authToken = response.body;
             this.bindAccount(identity.authToken, account);
             await this.credentialStore("active", identity);
@@ -401,13 +401,13 @@ export class ApConnection {
     }
 
     async channel(name: string): Promise<ApChannel> {
-        if (!validId(name, 32)) throw new Error("Invalid AP channel identity");
-        if (!this.ready) throw failure("ap-transport", "AP is disconnected");
+        if (!validId(name, 32)) throw new Error("Invalid sync service channel identity");
+        if (!this.ready) throw failure("ap-transport", "Disconnected from the sync service");
         await this.ready;
         const transport = this.transport;
-        if (!transport) throw failure("ap-transport", "AP is disconnected");
+        if (!transport) throw failure("ap-transport", "Disconnected from the sync service");
         if (!this.channels.has(name)) {
-            if (this.channels.size >= 16) throw new Error("Too many AP channels");
+            if (this.channels.size >= 16) throw new Error("Too many sync service channels");
             // `| undefined` only for the type checker: the reader loop below is
             // an immediately invoked function, so TS analyzes its reference to
             // `pending` as if it ran before this assignment.
@@ -417,13 +417,13 @@ export class ApConnection {
                 const listeners = new Set<ApChannelReceiver>();
                 await admittedWrite(writer, encodeFrame({ type: AP.SUBSCRIBE, destination: utf8.encode(name) }));
                 const ack = await reader.frame();
-                if (ack.type !== AP.SUBSCRIBE || text.decode(ack.destination) !== name) throw new Error("AP subscription rejected");
+                if (ack.type !== AP.SUBSCRIBE || text.decode(ack.destination) !== name) throw new Error("The sync service didn’t accept the subscription.");
                 const channel = { writer, reader, listeners };
                 (async () => {
                     try {
                         for (;;) {
                             const frame = await reader.frame();
-                            if (frame.type !== AP.PUBLISH || text.decode(frame.destination) !== name) throw new Error("Invalid AP channel frame");
+                            if (frame.type !== AP.PUBLISH || text.decode(frame.destination) !== name) throw new Error("Invalid sync service channel frame");
                             for (const listener of listeners) listener({ channel: name, source: frame.source, body: frame.body });
                         }
                     } catch (error) {
@@ -482,14 +482,14 @@ export class ApConnection {
     }
 
     async beginChannel(frame: FrameInput,device:Uint8Array,generation:number): Promise<number> {
-        if (!this.ready || !this.transport) throw failure("ap-transport", "AP is disconnected");
+        if (!this.ready || !this.transport) throw failure("ap-transport", "Disconnected from the sync service");
         if (!frame.destination || frame.destination.length<32 || frame.destination.length>255 || frame.flags!==1 || (frame.type!==AP.SUBSCRIBE&&frame.type!==AP.PUBLISH)) throw new Error("Invalid session channel");
         await this.ready;
         if (!(device instanceof Uint8Array) || device.length!==16 || !this.identity || encodeId(device)!==text.decode(this.identity.instanceId) || generation!==this.connectionCount)
             throw failure('ap-transport','The channel authentication connection changed');
         const transport=this.transport;
-        if(!transport)throw failure('ap-transport','AP is disconnected');
-        if (this.streams.size >= 1024) throw new Error("AP channel capacity exceeded");
+        if(!transport)throw failure('ap-transport','Disconnected from the sync service');
+        if (this.streams.size >= 1024) throw new Error("The sync service has reached its channel limit.");
         const handle=this.nextStream++;
         const state: StreamState={operation:{op:"session_channel",operation_id:encodeId(crypto.getRandomValues(new Uint8Array(16)))},busy:false,closed:false,finished:false,handle,channel:frame.destination.slice()};
         this.streams.set(handle,state);
@@ -497,7 +497,7 @@ export class ApConnection {
             await deadline(this.streamStep(handle,async()=>{
                 const stream=await transport.createBidirectionalStream();
                 state.writer=stream.writable.getWriter(); state.reader=new FrameReader(stream.readable);
-                if(state.closed||transport!==this.transport||generation!==this.connectionCount){this.abandonStream(state);throw failure('ap-transport','AP channel was retired before admission');}
+                if(state.closed||transport!==this.transport||generation!==this.connectionCount){this.abandonStream(state);throw failure('ap-transport','The sync channel closed before the operation was accepted.');}
                 await admittedWrite(state.writer, encodeFrame(frame));
                 const ack=await state.reader.frame(0);
                 if (ack.type!==frame.type || ack.source.length || ack.body.length || !equalBytes(ack.destination,frame.destination!)) throw new Error("Invalid channel acknowledgement");
@@ -524,7 +524,7 @@ export class ApConnection {
         const bytes=frame.body.length+frame.source.length+frame.destination.length+32;
         const previous=this.channelSessions.get(session)??0;
         if (previous+bytes>65536 || this.channelBytes+bytes>262144 || this.channelDeliveries.size>=1024 || this.channelTicket>=Number.MAX_SAFE_INTEGER)
-            throw failure('channel-overflow','Channel consumer overflow; live messages were dropped');
+            throw failure('channel-overflow','Live messages arrived faster than Playbit could process them. Some were dropped.');
         const receipt=++this.channelTicket;
         this.channelDeliveries.set(receipt,{session,bytes});
         this.channelSessions.set(session,previous+bytes);this.channelBytes+=bytes;
@@ -553,14 +553,14 @@ export class ApConnection {
                     if (!value || value.protocol !== SERVICE_PROTOCOL || !names(value.operations, false)
                         || !value.operations.includes("describe") || !names(value.features, true)
                         || value.algorithms?.kvdb_pull !== "kvdb.pull.v1" || value.algorithms.kvdb_delta !== "kvdb.delta.v1"
-                        || value.algorithms.replica_events !== "ap.replica.v1") throw new Error("Invalid AP discovery response");
+                        || value.algorithms.replica_events !== "ap.replica.v1") throw new Error("Invalid sync service discovery response");
                     for (const [key, cap] of Object.entries({ frame_bytes: 1048576, request_bytes: MAX_SERVICE_REQUEST,
                         required_features: 16, feature_name_bytes: 64 })) {
                         const limit = value.limits?.[key as keyof ApDescription["limits"]];
                         if (!Number.isSafeInteger(limit) || limit < (key === "required_features" ? 0 : 1) || limit > cap)
-                            throw new Error("Invalid AP discovery limits");
+                            throw new Error("Invalid sync service discovery limits");
                     }
-                    if (transport !== this.transport) throw failure("ap-transport", "AP connection changed during discovery");
+                    if (transport !== this.transport) throw failure("ap-transport", "Sync service connection changed during discovery");
                     this.sessionDisplayNames = value.features.includes('session.display-names.v1');
                     return value;
                 } finally { this.streamClose(handle); }
@@ -574,29 +574,34 @@ export class ApConnection {
     async begin(operation: ApOperation, generation?: number): Promise<number> {
         if (generation !== undefined && (!this.status().connected || generation !== this.connectionCount)) throw failure('bloblog-offline', 'Append connection is unavailable');
         if (operation.op === 'world_replica') operation = { ...operation, required_features: ['world-replica.v1'] };
-        if (operation.op === 'publish_bloblog' || operation.op === 'get_bloblog') operation = { ...operation, required_features: ['bloblog-append-v1'] };
-        if (!this.ready) throw failure("ap-transport", "AP is disconnected; reconnect before retrying pending work");
+        if (operation.op === 'publish_bloblog' && !operation.required_features) operation = { ...operation, required_features: ['bloblog-append-v1'] };
+        if (operation.op === 'get_bloblog') {
+            const binary = (await this.describe()).features.includes('bloblog-objects.v1');
+            operation = binary ? { ...operation, binary, required_features: ['bloblog-append-v1', 'bloblog-objects.v1'] }
+                : { ...operation, required_features: ['bloblog-append-v1'] };
+        }
+        if (!this.ready) throw failure("ap-transport", "Reconnect to the sync service before trying the pending work again.");
         await this.ready;
         const transport = this.transport;
-        if (!transport || generation !== undefined && generation !== this.connectionCount) throw failure(generation === undefined ? "ap-transport" : "bloblog-offline", "AP is disconnected");
+        if (!transport || generation !== undefined && generation !== this.connectionCount) throw failure(generation === undefined ? "ap-transport" : "bloblog-offline", "Disconnected from the sync service");
         const required = operation.required_features ?? [];
         if (!Array.isArray(required) || required.length > 16 || new Set(required).size !== required.length
             || required.some(name => typeof name !== "string" || name.length > 64 || !/^[a-z0-9._-]+$/.test(name)))
-            throw new Error("Invalid required AP features");
+            throw new Error("Invalid required sync service features");
         if (required.length) {
             const description = await this.describe();
             if (required.some(name => !description.features.includes(name)))
-                throw Object.assign(failure("ap-rejected", "Required AP feature is unavailable"), { serviceCode: "unsupported_feature" });
+                throw Object.assign(failure("ap-rejected", "A required sync service feature is unavailable."), { serviceCode: "unsupported_feature" });
         }
-        if (transport !== this.transport) throw failure(generation === undefined ? "ap-transport" : "bloblog-offline", "AP connection changed before admission");
+        if (transport !== this.transport) throw failure(generation === undefined ? "ap-transport" : "bloblog-offline", "The sync service connection changed before the operation was accepted.");
         const body = utf8.encode(JSON.stringify(operation));
-        if (body.length > MAX_SERVICE_REQUEST) throw new Error("AP request exceeds limit");
+        if (body.length > MAX_SERVICE_REQUEST) throw new Error("The request to the sync service is too large.");
         const advisory = advisoryOperation('begin', operation);
-        if (advisory && this.advisory.has(advisory)) throw failure('ap-capacity', 'An advisory AP operation is already active');
+        if (advisory && this.advisory.has(advisory)) throw failure('ap-capacity', 'An advisory sync service operation is already active');
         const append = operation.op === 'publish_bloblog';
         if (append ? this.appendStreams >= maxBloblogUploads : !advisory && this.active - this.advisory.size - this.appendStreams >= 16)
-            throw failure('ap-capacity', 'AP has too many concurrent operations');
-        if (!validId(operation.operation_id, 16)) throw new Error("Invalid AP operation identity");
+            throw failure('ap-capacity', 'The sync service is handling too many requests at once.');
+        if (!validId(operation.operation_id, 16)) throw new Error("Invalid sync service operation identity");
         const handle = this.nextStream++;
         const state: StreamState = { operation, busy: false, closed: false, finished: false, handle, advisory };
         if (advisory) this.advisory.add(advisory);
@@ -605,10 +610,10 @@ export class ApConnection {
         if (append) this.appendStreams++;
         try {
             await this.streamStep(handle, async () => {
-                const stream = await transport.createBidirectionalStream().catch(error => { throw generation === undefined ? transportFailure(error) : failure("bloblog-offline", "AP stream was not opened"); });
+                const stream = await transport.createBidirectionalStream().catch(error => { throw generation === undefined ? transportFailure(error) : failure("bloblog-offline", "The sync service stream didn’t open."); });
                 state.writer = stream.writable.getWriter();
                 state.reader = new FrameReader(stream.readable);
-                if (state.closed || transport !== this.transport || generation !== undefined && generation !== this.connectionCount) { this.abandonStream(state); throw failure(generation === undefined ? "ap-transport" : "bloblog-offline", "AP operation retired before sending"); }
+                if (state.closed || transport !== this.transport || generation !== undefined && generation !== this.connectionCount) { this.abandonStream(state); throw failure(generation === undefined ? "ap-transport" : "bloblog-offline", "The operation ended before Playbit could send it to the sync service."); }
                 // `ready` is only ever set alongside `identity`.
                 await admittedWrite(state.writer, encodeFrame({ type: AP.DIRECT, flags: SERVICE_PROTOCOL, source: this.identity!.instanceId,
                     destination: utf8.encode("service"), body })).catch(error => { throw transportFailure(error); });
@@ -618,7 +623,7 @@ export class ApConnection {
     }
 
     abandonStream(state: StreamState): void {
-        state.upload?.cancel(new Error("AP stream closed")).catch(() => {});
+        state.upload?.cancel(new Error("Sync service stream closed")).catch(() => {});
         state.writer?.abort().catch(() => {}).finally(() => { try { state.writer!.releaseLock(); } catch {} });
         state.reader?.close().catch(() => {});
     }
@@ -636,39 +641,39 @@ export class ApConnection {
         this.abandonStream(state);
     }
 
-    async streamStep<T>(handle: number, work: (state: StreamState) => Promise<T>): Promise<T> {
+    async streamStep<T>(handle: number, work: (state: StreamState) => Promise<T>, timeout: number | null = this.operationTimeout): Promise<T> {
         const state = this.streams.get(handle);
-        if (!state || state.closed) throw failure("ap-transport", "AP stream is closed");
-        if (state.busy) throw new Error("AP stream already has an operation in progress");
+        if (!state || state.closed) throw failure("ap-transport", "Sync service stream is closed");
+        if (state.busy) throw new Error("Sync service stream already has an operation in progress");
         state.busy = true;
         clearTimeout(state.timer);
         try {
-            return state.channel ? await work(state) : await deadline(Promise.resolve().then(() => work(state)), this.operationTimeout, () => this.streamClose(handle));
+            return state.channel || timeout === null ? await work(state) : await deadline(Promise.resolve().then(() => work(state)), timeout, () => this.streamClose(handle));
         } catch (error) { this.streamClose(handle); throw error; }
         finally {
             state.busy = false;
-            if (!state.closed && !state.channel) state.timer = setTimeout(() => this.streamClose(handle), this.operationTimeout);
+            if (!state.closed && !state.channel) state.timer = setTimeout(() => this.streamClose(handle), timeout ?? this.operationTimeout);
         }
     }
 
     async serviceFrame(state: StreamState, maxBody?: number): Promise<Frame> {
         const frame = await state.reader!.frame(maxBody);
         if (frame.type === AP.ERROR && frame.flags === 4 && text.decode(frame.source) === "service")
-            throw failure("ap-rejected", "Playbit and its sync service need compatible updates before they can connect. Your saved data has been kept.");
-        if (frame.type >= AP.ERROR) throw failure("ap-rejected", `AP rejected operation: ${text.decode(frame.body)}`);
-        if (frame.type !== AP.DIRECT || text.decode(frame.source) !== "service") throw new Error("Invalid AP service data frame");
+            throw failure("ap-rejected", "Playbit and its sync service need compatible updates to connect. Your saved data is still available.");
+        if (frame.type >= AP.ERROR) throw failure("ap-rejected", `The sync service rejected this operation: ${text.decode(frame.body)}`);
+        if (frame.type !== AP.DIRECT || text.decode(frame.source) !== "service") throw new Error("Invalid sync service data frame");
         return frame;
     }
 
     responseBody(state: StreamState, frame: Frame, reviver?: Parameters<typeof JSON.parse>[1]): ApResponse {
         if (frame.flags !== SERVICE_PROTOCOL) throw failure("ap-rejected",
-            "Playbit and its sync service need compatible updates before they can connect. Your saved data has been kept.");
+            "Playbit and its sync service need compatible updates to connect. Your saved data is still available.");
         // Service JSON: view it as a candidate record for the checks below.
         const response = JSON.parse(text.decode(frame.body), reviver) as { operation_id?: unknown; ok?: unknown; code?: unknown; error?: string; timing?: unknown; denial?: { cause?: unknown; account_id?: unknown; volume_id?: unknown; session_id?: unknown; build_id?: unknown } };
-        if (response.operation_id !== state.operation.operation_id) throw new Error("AP response operation identity differs");
+        if (response.operation_id !== state.operation.operation_id) throw new Error("The ID in the sync service response doesn’t match the operation.");
         validateApTiming(response.timing);
         if (response.ok !== true) {
-            if (typeof response.code !== "string" || !/^[a-z0-9_]{1,64}$/.test(response.code)) throw new Error("Invalid AP failure code");
+            if (typeof response.code !== "string" || !/^[a-z0-9_]{1,64}$/.test(response.code)) throw new Error("Invalid sync service failure code");
             let code = "ap-rejected";
             if (response.denial == null && response.code === 'operation_failed' && response.error === 'AP request capacity exhausted') {
                 code = 'ap-capacity';
@@ -682,7 +687,7 @@ export class ApConnection {
                     || !validId(denied.account_id, 16) || !validId(denied.volume_id, 16)
                     || !(denied.session_id === null && denied.build_id === null
                         || validId(denied.session_id, 32) && validId(denied.build_id, 32)))
-                    throw new Error('Invalid AP denial');
+                    throw new Error('Invalid sync service denial');
                 if (state.operation.op === 'world_replica' && denied.volume_id === state.operation.volume_id
                     && denied.session_id === state.operation.session_id && denied.build_id === state.operation.build_id
                     && this.account !== null && denied.account_id === this.account) {
@@ -696,17 +701,44 @@ export class ApConnection {
                 && ['operation_conflict', 'append_access_denied', 'invalid_request', 'unsupported_feature', 'unsupported_operation'].includes(response.code)) {
                 code = 'bloblog-refused';
             }
-            throw Object.assign(failure(code, response.error ?? "AP operation failed"), { serviceCode: response.code });
+            throw Object.assign(failure(code, response.error ?? "The sync service couldn’t complete the operation."), { serviceCode: response.code });
         }
+        if ('bloblogBatch' in response) throw Error("Invalid AP response field");
         return response as ApResponse;
     }
 
     streamResponse(handle: number): Promise<ApResponse> {
+        const bloblog = this.streams.get(handle)?.operation.op === 'get_bloblog';
         return this.streamStep(handle, async state => {
-            return this.responseBody(state, await this.serviceFrame(state),
+            // Every frame renews the read deadline while a large page is making progress.
+            const next = () => deadline(this.serviceFrame(state), this.operationTimeout, () => this.streamClose(handle));
+            let frame = bloblog ? await next() : await this.serviceFrame(state);
+            if (bloblog && frame.flags === 0) {
+                if (state.operation.binary !== true) throw Error("Unexpected binary bloblog page");
+                const limit = 64 * 1024 * 1024;
+                let batch = new Uint8Array(0), size = 0;
+                while (frame.flags === 0) {
+                    const needed = size + frame.body.length;
+                    if (!frame.body.length || needed > limit) throw Error("Invalid bloblog page data");
+                    if (needed > batch.length) {
+                        const grown = new Uint8Array(Math.min(limit, Math.max(needed, 2 * batch.length)));
+                        grown.set(batch.subarray(0, size));
+                        batch = grown;
+                    }
+                    batch.set(frame.body, size);
+                    size = needed;
+                    frame = await next();
+                }
+                const response = this.responseBody(state, frame, bloblogInteger);
+                const data = response.data as {page?: {entries?: unknown[]} } | undefined;
+                if (!Array.isArray(data?.page?.entries) || data.page.entries.length) throw Error("Invalid bloblog page receipt");
+                response.bloblogBatch = batch.subarray(0, size);
+                return response;
+            }
+            return this.responseBody(state, frame,
                 state.operation.op === "sync_database" || isWorldRequest(state.operation, "sync") ? snapshotInteger
                     : state.operation.op === 'get_bloblog' ? bloblogInteger : undefined);
-        });
+        }, bloblog ? null : this.operationTimeout);
     }
 
     async subscribeReplica(operation: ApOperation): Promise<ApReplicaSubscription> {
@@ -772,7 +804,7 @@ export class ApConnection {
         } finally { this.streamClose(handle); }
     }
 
-    private publicationAck(handle: number): Promise<ApPublicationAck> {
+    private publicationAck(handle: number, timeout = this.operationTimeout): Promise<ApPublicationAck> {
         return this.streamStep(handle, async state => {
             // Service JSON: view it as a candidate record for the checks below.
             const ack = this.responseBody(state, await this.serviceFrame(state, 4096), replicaInteger).data as Partial<ApPublicationAck> | null | undefined;
@@ -780,22 +812,33 @@ export class ApConnection {
                 || typeof ack.database_clock !== "bigint" || ack.database_clock <= 0n
                 || typeof ack.policy_revision !== "bigint" || ack.policy_revision <= 0n) throw new Error("Invalid durable publication acknowledgment");
             return ack as ApPublicationAck;
-        });
+        }, timeout);
     }
 
     async publishBloblog(operation: ApOperation, bytes: Uint8Array, generation: number, beforeCommit: () => Promise<void>, replica?: string): Promise<ApPublicationAck> {
         if (operation.op !== 'publish_bloblog' || !validId(operation.volume_id, 16) || !validId(operation.log_id, 15)
-            || !validId(operation.append_id, 16) || !bytes.length || bytes.length > 65536) throw Error('Invalid append');
+            || !validId(operation.append_id, 16) || !bytes.length) throw Error('Invalid append');
+        const timeout = this.operationTimeout + Math.ceil(bytes.length / (1024 * 1024)) * 1000;
+        if (bytes.length > 67582) operation = { ...operation, required_features: ['bloblog-append-v1', 'bloblog-objects.v1'] };
         const handle = await this.begin(operation, generation);
         this.streams.get(handle)!.appendReplica = replica;
         try {
-            const frame = encodeFrame({ type: AP.DIRECT, destination: utf8.encode("service"), body: bytes });
-            // AP cannot commit until the complete frame arrives.
-            await this.streamStep(handle, state => admittedWrite(state.writer!, frame.subarray(0, -1)));
+            const frame = { type: AP.DIRECT, destination: utf8.encode("service") };
+            // Keep one logical upload and release its final byte in local admission order.
+            await this.streamStep(handle, async state => {
+                if (bytes.length <= MAX_FRAME_LENGTH - encodeFrame(frame).length) {
+                    await admittedWrite(state.writer!, encodeFrame({ ...frame, body: bytes }).subarray(0, -1));
+                } else {
+                    const header = new Uint8Array(12);
+                    new DataView(header.buffer).setBigUint64(4, BigInt(bytes.length), true);
+                    await admittedWrite(state.writer!, header);
+                    await admittedWrite(state.writer!, bytes.subarray(0, -1));
+                }
+            }, timeout);
             await beforeCommit();
-            await this.streamStep(handle, state => admittedWrite(state.writer!, frame.subarray(-1)));
+            await this.streamStep(handle, state => admittedWrite(state.writer!, bytes.subarray(-1)), timeout);
             await this.streamFinish(handle);
-            return await this.publicationAck(handle);
+            return await this.publicationAck(handle, timeout);
         } finally { this.streamClose(handle); }
     }
 
@@ -835,16 +878,16 @@ export class ApConnection {
             // transfer; validate its version before interpreting its JSON body.
             if (frame.flags !== 0) {
                 this.responseBody(state, frame);
-                throw new Error("Unexpected AP service reply during transfer");
+                throw new Error("The sync service returned an unexpected response during transfer.");
             }
             return frame.body;
         });
     }
 
     streamWrite(handle: number, bytes: Uint8Array): Promise<void> {
-        if (!(bytes instanceof Uint8Array) || bytes.length > 64 * 1024 * 1024) return Promise.reject(new Error("AP transfer exceeds buffer limit"));
+        if (!(bytes instanceof Uint8Array) || bytes.length > 64 * 1024 * 1024) return Promise.reject(new Error("Sync service transfer exceeds buffer limit"));
         return this.streamStep(handle, async state => {
-            if (state.finished) throw new Error("AP stream output is already finished");
+            if (state.finished) throw new Error("The sync service stream has finished sending data.");
             for (let offset = 0; offset < bytes.length; offset += 256 * 1024) {
                 await admittedWrite(state.writer!, encodeFrame({ type: AP.DIRECT, destination: utf8.encode("service"),
                     body: bytes.subarray(offset, offset + 256 * 1024) })).catch(error => { throw transportFailure(error); });
@@ -855,7 +898,7 @@ export class ApConnection {
     streamFinish(handle: number): Promise<void> {
         return this.streamStep(handle, async state => {
             requireStorageFormat();
-            if (state.finished) throw new Error("AP stream output is already finished");
+            if (state.finished) throw new Error("The sync service stream has finished sending data.");
             // AP can finish a request after its framed payload and stop reading
             // before FIN is acknowledged. The response (including the final
             // transfer acknowledgment) decides success, not this half-close.
@@ -869,7 +912,7 @@ export class ApConnection {
         const handle = await this.begin(operation, generation);
         this.streams.get(handle)!.appendReplica = appendReplica;
         try {
-            return await deadline((async () => {
+            const transfer = (async () => {
                 if (upload) {
                     await this.streamStep(handle, async state => {
                         // `isSafeInteger` already rejects non-numbers; the `typeof` only narrows for the comparisons.
@@ -896,7 +939,9 @@ export class ApConnection {
                 }
                 await this.streamFinish(handle);
                 return await this.streamResponse(handle);
-            })(), Math.max(1, expires - Date.now()), () => this.streamClose(handle));
+            })();
+            if (operation.op === 'get_bloblog' && !upload) return await transfer;
+            return await deadline(transfer, Math.max(1, expires - Date.now()), () => this.streamClose(handle));
         } finally { this.streamClose(handle); }
     }
 

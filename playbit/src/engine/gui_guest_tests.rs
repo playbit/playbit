@@ -17,6 +17,20 @@ fn construct(
     Guest::prepare(profile, admission, package, wake, None.into())?.instantiate()
 }
 
+fn recover(
+    profile: &Path,
+    prior: &Admission,
+    attempted: &mut (Id, String),
+    wake: Arc<dyn Fn() + Send + Sync>,
+    options: impl Into<GuestOptions>,
+    stop_reason: Option<super::super::service_events::StopReason>,
+) -> Result<Guest> {
+    let options = options.into();
+    let private = options.private_path.is_some();
+    let admission = Guest::readmit(profile, prior, attempted, private, stop_reason)?;
+    Guest::open(profile, admission, wake, options)
+}
+
 #[test]
 fn event_outcome_during_initial_root_preparation_reaches_the_guest_owner() {
     for expected in [
@@ -758,7 +772,9 @@ fn package_requirements_reach_both_native_context_paths_before_guest_execution()
             )
     );
     let failure = prepared.instantiate().err().unwrap();
-    assert!(failure.to_string().contains("Unsupported"), "{failure}");
+    // The desktop alert classifies the refusal by this unwrapped prefix.
+    assert!(failure.to_string().starts_with(crate::runtime::UNSUPPORTED_HOST_FEATURE), "{failure}");
+    assert!(failure.to_string().contains("`future.operation`"), "{failure}");
 }
 
 #[test]
@@ -882,15 +898,14 @@ fn lost_recovery_claim_reply_cannot_construct_again_in_that_incarnation() {
     });
     let mut attempted = (admission.context.incarnation, admission.instance.build.clone());
     assert!(
-        Guest::recover(directory.path(), &admission, &mut attempted, Arc::new(|| {}), None, None)
-            .is_err()
+        recover(directory.path(), &admission, &mut attempted, Arc::new(|| {}), None, None).is_err()
     );
     assert_eq!(attempted.0, next);
     let failure =
-        Guest::recover(directory.path(), &admission, &mut attempted, Arc::new(|| {}), None, None)
+        recover(directory.path(), &admission, &mut attempted, Arc::new(|| {}), None, None)
             .err()
             .unwrap();
-    assert!(failure.to_string().contains("This engine incarnation cannot reconstruct"));
+    assert!(failure.to_string().contains("The current engine can’t reopen the stopped app"));
     server.join().unwrap();
 }
 
@@ -934,7 +949,7 @@ fn surviving_owner_reconstructs_only_after_engine_restart_with_fresh_authority()
     });
     let incarnation = receive.recv_timeout(Duration::from_secs(5)).unwrap();
     let mut attempted = (admission.context.incarnation, admission.instance.build.clone());
-    let mut guest = Guest::recover(
+    let mut guest = recover(
         directory.path(),
         &admission,
         &mut attempted,
@@ -948,11 +963,10 @@ fn surviving_owner_reconstructs_only_after_engine_restart_with_fresh_authority()
     assert_eq!(guest.admission.instance.id, admission.instance.id);
     assert_eq!(guest.pump().unwrap().logs, vec!["turn"]);
     let current = guest.admission.clone();
-    let failure =
-        Guest::recover(directory.path(), &current, &mut attempted, Arc::new(|| {}), None, None)
-            .err()
-            .unwrap();
-    assert!(failure.to_string().contains("This engine incarnation cannot reconstruct"));
+    let failure = recover(directory.path(), &current, &mut attempted, Arc::new(|| {}), None, None)
+        .err()
+        .unwrap();
+    assert!(failure.to_string().contains("The current engine can’t reopen the stopped app"));
     drop(guest);
     stop.store(true, Ordering::Release);
     service.join().unwrap();
@@ -1075,7 +1089,7 @@ fn selected_build_reconstruction(
     receive.recv_timeout(Duration::from_secs(5)).unwrap();
     let mut attempted = (prior.context.incarnation, prior.instance.build.clone());
     let fuel_limit = std::num::NonZeroU64::new(1000);
-    let guest = Guest::recover(
+    let guest = recover(
         directory.path(),
         &prior,
         &mut attempted,
@@ -1103,7 +1117,7 @@ fn selected_build_reconstruction(
     let failure = guest.pump().err().expect("exhausted reconstructed owner stays halted");
     assert!(matches!(failure.downcast_ref::<RuntimeError>(), Some(RuntimeError::GuestHalted)));
     assert!(
-        Guest::recover(
+        recover(
             directory.path(),
             &prior,
             &mut attempted,
@@ -1116,7 +1130,7 @@ fn selected_build_reconstruction(
     // A fresh attempt tracker cannot reuse the consumed old generation either.
     let mut another_attempt = (prior.context.incarnation, prior.instance.build.clone());
     assert!(
-        Guest::recover(
+        recover(
             directory.path(),
             &prior,
             &mut another_attempt,
@@ -2067,7 +2081,7 @@ fn stale_selected_build_can_wait_for_preparation_without_consuming_admission() {
     });
     let original = (prior.context.incarnation, prior.instance.build.clone());
     let mut attempted = original.clone();
-    let failure = Guest::recover(
+    let failure = recover(
         directory.path(),
         &prior,
         &mut attempted,
@@ -2250,7 +2264,7 @@ fn engine_change_during_stop_probe_never_completes_the_old_owner() {
         });
         let original = (context.incarnation, admission.instance.build.clone());
         let mut attempted = original.clone();
-        let failure = Guest::recover(
+        let failure = recover(
             directory.path(),
             &admission,
             &mut attempted,

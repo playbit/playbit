@@ -81,11 +81,11 @@ pub fn draw(view: &mut ViewEncoder<'_>, family: u32, width: u32, channel: &Chann
     plot.rect(w / 2, 0, 1, h, AXIS);
     plot.rect(0, h / 2, w, 1, AXIS);
     let title = match family {
-        raw::POINTER => "CANVAS POSITION",
-        raw::KEYBOARD => "KEY TRANSITIONS",
-        raw::SCROLL => "SCROLL DELTA",
-        raw::GESTURE => "GESTURE TRANSFORM",
-        _ => "CONTROLLER",
+        raw::POINTER => "Canvas position",
+        raw::KEYBOARD => "Key transitions",
+        raw::SCROLL => "Scroll delta",
+        raw::GESTURE => "Gesture transform",
+        _ => "Controller",
     };
     let caption;
     if let Some(sample) = channel.events.get(offset) {

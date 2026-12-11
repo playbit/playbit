@@ -128,7 +128,7 @@ pub fn check(channel: ReleaseChannel) -> Result<Option<Release>> {
     let Some(manifest) = channel.macos_manifest() else { return Ok(None) };
     let mut response = agent(Duration::from_secs(30)).get(manifest).call()?;
     if response.status() != 200 {
-        return Err("Release server did not return a manifest".into());
+        return Err("The release server didn’t provide an update manifest.".into());
     }
     let mut bytes = Vec::new();
     response.body_mut().as_reader().take(MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
@@ -147,14 +147,17 @@ pub fn prepare(installation: &Installation, release: &Release) -> Result<()> {
     file.set_len(0)?;
     let mut response = agent(Duration::from_secs(15 * 60)).get(&release.url).call()?;
     if response.status() != 200 {
-        return Err("Release server did not return an update".into());
+        return Err("The release server didn’t provide an update.".into());
     }
     transfer(&mut response.body_mut().as_reader(), &mut file, release)?;
     file.sync_all()?;
     archive::extract(&download, &incoming)?;
     verify(&incoming.join("Playbit.app"), &release.identity())?;
     if !newer(&release.identity(), &installation.release()?)? {
-        return Err("The prepared update is not newer than this installation".into());
+        return Err(
+            "The prepared update is the same version as this installation or an earlier one."
+                .into(),
+        );
     }
     let staged = installation.state.join("staged.app");
     if staged.exists() {
@@ -304,7 +307,9 @@ pub(super) fn transfer(
         }
         length += count as u64;
         if length > release.bytes || length > archive::MAX_ZIP {
-            return Err("Update exceeds advertised size".into());
+            return Err(
+                "The update is larger than the download size provided by the server.".into()
+            );
         }
         digest.update(&buffer[..count]);
         content.update(&buffer[..count]);
@@ -315,7 +320,7 @@ pub(super) fn transfer(
         || hash != release.sha256
         || content.finalize().as_bytes() != &release.content_hash()?
     {
-        return Err("Update download did not match the manifest; try again".into());
+        return Err("The downloaded update doesn’t match the release manifest. Try again.".into());
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ enum ReleaseChannel: String, CaseIterable {
         guard let value = environment["PLAYBIT_CHANNEL"] ?? (stored as? String),
               let channel = Self(rawValue: value) else {
             throw NSError(domain: "Playbit", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "The environment must be exactly public or testing. Choose an environment to continue."])
+                userInfo: [NSLocalizedDescriptionKey: "Choose public or testing as the environment to continue."])
         }
         return channel
     }
@@ -357,14 +357,14 @@ final class EngineHost {
         guard fields.present != 0 else { return nil }
         guard fields.present == 1, fields.signed_in <= 1, fields.replacement_required <= 1,
               !(fields.signed_in != 0 && fields.replacement_required != 0) else {
-            throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native sign-in result"])
+            throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the sign-in result from the native runtime."])
         }
         var value: [String: Any] = ["signed_in": fields.signed_in != 0, "replacement_required": fields.replacement_required != 0]
         if let recovery = try decodeRecovery(fields.recovery) { value["recovery"] = recovery }
         if let bytes = fields.recovery_error.bytes {
             guard fields.recovery_error.len >= 0, fields.recovery_error.len <= 4 * 1024 * 1024,
                 let error = String(bytes: UnsafeBufferPointer(start: bytes, count: fields.recovery_error.len), encoding: .utf8) else {
-                throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native recovery error"])
+                throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the recovery error from the native runtime."])
             }
             value["recovery_error"] = error
         }
@@ -408,7 +408,7 @@ final class EngineHost {
         let fields = pb_ios_reply_status(pointer)
         guard fields.account.bytes != nil else { return nil }
         func invalid() -> NSError {
-            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native status snapshot"])
+            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the status snapshot from the native runtime."])
         }
         func text(_ field: StatusText, limit: Int = 4 * 1024 * 1024) throws -> String {
             guard let bytes = field.bytes, field.len >= 0, field.len <= limit,
@@ -465,7 +465,7 @@ final class EngineHost {
         let fields = pb_ios_reply_personal_volumes(pointer)
         guard let session = fields.session else { return nil }
         func invalid() -> NSError {
-            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native personal volume list"])
+            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the personal volume list from the native runtime."])
         }
         func text(_ bytes: UnsafePointer<UInt8>?, _ count: Int, limit: Int) throws -> String {
             guard let bytes, count >= 0, count <= limit,
@@ -492,7 +492,7 @@ final class EngineHost {
     static func decodeInvitation(_ fields: InvitationFields) throws -> [String: Any]? {
         guard fields.category != 0 else { return nil }
         func invalid() -> NSError {
-            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native invitation result"])
+            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the invitation result from the native runtime."])
         }
         func text(_ bytes: UnsafePointer<UInt8>?, _ count: Int) throws -> String {
             guard let bytes, count >= 0, count <= 4 * 1024 * 1024,
@@ -528,7 +528,7 @@ final class EngineHost {
     static func decodeControl(_ fields: ControlFields) throws -> [String: Any]? {
         guard fields.kind != 0 else { return nil }
         func invalid() -> NSError {
-            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native control result"])
+            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the control result from the native runtime."])
         }
         switch fields.kind {
         case 12:
@@ -576,7 +576,7 @@ final class EngineHost {
     static func decodeTransfer(_ fields: TransferFields) throws -> [String: Any]? {
         guard fields.kind != 0 else { return nil }
         func invalid() -> NSError {
-            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native transfer status"])
+            NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the transfer status from the native runtime."])
         }
         func text(_ bytes: UnsafePointer<UInt8>?, _ count: Int) throws -> String {
             guard let bytes, count >= 0, count <= 4 * 1024 * 1024,
@@ -603,12 +603,12 @@ final class EngineHost {
         func text(_ bytes: UnsafePointer<UInt8>?, _ count: Int) throws -> String {
             guard let bytes, count >= 0, count <= 4 * 1024 * 1024,
                 let value = String(bytes: UnsafeBufferPointer(start: bytes, count: count), encoding: .utf8) else {
-                throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native presentation text"])
+                throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the display text from the native runtime."])
             }
             return value
         }
         guard fields.present == 1, fields.generation > 0 else {
-            throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native session instance"])
+            throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the session instance from the native runtime."])
         }
         var value: [String: Any] = [
             "session": ["resolved_build_id": try text(fields.build, fields.build_len)],
@@ -622,7 +622,7 @@ final class EngineHost {
         if fields.update_kind != 0 {
             let kinds: [UInt32: String] = [1: "failed", 2: "paused"]
             guard let kind = kinds[fields.update_kind] else {
-                throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native update state"])
+                throw NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the update status from the native runtime."])
             }
             var update: [String: Any] = ["kind": kind, "message": try text(fields.update_message, fields.update_message_len)]
             if let build = fields.update_build { update["build_id"] = try text(build, fields.update_build_len) }
@@ -677,7 +677,7 @@ final class EngineHost {
         return data
     }
     private static func recoveryBridgeError() -> NSError {
-        NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid native recovery reply"])
+        NSError(domain: "Playbit", code: 1, userInfo: [NSLocalizedDescriptionKey: "Playbit couldn’t read the recovery response from the native runtime."])
     }
     private func failure(_ text: String, code: Int = 1) -> NSError {
         NSError(domain: "Playbit", code: code, userInfo: [NSLocalizedDescriptionKey: text])
@@ -693,7 +693,7 @@ final class EngineHost {
     private func accept(_ reply: OwnerReply) throws {
         if let completion = reply.completion {
             guard let request = pending.removeValue(forKey: completion.id) else {
-                throw failure("Unrecognized runtime response; an action must not be repeated automatically")
+                throw failure("Playbit couldn’t recognize the runtime response. Don’t repeat the action automatically.")
             }
             finish(request, completion.result, releaseDelivery: true)
         }
@@ -995,9 +995,9 @@ final class EngineHost {
                          completion: @escaping (Result<[String: Any], Error>) -> Void) throws {
         guard !changingAccount else { throw failure("An account change is in progress.") }
         guard admittedCount < 32, bytes <= 4 * 1024 * 1024 - admittedBytes else {
-            throw failure("Playbit is busy. This action did not start; try again when current work finishes.")
+            throw failure("Playbit is busy. This action didn’t start. Try again when the current work finishes.")
         }
-        guard nextID != UInt64.max else { throw failure("Runtime request identifiers exhausted; restart Playbit") }
+        guard nextID != UInt64.max else { throw failure("Playbit has run out of runtime request IDs. Restart Playbit.") }
         admittedCount += 1
         admittedBytes += bytes
         let request = Pending(id: nextID, payload: payload, bytes: bytes,
@@ -1114,7 +1114,7 @@ final class EngineHost {
         worker.async {
             let result: Result<Void, Error>
             if self.terminalError?.code != 2 || self.handle != nil {
-                result = .failure(self.failure("The corrupt store is not closed. Reopen Playbit and try again."))
+                result = .failure(self.failure("The damaged data store is still open. Reopen Playbit and try again."))
             } else {
                 do {
                     try self.profile.path.withCString { try self.checkNativeError(pb_ios_reset_profile($0)) }

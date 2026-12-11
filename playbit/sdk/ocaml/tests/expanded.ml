@@ -24,13 +24,16 @@ let message_bytes = String.init 130 (fun i -> Char.chr ((i * 17) land 255))
 type canvas = Buffer.t -> int32 -> width:int -> height:int -> continuous:bool -> View.item list -> unit
 let released_canvas : canvas = View.canvas
 let released_viewport_canvas : canvas = View.viewport_canvas
+(* The deprecated canvas decoders keep rejecting malformed payloads. *)
+let canvas_pointer = (Input.pointer [@ocaml.alert "-deprecated"])
+let canvas_key = (Input.key [@ocaml.alert "-deprecated"])
 let () =
     assert_invalid (fun () -> ignore (Input.frame (Bytes.make 4 '\000')));
-    assert_invalid (fun () -> ignore (Input.pointer (Bytes.create 15)));
+    assert_invalid (fun () -> ignore (canvas_pointer (Bytes.create 15)));
     assert_invalid (fun () -> ignore (Input.frame (words [0x80000001l])));
-    List.iter (fun values -> assert_invalid (fun () -> ignore (Input.key (words values))))
+    List.iter (fun values -> assert_invalid (fun () -> ignore (canvas_key (words values))))
         [[0x80000001l;1l];[5l;0x80000001l]];
-    List.iter (fun values -> assert_invalid (fun () -> ignore (Input.pointer (words values))))
+    List.iter (fun values -> assert_invalid (fun () -> ignore (canvas_pointer (words values))))
         [[0l;0l;0x80000000l;0l];[0x80000001l;0l;0l;0l];[0l;0x80000001l;0l;0l];[0l;0l;0l;0x80000001l]];
     List.iter (fun values -> assert_invalid (fun () -> ignore (Input.surface (words values))))
         [[0x80000001l;280l;0x3f800000l;3l];[360l;0x80000001l;0x3f800000l;3l];[360l;280l;0x3f800000l;0x80000003l];[0x7fffffffl;280l;0x3f800000l;3l]];

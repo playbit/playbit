@@ -148,6 +148,7 @@ mod tests {
         host.update(cx, |host, cx| {
             host.sidebar_session = Some(id.clone());
             host.sessions = vec![SessionRow {
+                app: test_support::app_identity(),
                 reference: String::new(),
                 id: id.clone(),
                 build_state: crate::engine::builds::BuildState::Ready,
@@ -210,7 +211,7 @@ mod tests {
             host.selected.as_mut().unwrap().update = Some(crate::engine::UpdateStatus {
                 kind: crate::engine::UpdateKind::Paused,
                 build_id: None,
-                message: "Local update canceled; publication may already have completed".into(),
+                message: "Local update canceled. Publication may already have finished.".into(),
             });
             cx.notify();
         });
@@ -219,7 +220,7 @@ mod tests {
         host.read_with(&visual, |host, _| {
             assert_eq!(
                 host.visual_bell.as_ref().unwrap().message,
-                "Local update canceled; publication may already have completed"
+                "Local update canceled. Publication may already have finished."
             );
         });
         assert!(visual.update(|_, cx| crate::ui::desktop::alert::take_presented(cx)).is_empty());

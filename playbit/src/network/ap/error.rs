@@ -32,7 +32,7 @@ pub enum ClientError {
     Read(#[from] quinn::ReadExactError),
     #[error("AP TLS configuration failed: {0}")]
     TlsConfiguration(String),
-    #[error("AP connection timed out")]
+    #[error("The connection to the sync service timed out.")]
     ConnectTimeout,
     #[error("AP address lookup failed: {0}")]
     AddressLookup(#[source] io::Error),

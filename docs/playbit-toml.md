@@ -88,10 +88,10 @@ asynchronous File API. [File operations](../playbit-api/syscalls.md#files)
 
 | Top-level key | Type | Meaning |
 | --- | --- | --- |
-| `app_id` | String, required | App identity within the publisher's account. Use 1–64 bytes of lowercase ASCII letters and digits, with single dots or hyphens between nonempty components. |
+| `app_id` | String, required | Case-sensitive app identity within the publisher's account. `pb init` generates a 16-byte base58 ID. You can also use a symbolic ID made of lowercase ASCII letters and digits, with single dots or hyphens between nonempty components. Either form can have a dot followed by a symbolic namespace. The full ID is limited to 64 bytes. |
 | `name` | String, required | Display name. `pb` also uses it for the output filename, which must fit in 255 bytes including the extension. Blank names, slashes, colons and control characters are rejected when building. |
 | `lang` | String | `"rust"` or `"ocaml"`. Omitting it allows a Cargo build or a custom build command. `"ocaml"` selects the managed OCaml build. |
-| `required_host_features` | Array of strings | Host capabilities required for execution. Defaults to `[]`. Supply up to 64 distinct names in ascending byte order. Each name is 1–128 bytes of lowercase ASCII letters, digits, dots, underscores or hyphens. |
+| `required_host_features` | Array of strings | Host capabilities required for execution. Defaults to `[]`. Supply up to 64 names in any order; `pb` sorts them and removes duplicates when it packages the app. Each name is 1–128 bytes of lowercase ASCII letters, digits, dots, underscores or hyphens. A host that lacks a listed feature refuses to start the app and names the feature. On macOS it does so in an alert and in the app's log that `pb run`, `pb join` and `pb logs` print. |
 | `icon` | String | Project-relative source file to embed as `app/icon`, up to 1 MiB. Omit it for the default app icon. [Supported artwork](developing-apps.md#icons) |
 | `files_dir` | String | Project-relative directory whose contents are imported at the bundle root. |
 | `[files]` | Table of strings | Maps bundle destinations to project-relative source files. [Bundled resources](#bundled-resources) |

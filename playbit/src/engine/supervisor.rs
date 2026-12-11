@@ -38,6 +38,8 @@ pub struct Engine {
     pub(crate) bootstrap_pending: bool,
     pub(super) pending_join: Option<String>,
     pub(super) opening_result: Option<reply::TransferStatus>,
+    /// Started with PLAYBIT_OFFLINE_MODE=1: Work Offline cannot be turned off.
+    pub(super) offline_mode: bool,
     pub(super) network_request_waiter: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) network_response: Option<std::result::Result<reply::Reply, String>>,
     pub(crate) completion: Completion,
@@ -67,7 +69,16 @@ impl Engine {
         path: &Path,
         testing: Option<crate::network::ap::hello::TestingCredentials>,
     ) -> Result<Self> {
-        Self::open_with_completion(path, testing, Completion::unix()?)
+        Self::open_with_completion(path, testing, false, Completion::unix()?)
+    }
+    /// Open the engine process's state. `offline_mode` is PLAYBIT_OFFLINE_MODE,
+    /// read once by the process: it keeps AP disconnected for this lifetime.
+    pub fn open_process(
+        path: impl AsRef<Path>,
+        testing: Option<crate::network::ap::hello::TestingCredentials>,
+        offline_mode: bool,
+    ) -> Result<Self> {
+        Self::open_with_completion(path.as_ref(), testing, offline_mode, Completion::unix()?)
     }
     /// Open with completion delivery through the embedding host's event loop.
     /// The callback may run on any worker thread and must only schedule a later
@@ -79,11 +90,12 @@ impl Engine {
         path: impl AsRef<Path>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::open_with_completion(path.as_ref(), None, Completion::host(wake))
+        Self::open_with_completion(path.as_ref(), None, false, Completion::host(wake))
     }
     fn open_with_completion(
         path: &Path,
         testing: Option<crate::network::ap::hello::TestingCredentials>,
+        offline_mode: bool,
         completion: Completion,
     ) -> Result<Self> {
         let _timing = crate::trace::Span::new("engine.open");
@@ -113,7 +125,7 @@ impl Engine {
         if let Some(testing) = testing {
             remote.configure_testing(store, testing)?;
         }
-        remote.set_offline(store.work_offline()?);
+        remote.set_offline(offline_mode || store.work_offline()?);
         if remote.enrolled() && !remote.offline() {
             remote.begin_connection();
         }
@@ -121,7 +133,7 @@ impl Engine {
         let availability_cache = if remote.offline() {
             "Offline mode; local data is retained"
         } else if remote.enrolled() {
-            "Waiting to synchronize"
+            "Waiting to sync"
         } else {
             "Offline; local data is retained"
         }
@@ -153,6 +165,7 @@ impl Engine {
             bootstrap_pending: remote.enrolled() && !remote.offline(),
             pending_join: None,
             opening_result: None,
+            offline_mode,
             remote: Some(remote),
             network,
             background: None,
@@ -225,12 +238,12 @@ impl Engine {
             return Ok(if self.transfer_result.kind == reply::TransferKind::Canceling {
                 "Canceling synchronization"
             } else {
-                "Synchronizing…"
+                "Syncing…"
             }
             .into());
         }
         if self.bootstrap_pending {
-            return Ok("Waiting to synchronize".into());
+            return Ok("Waiting to sync".into());
         }
         Ok(self
             .remote

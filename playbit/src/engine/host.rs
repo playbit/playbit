@@ -21,6 +21,14 @@ impl Host for LocalHost {
     ) -> HostResult<crate::store::bloblog::Cursor> {
         self.data.bloblog_append(entry, append_id, blobs)
     }
+    fn bloblog_read_chunk(
+        &mut self,
+        entry: EntryAddress,
+        cursor: Option<&crate::store::bloblog::Cursor>,
+        offset: u64,
+    ) -> HostResult<Vec<u8>> {
+        self.data.bloblog_read_chunk(entry, cursor, offset)
+    }
     fn bloblog_read(
         &mut self,
         entry: EntryAddress,

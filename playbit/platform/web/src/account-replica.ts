@@ -29,7 +29,7 @@ const maximumClock = 0xfffffffffffffffcn;
 function* entries(bytes: Uint8Array<ArrayBuffer>, missing = false): Generator<AccountEntry, void, undefined> {
     if (!(bytes instanceof Uint8Array) || bytes.length > 256 * 1024) throw Error('Invalid account entry buffer');
     for (let offset = 0; offset < bytes.length;) {
-        if (bytes.length - offset < 44) throw Error('Truncated account entry');
+        if (bytes.length - offset < 44) throw Error('The account entry is incomplete.');
         const view = new DataView(bytes.buffer, bytes.byteOffset + offset, bytes.length - offset);
         const clock = view.getBigUint64(32, true), length = view.getUint32(40, true);
         if (length > MAX_ACCOUNT_RECORD_BYTES + 29 || offset + 44 + length > bytes.length
@@ -51,7 +51,7 @@ async function project(account: string, state: unknown, record: AccountRecord): 
     // Every other kind reads and extends the 'recovery' row, checked next.
     const row = state as RecoveryState | undefined;
     if (!row?.acknowledged || row.revision < 1 || row.catalog?.account !== account) {
-        throw Error('Unlock this account’s private credentials before synchronizing');
+        throw Error('Unlock this account’s private credentials before syncing.');
     }
     if (record.kind === 'display_name') return { ...row, display_name: record.name };
     if (record.kind === 'app_visibility' || record.kind === 'volume_visibility' || record.kind === 'volume_trash') return row;
@@ -89,7 +89,7 @@ export class AccountReplica {
         finally { metadata.database.close(); }
         if (!state?.acknowledged) return null;
         if (!Number.isSafeInteger(state.revision) || state.revision < 1) {
-            throw Error('Unlock this account’s private credentials before synchronizing');
+            throw Error('Unlock this account’s private credentials before syncing.');
         }
         return new AccountReplica(account, await accountCipher(account, Uint8Array.from(state.secret ?? [])), call);
     }

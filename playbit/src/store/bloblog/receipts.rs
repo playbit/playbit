@@ -30,68 +30,91 @@ impl<S: Storage> Log<'_, S> {
     #[cfg(any(test, feature = "connected-engine"))]
     pub(crate) fn apply_ap(&self, entries: &[Entry], receipt: ApReceipt<'_>) -> Result<bool> {
         self.apply_with(entries, false, |tx| {
-            let ApReceipt::Page { after, cursor, more } = receipt else {
-                return entries.last().map_or(Ok(false), |last| remember(tx, last.id, &[]));
-            };
-            let (volume, log, replica, clock, last_id) = Cursor::fields(cursor.as_str())?;
-            if volume != self.volume
-                || log != self.entry
-                || entries.last().is_some_and(|last| last.id != last_id)
+            self.record_receipt(tx, entries.iter().map(|e| (e.id, e.nonce)), receipt)
+        })
+    }
+
+    #[cfg(any(test, feature = "connected-engine"))]
+    pub(super) fn record_receipt(
+        &self,
+        tx: &mut WriteTxn<'_, S>,
+        entries: impl DoubleEndedIterator<Item = (Id, Id)> + Clone,
+        receipt: ApReceipt<'_>,
+    ) -> Result<bool> {
+        let first = entries.clone().next();
+        let last = entries.clone().next_back();
+        let ApReceipt::Page { after, cursor, more } = receipt else {
+            return last.map_or(Ok(false), |(id, _)| remember(tx, id, &[]));
+        };
+        let (volume, log, replica, clock, last_id) = Cursor::fields(cursor.as_str())?;
+        if volume != self.volume || log != self.entry || last.is_some_and(|(id, _)| id != last_id) {
+            // Checkpoint validation owns errors independently of the data commit.
+            return Ok(false);
+        }
+        let mut changed = false;
+        for ((previous, _), (_, nonce)) in entries.clone().zip(entries.skip(1)) {
+            changed |= remember(tx, previous, nonce.as_bytes())?;
+        }
+        if !more && let Some((id, _)) = last {
+            changed |= remember(tx, id, &[])?;
+        }
+        // AP restarts at the beginning on a replica change. A live-event
+        // checkpoint can also jump over rows. Only link our own page tail
+        // to a response to that exact cursor on the same AP replica.
+        const TAIL: &[u8] = b"ap-nonterminal-page-cursor";
+        if let Some(after) = after
+            && tx.local_get(TAIL)?.as_deref() == Some(after.as_str().as_bytes())
+        {
+            let (v, l, r, c, previous) = Cursor::fields(after.as_str())?;
+            if (v, l, r) == (volume, log, replica)
+                && tx.visit_value::<kvdb::Error>(
+                    format!("e/{log}/{previous}").as_bytes(),
+                    |_, _| Ok(()),
+                )?
             {
-                // Checkpoint validation owns errors independently of the data commit.
-                return Ok(false);
-            }
-            let mut changed = false;
-            for pair in entries.windows(2) {
-                changed |= remember(tx, pair[0].id, pair[1].nonce.as_bytes())?;
-            }
-            if !more && let Some(last) = entries.last() {
-                changed |= remember(tx, last.id, &[])?;
-            }
-            // AP restarts at the beginning on a replica change. A live-event
-            // checkpoint can also jump over rows. Only link our own page tail
-            // to a response to that exact cursor on the same AP replica.
-            const TAIL: &[u8] = b"ap-nonterminal-page-cursor";
-            if let Some(after) = after
-                && tx.local_get(TAIL)?.as_deref() == Some(after.as_str().as_bytes())
-            {
-                let (v, l, r, c, previous) = Cursor::fields(after.as_str())?;
-                if (v, l, r) == (volume, log, replica)
-                    && tx.get(format!("e/{log}/{previous}").as_bytes())?.is_some()
+                if let Some((_, first_nonce)) = first
+                    && c < clock
                 {
-                    if let Some(first) = entries.first()
-                        && c < clock
-                    {
-                        changed |= remember(tx, previous, first.nonce.as_bytes())?;
-                    } else if entries.is_empty() && !more && after == cursor {
-                        changed |= remember(tx, previous, &[])?;
-                    }
+                    changed |= remember(tx, previous, first_nonce.as_bytes())?;
+                } else if first.is_none() && !more && after == cursor {
+                    changed |= remember(tx, previous, &[])?;
                 }
             }
-            if more
-                && !entries.is_empty()
-                && tx.local_get(TAIL)?.as_deref() != Some(cursor.as_str().as_bytes())
-            {
-                tx.local_indexes().put(TAIL, cursor.as_str().as_bytes())?;
-                changed = true;
-            }
-            Ok(changed)
-        })
+        }
+        if more
+            && first.is_some()
+            && tx.local_get(TAIL)?.as_deref() != Some(cursor.as_str().as_bytes())
+        {
+            tx.local_indexes().put(TAIL, cursor.as_str().as_bytes())?;
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// A detached stage can contain AP pages or a peer's local order. Carry
     /// through only boundary evidence the authenticated AP receiver recorded.
-    pub(crate) fn merge_entries(&self, source: &Self, entries: &[Entry]) -> Result<bool> {
-        let read = source.database.begin_read()?;
-        self.apply_with(entries, false, |tx| {
-            let mut changed = false;
-            for entry in entries {
-                if let Some(value) = read.local_get(&successor_key(entry.id))? {
-                    changed |= remember(tx, entry.id, &value)?;
-                }
+    pub(crate) fn merge_page(
+        &self,
+        source: &Self,
+        after: Option<&Cursor>,
+    ) -> Result<Option<Cursor>> {
+        let mut tx = self.database.begin_write(self.now)?;
+        let mut arrival = tx.clock();
+        let mut changed = false;
+        let mut scratch = Vec::new();
+        let (_, next, more) = source.read_page(after, false, u64::MAX, 0, |record, _| {
+            let header = record.header(self.entry)?;
+            record.verify(header, &mut scratch)?;
+            changed |= self.apply_record(&mut tx, header, record, &mut arrival, false)?;
+            if let Some(value) = record.tx.local_get(&successor_key(header.id))? {
+                changed |= remember(&mut tx, header.id, &value)?;
             }
-            Ok(changed)
-        })
+            Ok((header.id, (), false))
+        })?;
+        if changed {
+            tx.commit()?;
+        }
+        Ok(more.then_some(next))
     }
 }
 

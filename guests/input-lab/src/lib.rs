@@ -36,12 +36,12 @@ const FAMILIES: [Family; 5] = [
     Family {
         name: "Keyboard",
         mask: input::KEYBOARD,
-        hint: "Press a chord or hold a key to see repeats. Try typing a Unicode character.",
+        hint: "Press a key combination or hold a key to see it repeat. Try typing a Unicode character.",
     },
     Family {
         name: "Scroll",
         mask: input::SCROLL,
-        hint: "Use a wheel or scroll with two fingers. Try both axes and a momentum scroll.",
+        hint: "Use the scroll wheel or scroll with two fingers. Try scrolling horizontally, vertically, and with momentum.",
     },
     Family {
         name: "Gesture",
@@ -168,7 +168,7 @@ impl Lab {
         );
         view.button(
             FREEZE,
-            if frozen { "Resume live" } else { "Freeze readout" },
+            if frozen { "Resume Live Input" } else { "Freeze Readout" },
             ButtonStyle::Default,
             false,
         );

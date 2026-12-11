@@ -10,7 +10,7 @@ struct LogSnapshot: Equatable {
 
     enum Failure: LocalizedError {
         case invalid
-        var errorDescription: String? { "The app log response is invalid. Previous logs are retained." }
+        var errorDescription: String? { "Playbit couldn’t read the new log entries. Your previous entries are still here." }
     }
 
     init(lines: [String], dropped: UInt64, engine: Data, instance: UInt64, next: UInt64, reset: Bool) throws {

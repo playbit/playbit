@@ -435,7 +435,7 @@ fn replacement_world_reports_exhausted_room_and_preserves_its_sibling() {
     let exhausted = select(active, &mut requalify).unwrap_err();
     assert_eq!(sync_failure::volume_id(exhausted.as_ref()), Some(session.root_volume));
     assert!(exhausted.to_string().contains(&session.id));
-    assert!(exhausted.to_string().contains("Run Sync"));
+    assert!(exhausted.to_string().contains("Choose Sync"));
     assert!(!requalify.retries.scheduled(shared));
     // Another requested room can restore the catalog. Its admission grants
     // nothing to the exhausted room, whose failure survives independently.

@@ -22,10 +22,17 @@ impl Host {
 }
 
 pub(super) fn call(operation: impl FnOnce(&Host, &mut Memory<'_>) -> Result<()>) -> i32 {
+    call_with_limit(LIMIT, operation)
+}
+
+pub(super) fn call_with_limit(
+    limit: usize,
+    operation: impl FnOnce(&Host, &mut Memory<'_>) -> Result<()>,
+) -> i32 {
     crate::platform::failure::guard();
     RESULT.with(|result| *result.borrow_mut() = None);
     let mut input = INPUT.lock().expect("mutex is not poisoned");
-    if input.len() > LIMIT {
+    if input.len() > limit {
         return Error::LimitExceeded as i32;
     }
     // No guest instruction runs while this synchronous export lends the input.

@@ -3,27 +3,27 @@ use super::*;
 
 pub(super) fn invitation_description(joining: bool, state: &InvitationState) -> &'static str {
     if joining {
-        "Downloading app and synchronizing shared data…"
+        "Downloading the app and syncing shared data…"
     } else {
         match &state {
             InvitationState::WaitingRegistration => {
                 "Waiting for the sender to connect and register this session."
             }
             InvitationState::WaitingApp => {
-                "Waiting for the app upload to finish. This invitation will become available automatically."
+                "Waiting for the app to finish uploading. The invitation will be ready automatically."
             }
-            InvitationState::WaitingDatabase => "Waiting for shared data to finish synchronizing.",
+            InvitationState::WaitingDatabase => "Waiting for shared data to finish syncing.",
             InvitationState::WaitingPeer => {
-                "This data needs an authorized participant online. Try joining when a participant is available."
+                "An authorized participant needs to be online to share this data. Try joining when one is online."
             }
             InvitationState::Ready { .. } => "Ready to join.",
             InvitationState::Failed { .. } => {
-                "Couldn’t check this invitation. Try again when connected."
+                "Playbit couldn’t check this invitation. Try again when you’re connected."
             }
             InvitationState::Denied { .. } => {
-                "Access is unavailable. Ask the sender to check the app’s provisioning and your access, then retry."
+                "You can’t access this session. Ask the sender to check how the app is shared and whether you have access, then try again."
             }
-            _ => "Checking invitation availability…",
+            _ => "Checking invitation…",
         }
     }
 }
@@ -144,11 +144,14 @@ impl Shell {
                         crate::engine::app_display::read(&profile, &build)
                     }
                     Reply::Error { error } => Err(error.into()),
-                    _ => Err("Unexpected app display response".into()),
+                    _ => Err(
+                        "Playbit received an unexpected response while loading app information."
+                            .into(),
+                    ),
                 }
             })?;
             if display.app_id != app.app_id {
-                return Err("App display identity differs from invitation".into());
+                return Err("The app’s display identity doesn’t match the invitation.".into());
             }
             let icon = display.icon.and_then(|hex| {
                 let bytes = (0..hex.len())
@@ -275,7 +278,7 @@ impl Shell {
     ) -> gpui::Stateful<gpui::Div> {
         main = main.child(self.host_callback(
             "resume-opening",
-            "Resume opening",
+            "Resume Opening",
             false,
             move |this, cx| {
                 if this.joining {
@@ -305,16 +308,16 @@ impl Shell {
         } else if let Some(message) = self.visible_opening_error() {
             message.chars().take(512).collect()
         } else {
-            "Opening paused. Your app and saved data are retained.".into()
+            "Opening paused. Your app and its saved data are still available.".into()
         };
         main = main
-            .child(self.host_text(HostText::OpeningTitle, "Opening your app", cx).text_2xl())
+            .child(self.host_text(HostText::OpeningTitle, "Opening your app…", cx).text_2xl())
             .child(self.host_text(HostText::OpeningStatus, status, cx))
             .when_some(self.session_build_status(cx), |view, status| view.child(status));
         if self.joining {
             main = main.child(self.host_callback(
                 "cancel-opening",
-                "Cancel for now",
+                "Cancel for Now",
                 false,
                 move |this, _| {
                     if let Err(error) = this.send.send(Request::CancelTransfer) {
@@ -349,14 +352,14 @@ impl Shell {
         let session = received.session.id.clone();
         main = main.child(self.host_callback(
             "join-personal-volumes",
-            "Allow access to my volumes…",
+            "Allow Access to My Volumes…",
             false,
             move |this, _| this.request_personal(session.clone()),
             cx,
         ));
         main = main.child(self.host_callback(
             "join-session",
-            "Review session…",
+            "Review Session…",
             false,
             Self::show_invitation_review,
             cx,
@@ -400,10 +403,10 @@ impl Shell {
     ) -> gpui::Stateful<gpui::Div> {
         let details = match &invitation.received {
             Some(received) => format!("Shared data: {}", received.root_name),
-            None => "Session details will appear when the sender makes them available.".to_owned(),
+            None => "Session details will appear when the sender shares them.".to_owned(),
         };
         main = main
-            .child(self.host_text(HostText::InvitationTitle, "Join this session", cx).text_2xl())
+            .child(self.host_text(HostText::InvitationTitle, "Join This Session", cx).text_2xl())
             .child(self.host_text(HostText::InvitationRoot, details, cx))
             .child(self.host_text(
                 HostText::InvitationAuthority,
@@ -417,7 +420,7 @@ impl Shell {
         if let InvitationState::Denied { message } | InvitationState::Failed { message } = state {
             main = main.child(self.action(
                 "retry-invitation",
-                "Check again",
+                "Check Again",
                 Request::WatchInvitation { session: invitation.session.clone() },
                 cx,
             ));

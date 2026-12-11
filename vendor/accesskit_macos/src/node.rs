@@ -1056,6 +1056,54 @@ declare_class!(
                 .unwrap_or(false)
         }
 
+        #[method(accessibilityDisclosureLevel)]
+        fn disclosure_level(&self) -> NSInteger {
+            self.resolve(|node| node.level().unwrap_or(1).saturating_sub(1) as NSInteger).unwrap_or(0)
+        }
+
+        #[method(isAccessibilityDisclosed)]
+        fn is_disclosed(&self) -> bool {
+            self.resolve(|node| node.data().is_expanded().unwrap_or(false)).unwrap_or(false)
+        }
+
+        #[method(setAccessibilityDisclosed:)]
+        fn set_disclosed(&self, disclosed: bool) {
+            self.resolve_with_context(|node, tree, context| {
+                let action = if disclosed { Action::Expand } else { Action::Collapse };
+                if node.supports_action(action, &filter) {
+                    if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
+                        context.do_action(ActionRequest { action, target_tree, target_node, data: None });
+                    }
+                }
+            });
+        }
+
+        #[method(accessibilitySortDirection)]
+        fn sort_direction(&self) -> NSAccessibilitySortDirection {
+            self.resolve(|node| match node.sort_direction() {
+                Some(accesskit::SortDirection::Ascending) => NSAccessibilitySortDirection::Ascending,
+                Some(accesskit::SortDirection::Descending) => NSAccessibilitySortDirection::Descending,
+                _ => NSAccessibilitySortDirection::Unknown,
+            }).unwrap_or(NSAccessibilitySortDirection::Unknown)
+        }
+
+        #[method(accessibilityColumnIndexRange)]
+        fn column_index_range(&self) -> NSRange {
+            self.resolve(|node| NSRange::new(node.data().column_index().unwrap_or(0), 1))
+                .unwrap_or(NSRange::new(0, 0))
+        }
+
+        #[method(accessibilityIndex)]
+        fn index(&self) -> NSInteger {
+            self.resolve(|node| node.data().row_index().unwrap_or(0) as NSInteger).unwrap_or(0)
+        }
+
+        #[method(accessibilityRowIndexRange)]
+        fn row_index_range(&self) -> NSRange {
+            self.resolve(|node| NSRange::new(node.data().row_index().unwrap_or(0), 1))
+                .unwrap_or(NSRange::new(0, 0))
+        }
+
         #[method(isAccessibilitySelected)]
         fn is_selected(&self) -> bool {
             self.resolve(|node| {
@@ -1113,9 +1161,27 @@ declare_class!(
             .flatten()
         }
 
+        #[method_id(accessibilityColumnHeaderUIElements)]
+        fn column_headers(&self) -> Option<Id<NSArray<PlatformNode>>> {
+            self.resolve_with_context(|node, _, context| {
+                let headers = node.labelled_by()
+                    .filter(|header| header.role() == Role::ColumnHeader)
+                    .map(|header| context.get_or_create_platform_node(header.id()))
+                    .collect::<Vec<_>>();
+                NSArray::from_vec(headers)
+            })
+        }
+
         #[method_id(accessibilityRows)]
         fn rows(&self) -> Option<Id<NSArray<PlatformNode>>> {
             self.resolve_with_context(|node, _, context| {
+                if node.role() == Role::Table {
+                    let rows = node.filtered_children(filter)
+                        .filter(|child| child.role() == Role::Row)
+                        .map(|child| context.get_or_create_platform_node(child.id()))
+                        .collect::<Vec<_>>();
+                    return Some(NSArray::from_vec(rows));
+                }
                 let wrapper = NodeWrapper(node);
                 if !wrapper.is_container_with_selectable_children() {
                     return None;
@@ -1275,9 +1341,37 @@ declare_class!(
                 if selector == sel!(setAccessibilityValue:) {
                     return (node.supports_text_ranges() && !node.is_read_only()) || node.supports_action(Action::SetValue, &filter);
                 }
+                if selector == sel!(accessibilityDisclosureLevel) {
+                    return node.role() == Role::TreeItem && node.level().is_some();
+                }
+                if selector == sel!(isAccessibilityDisclosed) {
+                    return node.role() == Role::TreeItem && node.data().is_expanded().is_some();
+                }
+                if selector == sel!(setAccessibilityDisclosed:) {
+                    return node.supports_action(Action::Expand, &filter)
+                        || node.supports_action(Action::Collapse, &filter);
+                }
+                if selector == sel!(accessibilitySortDirection) {
+                    return node.sort_direction().is_some();
+                }
+                if selector == sel!(accessibilityColumnIndexRange) {
+                    return node.data().column_index().is_some();
+                }
+                if selector == sel!(accessibilityIndex) {
+                    return matches!(node.role(), Role::Row | Role::TreeItem) && node.data().row_index().is_some();
+                }
+                if selector == sel!(accessibilityRowIndexRange) {
+                    return node.role() == Role::Cell && node.data().row_index().is_some();
+                }
                 if selector == sel!(isAccessibilitySelected) {
                     let wrapper = NodeWrapper(node);
                     return wrapper.is_item_like();
+                }
+                if selector == sel!(accessibilityColumnHeaderUIElements) {
+                    return node.role() == Role::Cell && !node.data().labelled_by().is_empty();
+                }
+                if selector == sel!(accessibilityRows) && node.role() == Role::Table {
+                    return true;
                 }
                 if selector == sel!(accessibilityRows)
                     || selector == sel!(accessibilitySelectedRows)

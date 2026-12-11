@@ -29,7 +29,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         usage: "pb bloblog put-file VOLUME LOG APPEND_ID FILE [FILE ...]",
-        description: "Append binary file contents; - reads stdin. Each blob is limited to 32 KiB. Waits for remote durability; retain APPEND_ID for explicit retry.",
+        description: "Append binary file contents; - reads stdin. Each blob may contain up to 4,294,967,295 bytes. Waits for remote durability; retain APPEND_ID for explicit retry.",
         command: &["bloblog", "put-file"],
         core: false,
     },
@@ -82,14 +82,14 @@ const COMMANDS: &[Command] = &[
         core: false,
     },
     Command {
-        usage: "pb init [PATH] [--name NAME] [--app-id ID] [--lang rust|ocaml]",
-        description: "Create a Rust or OCaml project in a directory empty apart from an optional .git entry, or initialize an existing Playbit source project for the signed-in publisher. Git setup uses an existing repository in the project or a parent directory. Existing source files and data are retained. App IDs default from the directory name; --app-id chooses an exact ID. Interrupted scaffolding resumes from .pb-init.json using its original profile. The default World root derives from the publisher and app ID, with no root identity saved in source.",
+        usage: "pb init [PATH] [--name NAME] [--app-id ID] [--lang rust|ocaml] [--template list|canvas|multiplayer]",
+        description: "Create a Rust or OCaml project in a directory empty apart from an optional .git entry, or initialize an existing Playbit source project for the signed-in publisher. --template chooses the Rust starter for a new project: list (the default) is a shared task list stored in a session volume, canvas is a keyboard- and pointer-driven pixel canvas with a fixed-step simulation, and multiplayer adds a session channel room with presence, a leader and a player count. OCaml has one starter and rejects --template. Git setup uses an existing repository in the project or a parent directory. Existing source files and data are retained. The directory name supplies the default display name. Each new project gets a random 16-byte base58 app ID. Use --app-id to choose an exact ID. Interrupted scaffolding resumes from .pb-init.json using its original profile and template. The default World root derives from the publisher and app ID, with no root identity saved in source.",
         command: &["init"],
         core: true,
     },
     Command {
         usage: "pb run [APP.pbapp] [--incognito] [--release] [--namespace NAME|--dev] [--root-volume ID] [--user-volume ID]\npb run --session SESSION [APP.pbapp]\npb run --build ID [--incognito] [--root-volume ID] [--user-volume ID]\npb run --app PUBLISHER/APP-ID [--incognito] [--root-volume ID] [--user-volume ID]",
-        description: "Build, sign and watch the current source, open a signed exact package/build, follow a published app, or resume a retained session. --incognito opens private snapshots of the available volumes and pins the selected build for a published app. Source rebuilds retain private edits. Quit the app or stop pb to discard the run, including its recordings. --incognito conflicts with --session and --fs. --namespace NAME changes the effective app ID to APP-ID.NAME; --dev means --namespace dev. Namespaces require source. Root/User overrides select existing authorized volumes for a new session and stay retained on resume. --mount ID[:r|rw] selects additional personal data for this local instance. Use repeated --fs PATH[:LABEL[:ro|rw]] to expose host directories in ordinary runs. All forms accept --trace and --gas-limit N. Fuel is unlimited by default or with 0; positive unsigned decimal values may use M for one million. Fuel resets each guest turn; exhaustion halts the instance. Positive fuel cannot be enforced for native executables. --sdk=auto|builtin|system and -v/--verbose control source toolchain selection. Failed updates retain working code and data.",
+        description: "Build, sign and watch the current source, open a signed exact package/build, follow a published app, or resume a retained session. --incognito opens private snapshots of the available volumes and pins the selected build for a published app. Source rebuilds retain private edits. A rebuild follows a saved change to a source file's contents. After a failed update, save an edit to try again. Quit the app or stop pb to discard the run, including its recordings. --incognito conflicts with --session and --fs. --namespace NAME changes the effective app ID to APP-ID.NAME; --dev means --namespace dev. Namespaces require source. Root/User overrides select existing authorized volumes for a new session and stay retained on resume. --mount ID[:r|rw] selects additional personal data for this local instance. Use repeated --fs PATH[:LABEL[:ro|rw]] to expose host directories in ordinary runs. All forms accept --trace and --gas-limit N. Fuel is unlimited by default or with 0; positive unsigned decimal values may use M for one million. Fuel resets each guest turn; exhaustion halts the instance. Positive fuel cannot be enforced for native executables. --sdk=auto|builtin|system and -v/--verbose control source toolchain selection. Failed updates retain working code and data.",
         command: &["run"],
         core: true,
     },
@@ -262,8 +262,8 @@ const COMMANDS: &[Command] = &[
         core: false,
     },
     Command {
-        usage: "pb logs SESSION [--instance ID]",
-        description: "Read retained logs from the selected GUI owner. Multiple running instances require --instance ID.",
+        usage: "pb logs SESSION [--instance ID] [--follow] [--grep TEXT] [--json]",
+        description: "Print retained guest log entries on stdout. Without --instance ID, reads every running instance of the session; when several run, each line starts with [INSTANCE]. --follow keeps printing new entries until the app exits or Ctrl-C, for at most eight instances. --grep TEXT prints only entries containing TEXT; an entry such as a crash report can span lines. --json prints one object per entry with instance, timestamp_micros, severity and message, and is the form to parse.",
         command: &["logs"],
         core: false,
     },
@@ -271,6 +271,12 @@ const COMMANDS: &[Command] = &[
         usage: "pb status",
         description: "Read local runtime/account status.",
         command: &["status"],
+        core: false,
+    },
+    Command {
+        usage: "pb doctor [SESSION]",
+        description: "Report why this account or a session is not synchronizing: connection, the result of the same synchronization pb sync runs with the volume it stopped on, who owns that volume and which sessions use it, the engine's earlier recorded failure such as a development update, queued operations, and each listed session's state on this device. It states what it observed and repairs nothing. It exits 0 whenever it prints a report, also when the report lists problems. Start here when a development update fails.",
+        command: &["doctor"],
         core: false,
     },
     Command {
@@ -382,9 +388,15 @@ const COMMANDS: &[Command] = &[
         core: false,
     },
     Command {
-        usage: "pb input SESSION click TARGET [--instance ID]\npb input SESSION submit TARGET TEXT [--instance ID]\npb input SESSION key [TARGET] KEY down|up [--instance ID]\npb input SESSION pointer TARGET move|down|up|cancel X Y [none|primary] [--instance ID]",
-        description: "Admit one input to the selected GUI owner. Use a Playbit key name for window input. An explicit canvas target accepts left, right, up, down, or space. Pointer X and Y are logical canvas-local coordinates; a down defaults to primary, other phases to none. A move with primary drags. A lost reply never repeats input.",
+        usage: "pb input SESSION click TARGET [--instance ID]\npb input SESSION submit TARGET TEXT [--instance ID]\npb input SESSION key KEY down|up [--instance ID]\npb input SESSION key KEY --hold DURATION [--instance ID]\npb input SESSION pointer TARGET move|down|up|cancel X Y [none|primary] [--instance ID]",
+        description: "Admit one input to the selected GUI owner. KEY is a Playbit key name such as W, Left or Space. --hold presses the key, waits DURATION such as 300ms or 2s (at most 60s), and releases it; interrupting pb during the wait leaves the key pressed. Pointer X and Y are logical canvas-local coordinates; a down defaults to primary, other phases to none. A move with primary drags. A lost reply never repeats input.",
         command: &["input"],
+        core: false,
+    },
+    Command {
+        usage: "pb input SESSION script FILE|- [--instance ID]",
+        description: "Run timed input against one GUI owner from a script file, or - for stdin. Each line is one step: click, submit, key with down or up, or pointer, with the arguments of the single-input forms (submit TEXT is the rest of the line, trimmed and never empty; --hold is not a script step), wait DURATION such as 450ms or 1s, or screenshot FILE.png, which must not name a directory or repeat an earlier destination as written; a relative FILE is resolved against the current directory, an existing file is replaced, and files are written after the last step. Blank lines and lines starting with # are skipped. A wait delays the following steps relative to the previous one; other steps take no planned time, and steps are sent on a monotonic schedule so delivery time does not accumulate. The whole script is checked before the first step and errors name the line. Limits: 64 KiB, 256 steps, 60s per wait, 300s of waits in total, 8 screenshots. Prints one JSON result with the steps run, elapsed_ms, late_ms_max (the longest a step started after its planned time) and the screenshots written. A failed step stops the script; accepted input is not undone, so held keys stay pressed, as they do when pb is interrupted. Screenshots taken before the failure are still written. A screenshot that cannot be written fails the command after the input has run, with its line and file; the others are still written. A step whose reply is lost may still have been accepted.",
+        command: &["input", "script"],
         core: false,
     },
 ];

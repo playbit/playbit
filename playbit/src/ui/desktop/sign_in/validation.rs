@@ -22,8 +22,8 @@ pub fn email(value: &str) -> bool {
 /// Called only for an invalid key; match the parser's whitespace handling.
 pub fn account_key_error(value: &str) -> &'static str {
     match value.trim().len().cmp(&crate::store::account_key::TEXT_BYTES) {
-        std::cmp::Ordering::Less => "Account key too short",
-        std::cmp::Ordering::Greater => "Account key too long",
+        std::cmp::Ordering::Less => "The account key is too short.",
+        std::cmp::Ordering::Greater => "The account key is too long.",
         std::cmp::Ordering::Equal => "Invalid account key",
     }
 }
@@ -42,10 +42,10 @@ mod tests {
     use super::*;
     #[test]
     fn key_length_feedback_matches_trimmed_parser_input() {
-        assert_eq!(account_key_error("a123"), "Account key too short");
-        assert_eq!(account_key_error(&"a".repeat(24)), "Account key too long");
+        assert_eq!(account_key_error("a123"), "The account key is too short.");
+        assert_eq!(account_key_error(&"a".repeat(24)), "The account key is too long.");
         assert_eq!(account_key_error(&"0".repeat(23)), "Invalid account key");
-        assert_eq!(account_key_error("   a123   "), "Account key too short");
+        assert_eq!(account_key_error("   a123   "), "The account key is too short.");
         assert_eq!(account_key_error(&format!("  {}  ", "0".repeat(23))), "Invalid account key");
     }
 

@@ -1,6 +1,7 @@
 //! Same-user tools address one exact GUI-owned session instance. One exchange
 //! has one result; losing a reply never replays input or an application Quit.
 pub(crate) mod canvas_input;
+pub mod sequence;
 
 #[cfg(feature = "process")]
 use crate::engine::ipc;

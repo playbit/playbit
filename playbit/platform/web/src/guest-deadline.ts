@@ -17,7 +17,7 @@ export class GuestDeadline {
         return !this.retired && (!wait || hasEvents || (wait.deadline !== INDEFINITE && clockNs() >= wait.deadline));
     }
     enter(): Promise<void> {
-        if (this.retired) throw new Error("Guest deadline owner retired");
+        if (this.retired) throw new Error("Guest deadline owner ended.");
         if (this.segment) throw new Error("Guest deadline turn already active");
         const wait = this.wait;
         return new Promise<void>((finish, fail) => {
@@ -65,7 +65,7 @@ export class GuestDeadline {
         }
     }
     retire(): void {
-        if (this.segment) throw new Error("Cannot retire an executing guest");
+        if (this.segment) throw new Error("Wait for the app to finish running before stopping it.");
         clearTimeout(this.wait?.timer);
         // Drop the only handle that could resume this stack. Rejecting the
         // import would run old guest exception handlers after its owner retires.

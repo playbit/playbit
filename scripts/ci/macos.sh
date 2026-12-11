@@ -11,6 +11,7 @@ python3 scripts/test_macos_target.py
 # Check Universal Link signing grants and the actual AppKit activity callback.
 python3 playbit/platform/macos/test_provider_signing.py
 python3 playbit/platform/macos/test_thumbnail.py
+python3 playbit/platform/macos/test_codesign_timestamp.py
 cargo test --locked -p gpui --lib platform::mac::platform::tests::universal_links_deliver_fragments_before_and_after_launch
 
 # Check the iOS library with warnings denied.

@@ -1,5 +1,6 @@
 //! Session and volume lists, sidebar controls, and keyboard navigation.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::zoom::length as ui;
 use gpui::Focusable;
 use playbit_api::ui::{Theme, ThemeColor as Role};
@@ -136,6 +137,7 @@ impl Shell {
             return false;
         }
         self.sidebar_session = Some(id);
+        self.leave_whats_new(cx);
         self.trash_open = false;
         self.sidebar_volumes = volumes;
         self.browser = None;
@@ -184,8 +186,9 @@ impl Shell {
         let weak = cx.weak_entity();
         self.navigation_button(
             "join".into(),
-            if self.sidebar_volumes { "New volume" } else { "New session" },
-            self.browser.is_none()
+            if self.sidebar_volumes { "New Volume" } else { "New Session" },
+            !self.whats_new.open
+                && self.browser.is_none()
                 && !self.trash_open
                 && self.personal.is_none()
                 && self.opening.is_none()
@@ -199,6 +202,7 @@ impl Shell {
                     if !this.prepare_browser_navigation(cx) {
                         return;
                     }
+                    this.leave_whats_new(cx);
                     if this.sidebar_volumes {
                         this.start_volume_creation(
                             Request::CreateVolume {
@@ -265,7 +269,7 @@ impl Shell {
     ) -> Vec<Entity<controls::Control>> {
         let mut rows = Vec::with_capacity(sessions.len().min(256));
         if sessions.len() > 256 {
-            self.error = "This session list exceeds the 256-session display limit.".into();
+            self.error = "Playbit can display up to 256 sessions.".into();
         } else {
             for session in sessions {
                 let id = session.id.as_str();
@@ -329,13 +333,13 @@ impl Shell {
                         if self.error.is_empty() {
                             "Loading app list…"
                         } else {
-                            "The app list failed to load"
+                            "Playbit couldn’t load the app list."
                         }
                     } else if sessions_empty {
-                        "Your personal and saved apps appear here\n\n\
-                         No apps available; try a featured app, or create an app using a template"
+                        "Your personal and saved apps appear here.\n\nTo get started, try a featured \
+                         app or create one from a template."
                     } else {
-                        "The app list failed to load"
+                        "Playbit couldn’t load the app list."
                     },
                     cx,
                 )
@@ -413,6 +417,7 @@ impl Shell {
                 && self.sidebar_volume_count() < 256
                 && let Some(pending) = &self.pending_volume
             {
+                pending.control.update(cx, |control, cx| control.set_theme(&theme(), cx));
                 rows.insert(pending.position(&self.volumes), Row::Control(pending.control.clone()));
             }
         }
@@ -451,9 +456,12 @@ impl Shell {
                                                     .size(ui(16.))
                                                     .flex_none()
                                                     .text_color(if *selected {
-                                                        gpui::white()
+                                                        theme_color_or(
+                                                            Role::MenuSelectionText,
+                                                            gpui::white(),
+                                                        )
                                                     } else {
-                                                        gpui::black()
+                                                        theme_color_or(Role::Text, gpui::black())
                                                     }),
                                             )
                                             .child(div().flex_1().min_w_0().child(editor.clone())),
@@ -467,15 +475,11 @@ impl Shell {
                     .h_full(),
                 )
                 .child(crate::ui::desktop::scrollbar::Scrollbars::overlay(&self.volume_scrollbars));
-        } else if self.sidebar_volume_count() == 0 {
+        } else if !theme::has_custom_palette() && self.sidebar_volume_count() == 0 {
             volumes = volumes.child(
                 self.host_text(
                     HostText::EmptyVolumes,
-                    concat!(
-                        "Your personal volumes appear here\n\n",
-                        "They provide synchronized storage which you can access ",
-                        "from within Playbit apps\n\nNo volumes available"
-                    ),
+                    "No personal volumes yet\n\nYour volumes appear here. Playbit apps can use them to store and sync data.",
                     cx,
                 )
                 .p(ui(12.))
@@ -564,7 +568,8 @@ impl Shell {
         let activate: controls::Activate = Rc::new(move |_, cx| {
             let _ = weak.update(cx, |host, cx| host.open_local_draft(id, cx));
         });
-        let theme = playbit_api::ui::Theme::light();
+        let theme = crate::ui::desktop::appearance::management_theme()
+            .unwrap_or_else(playbit_api::ui::Theme::light);
         let properties = controls::Properties {
             kind: controls::Kind::Button(playbit_api::ui::ButtonStyle::Default),
             label: "Contains draft changes",
@@ -625,8 +630,8 @@ impl Shell {
         volume: crate::store::Volume,
         cx: &mut Context<Self>,
     ) -> bool {
-        let app = self.applications.schema_app_for_volume(volume.id).cloned();
-        if !self.select_volume_in(volume, None, app, cx) {
+        let schema = self.applications.schema_for_volume(volume.id);
+        if !self.select_volume_in(volume, None, schema, cx) {
             return false;
         }
         self.sidebar_volumes = true;
@@ -642,7 +647,7 @@ impl Shell {
         &mut self,
         volume: crate::store::Volume,
         session: Option<[u8; 32]>,
-        app: Option<crate::package::AppIdentity>,
+        schema: Option<browser::DocdbSchema>,
         cx: &mut Context<Self>,
     ) -> bool {
         let same_target = |browser: &browser::Browser| {
@@ -654,6 +659,7 @@ impl Shell {
             return false;
         }
         self.cancel_invitation_restoration();
+        self.leave_whats_new(cx);
         self.personal = None;
         self.new_session = None;
         self.leave_invitation();
@@ -664,7 +670,7 @@ impl Shell {
                 if !browser.show_volume(cx) {
                     return false;
                 }
-                browser.set_docdb_app(app, cx);
+                browser.set_docdb_schema(schema, cx);
                 true
             });
             cx.notify();
@@ -672,7 +678,7 @@ impl Shell {
         }
         let browser = cx.new(|cx| {
             let mut browser = browser::Browser::new(volume, self.send.for_browser(session), cx);
-            browser.set_docdb_app(app, cx);
+            browser.set_docdb_schema(schema, cx);
             browser.set_account(self.account.id, self.account_profile.display_name.as_deref());
             browser.set_permission_names_online(self.ap_status.read(cx).live(), cx);
             browser.set_permission_participant_names(&self.applications.participant_names, cx);
@@ -884,7 +890,8 @@ impl Shell {
         let muted = account.read(cx).popup_is_open();
         let volumes = self.sidebar_tab(true, muted, cx);
         let sessions = self.sidebar_tab(false, muted, cx);
-        let new_session = !self.sidebar_volumes
+        let new_session = !self.whats_new.open
+            && !self.sidebar_volumes
             && self.browser.is_none()
             && self.personal.is_none()
             && self.opening.is_none()
@@ -901,7 +908,7 @@ impl Shell {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(gpui::rgb(0xececec))
+            .bg(theme_color_or(Role::PanelBackground, gpui::rgb(0xececec)))
             .border_r_1()
             .border_color(super::theme::column_divider_color())
             .child(
@@ -929,6 +936,9 @@ impl Shell {
             .when(!self.sidebar_volumes && self.session_icons.failures() > 0, |v| {
                 v.child(self.artwork_error(theme, cx))
             })
+            .when(self.whats_new.notice.is_some(), |v| {
+                v.child(div().flex_none().px(ui(8.)).pb(ui(8.)).child(self.whats_new_banner(cx)))
+            })
             .child(
                 div()
                     .h(ui(40.))
@@ -940,7 +950,7 @@ impl Shell {
                     .pt(ui(7.))
                     .pb(ui(8.))
                     .border_t_1()
-                    .border_color(gpui::rgba(0x0000001a))
+                    .border_color(theme_color_or(Role::Separator, gpui::rgba(0x0000001a)))
                     .child(
                         div()
                             .flex()
@@ -958,7 +968,10 @@ impl Shell {
                             footer.child(
                                 self.host_text(HostText::ReleaseChannel, self.channel.label(), cx)
                                     .text_size(ui(10.))
-                                    .text_color(gpui::rgba(0x00000099)),
+                                    .text_color(theme_color_or(
+                                        Role::TextSecondary,
+                                        gpui::rgba(0x00000099),
+                                    )),
                             )
                         },
                     )
@@ -978,26 +991,7 @@ impl Shell {
             if volumes { "Volumes" } else { "Apps" },
             false,
             Rc::new(move |_, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    let leave_volume = !volumes && !this.applications.root_open;
-                    if leave_volume && !this.prepare_browser_navigation(cx) {
-                        return;
-                    }
-                    if this.sidebar_volumes != volumes {
-                        this.applications.did_navigate();
-                    }
-                    this.sidebar_volumes = volumes;
-                    if !volumes {
-                        this.trash_open = false;
-                    }
-                    this.new_session = None;
-                    if leave_volume {
-                        this.browser = None;
-                    }
-                    this.refresh_logs(cx);
-                    this.refresh_application_instances(cx);
-                    cx.notify();
-                });
+                let _ = weak.update(cx, |this, cx| this.show_sidebar_tab(volumes, cx));
             }),
             None,
             cx,
@@ -1015,6 +1009,28 @@ impl Shell {
             )
         });
         control
+    }
+
+    pub(super) fn show_sidebar_tab(&mut self, volumes: bool, cx: &mut Context<Self>) {
+        let leave_volume = !volumes && !self.applications.root_open;
+        if leave_volume && !self.prepare_browser_navigation(cx) {
+            return;
+        }
+        self.leave_whats_new(cx);
+        if self.sidebar_volumes != volumes {
+            self.applications.did_navigate();
+        }
+        self.sidebar_volumes = volumes;
+        if !volumes {
+            self.trash_open = false;
+        }
+        self.new_session = None;
+        if leave_volume {
+            self.browser = None;
+        }
+        self.refresh_logs(cx);
+        self.refresh_application_instances(cx);
+        cx.notify();
     }
 }
 
@@ -1110,12 +1126,11 @@ mod tests {
             })
             .unwrap();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        visual.simulate_click(point, Default::default());
         visual.run_until_parked();
         host.read_with(cx, |host, cx| {
             assert_eq!(host.browser.as_ref().unwrap().read(cx).volume.id, ids[2]);
         });
-        visual.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
         let control = host.read_with(cx, |host, _| {
             host.navigation_controls[&format!("volume-{}", ids[2])].clone()
         });
@@ -1277,6 +1292,7 @@ mod tests {
         let copy = volume(crate::store::Id::from_bytes([5; 16]), "Archive Copy");
         host.update(cx, |host, cx| {
             host.sessions = vec![SessionRow {
+                app: test_support::app_identity(),
                 reference: String::new(),
                 id: session.clone(),
                 resolved_build_id: crate::identifier::encode(&[7; 32]),
@@ -1699,6 +1715,7 @@ mod tests {
         host.update(cx, |host, cx| {
             host.sidebar_volumes = false;
             host.sessions = vec![SessionRow {
+                app: test_support::app_identity(),
                 reference: code.clone(),
                 id: id.clone(),
                 resolved_build_id: crate::identifier::encode(&[0x42; 32]),
@@ -2006,6 +2023,7 @@ mod tests {
         host.update(cx, |host, cx| {
             host.sessions = (0..64)
                 .map(|i| SessionRow {
+                    app: test_support::app_identity(),
                     reference: String::new(),
                     id: crate::identifier::encode(&{
                         let mut bytes = [0; 32];
@@ -2037,7 +2055,7 @@ mod tests {
             visual.run_until_parked();
             assert!(handle.max_offset().height > px(0.));
             let bounds = handle.bounds();
-            assert_eq!(bounds.right(), px(224.));
+            assert_eq!(bounds.right(), px(240. - 18.));
             let rail = gpui::point(bounds.right() + px(8.), bounds.center().y);
             visual.simulate_mouse_move(rail, None, Default::default());
             visual.simulate_click(rail, Default::default());
@@ -2103,6 +2121,17 @@ mod tests {
                     handle.set_offset(gpui::point(px(0.), edge));
                 }
             }
+            host.update(&mut visual, |host, cx| {
+                if volumes {
+                    host.volumes.truncate(1);
+                } else {
+                    host.sessions.truncate(1);
+                }
+                cx.notify();
+            });
+            visual.run_until_parked();
+            assert_eq!(handle.max_offset().height, px(0.));
+            assert_eq!(handle.bounds().right(), px(240.));
         }
     }
     #[gpui::test]
@@ -2128,6 +2157,7 @@ mod tests {
             };
             host.sessions = (0..128)
                 .map(|i| SessionRow {
+                    app: test_support::app_identity(),
                     reference: String::new(),
                     id: crate::identifier::encode(&{
                         let mut bytes = [0; 32];
@@ -2231,6 +2261,7 @@ mod tests {
     fn repeated_apps_keep_distinct_labels_even_when_short_prefixes_collide() {
         let sessions = vec![
             SessionRow {
+                app: test_support::app_identity(),
                 reference: "12345678a11111111111111".into(),
                 id: format!("12345678{}", "a".repeat(56)),
                 build_state: crate::engine::builds::BuildState::Ready,
@@ -2238,6 +2269,7 @@ mod tests {
                 resolved_build_id: String::new(),
             },
             SessionRow {
+                app: test_support::app_identity(),
                 reference: "12345678b11111111111111".into(),
                 id: format!("12345678{}", "b".repeat(56)),
                 build_state: crate::engine::builds::BuildState::Ready,
@@ -2245,6 +2277,7 @@ mod tests {
                 resolved_build_id: String::new(),
             },
             SessionRow {
+                app: test_support::app_identity(),
                 reference: String::new(),
                 id: crate::identifier::encode(&[0x33; 32]),
                 build_state: crate::engine::builds::BuildState::Ready,
@@ -2319,6 +2352,7 @@ mod tests {
         let gate = shell.read_with(cx, |shell, _| shell.send.gate());
         shell.update(cx, |shell, cx| {
             shell.sessions = vec![SessionRow {
+                app: test_support::app_identity(),
                 reference: String::new(),
                 id: "same-session".into(),
                 build_state: crate::engine::builds::BuildState::Ready,

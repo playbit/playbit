@@ -51,6 +51,107 @@ fn incompatible_and_markerless_profiles_refuse_before_any_retained_bytes_change(
     assert_eq!(reopened.pending_operations().unwrap(), pending);
 }
 #[test]
+fn detached_bloblog_join_admits_parts_before_writing_its_first_split_entry() {
+    use crate::store::bloblog::{self, ApReceipt, Log, Page};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = LocalStore::open(directory.path()).unwrap();
+    let volume = store.create_volume("Joining", true).unwrap().id;
+    let entry = crate::store::EntryId::generate().unwrap();
+    let database = create_replica(
+        &directory.path().join("detached.kvdb"),
+        [3; 32],
+        PROFILE_DATABASE_CACHE_BYTES,
+    )
+    .unwrap();
+    let log = Log { database: &database, volume, entry, encryption_key: None, now: 1 };
+    let entries = bloblog::append_entries(
+        store.account().id,
+        volume,
+        entry,
+        Id::generate().unwrap(),
+        &[(0..kvdb::VALUE_SIZE_MAX - bloblog::ENTRY_HEADER_BYTES - 3)
+            .map(|i| (i % 251) as u8)
+            .collect()],
+    )
+    .unwrap();
+    let header = bloblog::EntryHeader::from_entry(&entries[0]).unwrap();
+    let incoming = &entries[0].data;
+    let scratch = directory.path().join("staging");
+    let stage = |payload: &[u8]| {
+        bloblog::StagedEntry::receive(
+            &scratch,
+            header,
+            payload.chunks(bloblog::PAGE_BYTES).map(<[u8]>::to_vec),
+        )
+    };
+    assert!(stage(&incoming[..incoming.len() - 1]).is_err());
+    let corrupt = bloblog::StagedEntry::receive(
+        &scratch,
+        header,
+        incoming.chunks(bloblog::PAGE_BYTES).map(|chunk| {
+            let mut bytes = chunk.to_vec();
+            bytes[0] ^= 1;
+            bytes
+        }),
+    );
+    assert!(corrupt.is_err());
+    let staged = stage(incoming).unwrap();
+    let page = Page { entries: Vec::new(), cursor: log.start_cursor(), more: false };
+    let original = fs::read(directory.path().join(FILE)).unwrap();
+    let apply = || {
+        store.receive_detached_bloblog_page(
+            &log,
+            &page,
+            Some(&staged),
+            Some(ApReceipt::Page { after: None, cursor: &page.cursor, more: false }),
+        )
+    };
+
+    FAILURE.with(|failure| failure.set(Some(Boundary::MetadataCommit)));
+    let first = apply();
+    FAILURE.with(|failure| failure.set(None));
+    assert!(first.is_err());
+    assert!(log.get(None).unwrap().entries.is_empty());
+    assert!(database.begin_read().unwrap().get(b"remote-cursor").unwrap().is_none());
+
+    apply().unwrap();
+    let header = fs::read(directory.path().join(FILE)).unwrap();
+    let metadata = store.metadata.begin_read().unwrap();
+    let logical = metadata.get(profile::format::KEY).unwrap().unwrap();
+    assert_eq!(header, logical.as_ref());
+    assert_eq!(
+        header,
+        profile::format::promote_app_scopes(&original, profile::format::BLOBLOG_PARTS).unwrap()
+    );
+    use playbit_api::abi::bloblog as abi;
+    let first = log.guest_read(None, 0).unwrap();
+    let first = abi::decode_page(&first).unwrap();
+    let cursor = bloblog::Cursor::parse(first.cursor).unwrap();
+    assert_eq!(first.entries.clone().next().unwrap().id, *entries[0].id.as_bytes());
+    assert_eq!(first.next_offset, abi::PAGE_BYTES as u64);
+    for start in [0, 4 * 1024 * 1024 - 80, incoming.len() - abi::PAGE_BYTES] {
+        let frame = if start == 0 {
+            log.guest_read(None, 0)
+        } else {
+            log.guest_read(Some(&cursor), start as u64)
+        }
+        .unwrap();
+        let page = abi::decode_page(&frame).unwrap();
+        let entry = page.entries.clone().next().unwrap();
+        assert_eq!(
+            (page.cursor, entry.offset, entry.total_length),
+            (cursor.as_str(), start as u64, incoming.len() as u64)
+        );
+        assert_eq!(entry.data, &incoming[start..start + abi::PAGE_BYTES]);
+        assert_eq!(page.more, start + abi::PAGE_BYTES < incoming.len());
+    }
+    assert!(log.guest_read(Some(&cursor), incoming.len() as u64).is_err());
+    let end = log.guest_read(Some(&cursor), 0).unwrap();
+    assert_eq!(abi::decode_page(&end).unwrap().entries.len(), 0);
+}
+
+#[test]
 fn exclusive_lifetime_owner_prevents_an_overlapping_format_writer() {
     let directory = tempfile::tempdir().unwrap();
     let store = LocalStore::open(directory.path()).unwrap();

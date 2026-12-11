@@ -92,6 +92,19 @@ class ProviderSigningTests(unittest.TestCase):
         self.assertNotIn("com.apple.developer.associated-domains", host)
         self.assertFalse((self.contents / "embedded.provisionprofile").exists())
 
+    def test_debug_extension_has_its_own_name(self):
+        # Finder names a domain's folder after its extension; debug and release
+        # share domain identifiers, so their extension names must differ.
+        for identifier, name in [("playbit.engine", "Playbit"), ("playbit.engine.debug", "Playbit Debug")]:
+            with self.subTest(identifier=identifier):
+                info_path = self.contents / "Info.plist"
+                info = plistlib.loads(info_path.read_bytes())
+                provider.write(info_path, {**info, "CFBundleIdentifier": identifier})
+                self.build(provisioned=False)
+                extension = self.contents / "PlugIns/PlaybitFileProvider.appex/Contents/Info.plist"
+                info = plistlib.loads(extension.read_bytes())
+                self.assertEqual((info["CFBundleName"], info["CFBundleDisplayName"]), (name, name))
+
 
 if __name__ == "__main__":
     unittest.main()

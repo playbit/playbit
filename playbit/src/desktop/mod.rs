@@ -5,6 +5,8 @@ mod ap_status;
 mod application_browser;
 mod browser;
 mod crash_reports;
+mod docdb_icons;
+mod docdb_titlebar;
 mod draft_lifecycle;
 mod draft_publications;
 mod drafts;
@@ -58,6 +60,7 @@ mod volume_creation;
 mod volume_invitations;
 mod volume_pages;
 mod welcome_view;
+mod whats_new;
 mod worker;
 mod worker_copy;
 mod worker_data;
@@ -78,7 +81,7 @@ use crate::ui::desktop::sign_in::validation as account_form;
 use crate::ui::desktop::{UI_FONT_FAMILY, controls, text_editor};
 use gpui::{
     App, Application, Bounds, ClipboardItem, Context, Entity, PromptButton, PromptLevel,
-    SharedString, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, rgba, size,
+    SharedString, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgba, size,
 };
 use host_text::Text as HostText;
 use session_log_view::LogView;

@@ -83,22 +83,22 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
         memory.data_mut(&mut store)[16..31].fill(7);
         memory.data_mut(&mut store)[32..48].fill(1);
         // The second record has an extension; stride padding is not a field.
-        memory.data_mut(&mut store)[64..68].copy_from_slice(&16u32.to_le_bytes());
-        memory.data_mut(&mut store)[72..76].copy_from_slice(&128u32.to_le_bytes());
-        memory.data_mut(&mut store)[76..80].copy_from_slice(&3u32.to_le_bytes());
-        memory.data_mut(&mut store)[80..88].fill(0xa5);
-        memory.data_mut(&mut store)[88..92].copy_from_slice(&24u32.to_le_bytes());
-        memory.data_mut(&mut store)[128..131].copy_from_slice(&[0, 255, 128]);
+        memory.data_mut(&mut store)[64..72].copy_from_slice(&32u64.to_le_bytes());
+        memory.data_mut(&mut store)[80..84].copy_from_slice(&160u32.to_le_bytes());
+        memory.data_mut(&mut store)[88..96].copy_from_slice(&3u64.to_le_bytes());
+        memory.data_mut(&mut store)[96..104].fill(0xa5);
+        memory.data_mut(&mut store)[104..112].copy_from_slice(&40u64.to_le_bytes());
+        memory.data_mut(&mut store)[160..163].copy_from_slice(&[0, 255, 128]);
         for (count, stride, output, expected) in [
-            (129, 24, 256, -9),
-            (0, 24, 256, -3),
+            (65_536, 40, 256, -9),
+            (0, 40, 256, -3),
             (2, 12, 256, -3),
             (2, 18, 256, -3),
             (2, 4097, 256, -9),
         ] {
             assert_eq!(
                 super::tests::save_handle(
-                    invoke.call(&mut store, (0x170, volume, 16, 64, count, stride, 32)).unwrap(),
+                    invoke.call(&mut store, (0x178, volume, 16, 64, count, stride, 32)).unwrap(),
                     &mut store,
                     memory,
                     output
@@ -106,11 +106,11 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
                 expected
             );
         }
-        for (size, expected) in [(15u32, -3), (25, -3), (4097, -3)] {
-            memory.data_mut(&mut store)[88..92].copy_from_slice(&size.to_le_bytes());
+        for (size, expected) in [(31u64, -3), (41, -3), (4097, -3)] {
+            memory.data_mut(&mut store)[104..112].copy_from_slice(&size.to_le_bytes());
             assert_eq!(
                 super::tests::save_handle(
-                    invoke.call(&mut store, (0x170, volume, 16, 64, 2, 24, 32)).unwrap(),
+                    invoke.call(&mut store, (0x178, volume, 16, 64, 2, 40, 32)).unwrap(),
                     &mut store,
                     memory,
                     256
@@ -118,11 +118,11 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
                 expected
             );
         }
-        memory.data_mut(&mut store)[88..92].copy_from_slice(&24u32.to_le_bytes());
-        memory.data_mut(&mut store)[104] = 1;
+        memory.data_mut(&mut store)[104..112].copy_from_slice(&40u64.to_le_bytes());
+        memory.data_mut(&mut store)[136] = 1;
         assert_eq!(
             super::tests::save_handle(
-                invoke.call(&mut store, (0x170, volume, 16, 64, 2, 24, 32)).unwrap(),
+                invoke.call(&mut store, (0x178, volume, 16, 64, 2, 40, 32)).unwrap(),
                 &mut store,
                 memory,
                 256
@@ -131,10 +131,10 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
         );
         assert!(records.lock().unwrap().calls.is_empty());
         assert_eq!(&memory.data(&store)[256..264], &[0; 8]);
-        memory.data_mut(&mut store)[104] = 0;
+        memory.data_mut(&mut store)[136] = 0;
         assert_eq!(
             super::tests::save_handle(
-                invoke.call(&mut store, (0x170, volume, 16, 64, 2, 24, 32)).unwrap(),
+                invoke.call(&mut store, (0x178, volume, 16, 64, 2, 40, 32)).unwrap(),
                 &mut store,
                 memory,
                 256
@@ -142,7 +142,7 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
             0
         );
         let handle = u64::from_le_bytes(memory.data(&store)[256..264].try_into().unwrap());
-        memory.data_mut(&mut store)[128..131].fill(9);
+        memory.data_mut(&mut store)[160..163].fill(9);
         assert_eq!(
             records.lock().unwrap().calls[0].operation,
             DataOperation::BloblogAppend {
@@ -151,7 +151,7 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
                 blobs: vec![vec![0, 255, 128], vec![]]
             }
         );
-        assert_eq!(invoke.call(&mut store, (0x171, handle, 640, 1, 520, 0, 0)).unwrap(), -6);
+        assert_eq!(invoke.call(&mut store, (0x179, handle, 640, 1, 520, 0, 0)).unwrap(), -6);
         let cursor = crate::store::bloblog::Cursor::parse(&format!(
             "1/{}/{}/{}/0/{}",
             crate::store::Id::from_bytes([6; 16]),
@@ -165,17 +165,17 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
             .unwrap()
             .results
             .insert(1, Ok(Arc::new(DataResult::BloblogAppended(cursor.clone()))));
-        assert_eq!(invoke.call(&mut store, (0x173, handle, 640, 104, 520, 0, 0)).unwrap(), -8);
-        assert_eq!(invoke.call(&mut store, (0x171, handle, 640, 1, 520, 0, 0)).unwrap(), -11);
+        assert_eq!(invoke.call(&mut store, (0x17b, handle, 640, 104, 520, 0, 0)).unwrap(), -8);
+        assert_eq!(invoke.call(&mut store, (0x179, handle, 640, 1, 520, 0, 0)).unwrap(), -11);
         assert!(records.lock().unwrap().released.is_empty());
         assert_eq!(
-            u32::from_le_bytes(memory.data(&store)[520..524].try_into().unwrap()) as usize,
+            u64::from_le_bytes(memory.data(&store)[520..528].try_into().unwrap()) as usize,
             cursor.as_str().len()
         );
         memory.grow(&mut store, 1).unwrap();
-        assert_eq!(invoke.call(&mut store, (0x171, handle, 640, 104, 640, 0, 0)).unwrap(), -3);
+        assert_eq!(invoke.call(&mut store, (0x179, handle, 640, 104, 640, 0, 0)).unwrap(), -3);
         assert!(records.lock().unwrap().released.is_empty());
-        assert_eq!(invoke.call(&mut store, (0x171, handle, 640, 104, 520, 0, 0)).unwrap(), 0);
+        assert_eq!(invoke.call(&mut store, (0x179, handle, 640, 104, 520, 0, 0)).unwrap(), 0);
         assert_eq!(
             &memory.data(&store)[640..640 + cursor.as_str().len()],
             cursor.as_str().as_bytes()
@@ -183,7 +183,7 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
         assert_eq!(
             super::tests::save_handle(
                 invoke
-                    .call(&mut store, (0x172, volume, 16, 640, cursor.as_str().len() as u64, 0, 0))
+                    .call(&mut store, (0x17a, volume, 16, 640, cursor.as_str().len() as u64, 0, 0))
                     .unwrap(),
                 &mut store,
                 memory,
@@ -194,18 +194,40 @@ fn wasm_bloblog_admits_owned_batches_and_retains_completions_across_memory_growt
         let handle = u64::from_le_bytes(memory.data(&store)[256..264].try_into().unwrap());
         records.lock().unwrap().results.insert(
             2,
-            Ok(Arc::new(DataResult::BloblogPage(crate::store::bloblog::Page {
-                entries: vec![],
-                cursor: cursor.clone(),
-                more: false,
-            }))),
+            Ok(Arc::new(DataResult::BloblogFrame(
+                crate::store::bloblog::Page {
+                    entries: vec![],
+                    cursor: cursor.clone(),
+                    more: false,
+                }
+                .guest_frame()
+                .unwrap(),
+            ))),
         );
-        assert_eq!(invoke.call(&mut store, (0x173, handle, 640, 104, 520, 0, 0)).unwrap(), 0);
-        let length = u32::from_le_bytes(memory.data(&store)[520..524].try_into().unwrap()) as usize;
+        memory.data_mut(&mut store)[520..528].fill(0xff);
+        assert_eq!(invoke.call(&mut store, (0x17b, handle, 640, 1 << 32, 520, 0, 0)).unwrap(), -9);
+        assert_eq!(invoke.call(&mut store, (0x17b, handle, 640, 0, 520, 0, 0)).unwrap(), -11);
+        assert_eq!(
+            u64::from_le_bytes(memory.data(&store)[520..528].try_into().unwrap()),
+            17 + cursor.as_str().len() as u64,
+        );
+        assert_eq!(invoke.call(&mut store, (0x17b, handle, 640, 104, 520, 0, 0)).unwrap(), 0);
+        let length = u64::from_le_bytes(memory.data(&store)[520..528].try_into().unwrap()) as usize;
         let page = playbit_api::abi::bloblog::decode_page(&memory.data(&store)[640..640 + length])
             .unwrap();
         assert_eq!(page.cursor, cursor.as_str());
         assert_eq!(page.entries.len(), 0);
         assert_eq!(records.lock().unwrap().released, [1, 2]);
+        memory.data_mut(&mut store)[640..640 + cursor.as_str().len()]
+            .copy_from_slice(cursor.as_str().as_bytes());
+        assert!(
+            invoke
+                .call(&mut store, (0x17a, volume, 16, 640, cursor.as_str().len() as u64, 65_536, 0))
+                .unwrap()
+                > 0
+        );
+        assert!(
+            matches!(&records.lock().unwrap().calls[2].operation, DataOperation::BloblogReadChunk { offset: 65_536, cursor: Some(actual), .. } if actual == &cursor)
+        );
     }
 }

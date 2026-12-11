@@ -1,4 +1,6 @@
-//! Live, encrypted named channels. Storage authority is deliberately absent here.
+//! Live, encrypted named channels. A channel grants no storage authority. The
+//! first named subscribe or publish of a new session opens its lazy World or
+//! Shared volume, as a first data access would, so the session can be joined.
 use crate::{
     engine::Result,
     network::ap::{
@@ -41,15 +43,87 @@ impl std::fmt::Display for PublicationUncertain {
     }
 }
 impl std::error::Error for PublicationUncertain {}
+/// Publishing a new session for a named subscribe or publish failed in the
+/// store. The guest gets the status the same failure gives a data operation.
+#[derive(Debug)]
+pub(crate) struct NotShareable(crate::store::Error);
+impl std::fmt::Display for NotShareable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this session cannot use named channels: {}", self.0)
+    }
+}
+impl std::error::Error for NotShareable {}
+/// A transport or AP failure is Unavailable, which the runtime answers on its
+/// listener by listening again. A store refusal keeps its own status.
 pub(crate) fn host_error(
     error: Box<dyn std::error::Error + Send + Sync>,
 ) -> playbit_api::abi::syscall::Error {
+    use playbit_api::abi::syscall::Error as Host;
     if error.is::<PublicationUncertain>() {
-        playbit_api::abi::syscall::Error::Uncertain
-    } else if error.is::<ConsumerOverflow>() {
-        playbit_api::abi::syscall::Error::LimitExceeded
-    } else {
-        playbit_api::abi::syscall::Error::Unavailable
+        return Host::Uncertain;
+    }
+    if error.is::<ConsumerOverflow>() {
+        return Host::LimitExceeded;
+    }
+    match error.downcast_ref::<NotShareable>() {
+        Some(NotShareable(error)) => crate::runtime::store_bridge::error_ref(error),
+        None => Host::Unavailable,
+    }
+}
+/// Builds whose declared volumes are remembered, across all sessions.
+#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+const DECLARED_BUILDS_MAX: usize = 64;
+#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+impl Hub {
+    /// A named subscribe or publish is a use of the session by its app. A session
+    /// whose World or Shared volume is still lazy has not left this device; open
+    /// that volume as the app's first data access would, so an app that only uses
+    /// channels can be joined. AP admits channels by session proof and needs no
+    /// completed registration.
+    ///
+    /// `session.resolved_build_id` is the session's current build, which the
+    /// caller has checked the instance runs. An app that declares Shared data
+    /// shares a session through that volume alone: a session of such an app
+    /// without one stays on this device, as before.
+    pub(crate) fn publish_lazy_session(&self, store: &LocalStore, session: &Session) -> Result<()> {
+        use crate::package::AutomaticVolumeRole as Role;
+        if !SessionChannels::needs_public_app_observer(store, session)? {
+            return Ok(());
+        }
+        let role = if session.shared_volume.is_some() {
+            Role::Session
+        } else if self.declares_shared(store, &session.resolved_build_id)? {
+            return Ok(());
+        } else {
+            Role::Root
+        };
+        store.open_automatic_volume(&session.id, role).map_err(NotShareable)?;
+        if SessionChannels::needs_public_app_observer(store, session)? {
+            // The volume is open and the session is still local: its root is not
+            // shared with the service, so no other device can reach it.
+            let private = "named channels in a session private to this device";
+            return Err(NotShareable(crate::store::Error::Unsupported(private)).into());
+        }
+        Ok(())
+    }
+    /// Opening a package verifies its whole bundle, and a session that stays on
+    /// this device asks again at every subscribe and publish. A build's
+    /// declarations never change, so the answer is kept.
+    fn declares_shared(&self, store: &LocalStore, build: &str) -> Result<bool> {
+        let known = self.declared.lock().expect("declared volumes poisoned").get(build).copied();
+        if let Some(declares) = known {
+            return Ok(declares);
+        }
+        let path = store.profile_path().join(crate::paths::BUILDS).join(build);
+        let declares = crate::package::Package::open(&path)?
+            .initializers()
+            .declares(crate::package::AutomaticVolumeRole::Session);
+        let mut declared = self.declared.lock().expect("declared volumes poisoned");
+        if declared.len() >= DECLARED_BUILDS_MAX {
+            declared.clear();
+        }
+        declared.insert(build.into(), declares);
+        Ok(declares)
     }
 }
 
@@ -673,6 +747,8 @@ pub(crate) struct Hub {
     entries: std::sync::Mutex<BTreeMap<[u8; 16], Arc<InstanceEndpoint>>>,
     bytes: std::sync::OnceLock<Arc<Semaphore>>,
     scopes: tokio::sync::Mutex<BTreeMap<String, std::sync::Weak<Semaphore>>>,
+    /// Whether a build declares Shared data, by build ID.
+    declared: std::sync::Mutex<BTreeMap<String, bool>>,
 }
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
 impl Hub {
@@ -1001,6 +1077,119 @@ mod crypto_tests {
         assert!(endpoint.desired.lock().await.is_empty());
         assert!(endpoint.check().is_ok(), "named cleanup preserves own-channel membership");
         assert!(transfers.channels.entries.lock().expect("registry").contains_key(&[1; 16]));
+    }
+    #[cfg(all(feature = "app-host", any(feature = "native-runtime", feature = "wasm-runtime")))]
+    #[test]
+    fn first_channel_use_publishes_a_lazy_session_or_reports_why_it_cannot() {
+        use playbit_api::abi::syscall::Error as Host;
+        let directory = tempfile::tempdir().expect("profile");
+        let engine = crate::engine::Engine::open(directory.path()).expect("engine");
+        let store = &engine.services.store;
+        let package = crate::package::signature::testing::signed(
+            store,
+            crate::engine::tests::button_package(),
+        )
+        .expect("signed package");
+        let bundle = directory.path().join("app.pbapp");
+        std::fs::write(&bundle, package.to_bytes().expect("package bytes")).expect("bundle");
+        let create = |root| {
+            crate::engine::developer::create_session(
+                store,
+                &engine.runtime,
+                directory.path(),
+                &bundle,
+                root,
+                None,
+            )
+            .expect("session")
+        };
+
+        // A private root cannot host membership. The guest is told so, not to retry.
+        let private = store.create_volume("Private root", false).expect("private root");
+        let local = create(Some(private.id));
+        let hub = Hub::default();
+        let error = hub.publish_lazy_session(store, &local).expect_err("private session");
+        assert!(error.is::<NotShareable>(), "{error}");
+        assert_eq!(host_error(error), Host::Unsupported);
+        assert!(store.is_local_session(&local.id).expect("local"));
+        // A store refusal keeps the status a data operation reports for it, so a
+        // busy store is not mistaken for a session that can never be shared.
+        for (refusal, status) in [
+            (crate::store::Error::AccessDenied("volume permission"), Host::AccessDenied),
+            (crate::store::Error::LocalContention("volume operation limit"), Host::Conflict),
+        ] {
+            assert_eq!(host_error(NotShareable(refusal).into()), status);
+        }
+        assert_eq!(host_error("channel disconnected".into()), Host::Unavailable);
+
+        // An app that only uses channels never opens its World, so its new
+        // session is still local when it first subscribes. Listening for
+        // presence and app updates, and leaving a channel, publish nothing.
+        let lazy = create(None);
+        assert!(SessionChannels::needs_public_app_observer(store, &lazy).expect("lazy"));
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let transport = crate::engine::blob::BlobTransport::new_local(
+            runtime.handle().clone(),
+            Arc::new(crate::engine::blob::BlobTransfers::default()),
+        );
+        let current = crate::identifier::decode(&lazy.resolved_build_id).expect("build");
+        let call_from = |build, operation| {
+            let store = engine.services.store.clone();
+            drop(transport.channel_call(store, lazy.id.clone(), build, operation).expect("begun"));
+        };
+        let call = |operation| call_from(current, operation);
+        let command = |action| crate::runtime::host::DataOperation::ChannelCommand {
+            instance: [1; 16],
+            name: "room".into(),
+            action,
+            data: vec![],
+        };
+        call(crate::runtime::host::DataOperation::ChannelEvents { instance: [1; 16] });
+        call(command(3));
+        call(command(4));
+        // Nor does an instance of a build the session has moved on from.
+        call_from([9; 32], command(2));
+        assert!(store.is_local_session(&lazy.id).expect("still local"));
+        call(command(2));
+        assert!(!store.is_local_session(&lazy.id).expect("published by subscribe"));
+        for _ in 0..2 {
+            hub.publish_lazy_session(store, &lazy).expect("published");
+            assert!(!store.is_local_session(&lazy.id).expect("published"));
+            assert!(!SessionChannels::needs_public_app_observer(store, &lazy).expect("ready"));
+        }
+        assert_eq!(store.session(&lazy.id).expect("retained"), lazy);
+
+        // The multiplayer starter declares Shared, so its new sessions are
+        // published through their own Shared volume and World stays unopened.
+        // Only the publisher can initialize World; Testing covers other accounts.
+        let declaration = crate::package::VolumeInitializers::from_json(include_bytes!(
+            "../../../guests/multiplayer-starter/playbit-volumes.json"
+        ))
+        .expect("starter declaration");
+        let button = crate::engine::tests::button_package();
+        // Another app ID, since the channel-only app above opened its own World.
+        let package = crate::package::Package::create(
+            "room".into(),
+            "Room".into(),
+            button.wasm().expect("wasm"),
+            BTreeMap::new(),
+            &declaration,
+        )
+        .expect("room package");
+        let package = crate::package::signature::testing::signed(store, package).expect("signed");
+        std::fs::write(&bundle, package.to_bytes().expect("package bytes")).expect("bundle");
+        let room = create(None);
+        assert!(room.shared_volume.is_some());
+        hub.publish_lazy_session(store, &room).expect("published through Shared");
+        assert!(!SessionChannels::needs_public_app_observer(store, &room).expect("ready"));
+        let state = |role| {
+            let slots = store.automatic_volumes(&room.id).expect("slots");
+            slots.into_iter().find(|slot| slot.role == role).expect("slot").state
+        };
+        use crate::package::AutomaticVolumeRole as Role;
+        use crate::store::AutomaticVolumeState as State;
+        assert_eq!(state(Role::Session), State::Ready);
+        assert_eq!(state(Role::Root), State::Lazy);
     }
     #[test]
     fn encryption_authenticates_the_exact_channel_and_every_sender_field() {

@@ -206,7 +206,7 @@ fn inspector_scroll_appends_one_page_and_reuses_only_visible_row_identities(
                     assert!(date.x1 <= f64::from(bounds.right() - px(12. * zoom::factor(cx))));
                 }
                 assert_eq!(rail.x0, f64::from(bounds.right()));
-                assert_eq!(rail.x1, f64::from(bounds.right() + px(16. * zoom::factor(cx))));
+                assert_eq!(rail.x1, f64::from(bounds.right() + px(18. * zoom::factor(cx))));
                 assert_eq!(rail.y0, f64::from(bounds.top()));
                 assert_eq!(rail.y1, f64::from(bounds.bottom()));
             })

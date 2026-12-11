@@ -11,17 +11,17 @@ pub(crate) fn publish(profile: &Path, display: &BuildDisplay) -> Result<()> {
     let mut entries = Vec::new();
     for (index, entry) in fs::read_dir(&directory)?.enumerate() {
         if index > 32 {
-            return Err("display cache exceeds file limit".into());
+            return Err("The display cache contains too many files.".into());
         }
         let entry = entry?;
         if entry.file_name() == "candidate" {
             continue;
         }
         if !crate::identifier::valid(&entry.file_name().to_string_lossy(), 32) {
-            return Err("unexpected display cache file".into());
+            return Err("Unexpected display cache file".into());
         }
         if entries.len() == 32 {
-            return Err("display cache exceeds entry limit".into());
+            return Err("The display cache has too many entries.".into());
         }
         entries.push((entry.metadata()?.modified()?, entry.path()));
     }
@@ -32,7 +32,7 @@ pub(crate) fn publish(profile: &Path, display: &BuildDisplay) -> Result<()> {
     }
     let bytes = serde_json::to_vec(display)?;
     if bytes.len() > BUILD_DISPLAY_LIMIT {
-        return Err("display cache entry exceeds limit".into());
+        return Err("The display cache entry is too large.".into());
     }
     // A cache, not acknowledged app data: interrupted writes are discarded.
     // Atomic replacement allows readers to finish on their already-open file.
@@ -52,13 +52,13 @@ pub(crate) fn publish(profile: &Path, display: &BuildDisplay) -> Result<()> {
 pub fn read(profile: &Path, build: &str) -> Result<BuildDisplay> {
     let _timing = crate::trace::Span::new("app.display.cache_read");
     if !crate::identifier::valid(build, 32) {
-        return Err("invalid display build ID".into());
+        return Err("Invalid display build ID".into());
     }
     let file = fs::File::open(profile.join(crate::paths::APP_DISPLAYS).join(build))?;
     let mut bytes = Vec::new();
     file.take(BUILD_DISPLAY_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > BUILD_DISPLAY_LIMIT {
-        return Err("display cache entry exceeds limit".into());
+        return Err("The display cache entry is too large.".into());
     }
     let display: BuildDisplay = serde_json::from_slice(&bytes)?;
     display.validate(build)?;

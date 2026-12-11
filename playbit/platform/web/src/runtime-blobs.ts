@@ -86,7 +86,7 @@ export class RuntimeBlobs {
         if (!ready.pins && ![...this.leases.values()].some(lease => lease.ready === ready)) ready.file.close();
     }
     private async temporary(directory = this.services.directory()): Promise<OpenStage> {
-        if (++this.sequence > 0x7fffffff || this.stopped) throw new Error('File preparation retired');
+        if (++this.sequence > 0x7fffffff || this.stopped) throw new Error('File preparation ended.');
         if (this.stages.size >= 6) throw Object.assign(new Error('File staging capacity exceeded'), { code: -9 });
         const stage: Stage = { directory, name: `blob-stage-${this.sequence}.tmp`, closed: false, cleanupFailed: false };
         this.stages.set(stage.name, stage);
@@ -140,7 +140,7 @@ export class RuntimeBlobs {
         const whole = this.services.hash(), blocks: string[] = [];
         try {
             for (let offset = 0; offset < reference.len_bytes; offset += BLOB_CHUNK) {
-                await this.services.yield(); if (this.stopped) throw new Error("File preparation retired");
+                await this.services.yield(); if (this.stopped) throw new Error("File preparation ended.");
                 const bytes = new Uint8Array(Math.min(BLOB_CHUNK, reference.len_bytes - offset));
                 if (file.read(bytes, { at: offset }) !== bytes.length) throw new CacheCorruption('Cached file ended early');
                 whole.update(bytes); const block = this.services.hash();
@@ -196,14 +196,14 @@ export class RuntimeBlobs {
         try {
             const bytes = new Uint8Array(BLOB_CHUNK);
             for (let offset = 0; offset < reference.len_bytes; offset += bytes.length) {
-                await this.services.yield(); if (this.stopped) throw new Error("File preparation retired");
+                await this.services.yield(); if (this.stopped) throw new Error("File preparation ended.");
                 const part = bytes.subarray(0, Math.min(bytes.length, reference.len_bytes - offset));
-                if (source.read(part, { at: offset }) !== part.length || target.write(part, { at: offset }) !== part.length) throw new Error('Could not retain file');
+                if (source.read(part, { at: offset }) !== part.length || target.write(part, { at: offset }) !== part.length) throw new Error('Playbit couldn’t keep a copy of the file.');
             }
             target.truncate(reference.len_bytes); target.flush(); target.close(); stage.closed = true;
             const handle = await directory.getFileHandle(stage.name) as FileSystemFileHandle & { move(name: string): Promise<void> };
-            if (typeof handle.move !== 'function') throw new Error('Atomic file publication is unavailable on this web browser');
-            if (this.stopped) throw new Error('File preparation retired');
+            if (typeof handle.move !== 'function') throw new Error('This browser can’t publish the file in one atomic operation.');
+            if (this.stopped) throw new Error('File preparation ended.');
             await handle.move(`blob-${reference.digest}`);
             saved();
         } finally { await this.discard(stage); }
@@ -226,7 +226,7 @@ export class RuntimeBlobs {
                 }
             } finally { await this.discard(encrypted); }
             check();
-            if (this.stopped) throw new Error('File preparation retired');
+            if (this.stopped) throw new Error('File preparation ended.');
             await this.save(source, reference, receipt);
             check();
         } finally { release(); }
@@ -240,9 +240,9 @@ export class RuntimeBlobs {
             try {
                 const prepared = { ...reference };
                 prepared.encrypted_key = await encryptBlob(prepared, this.services.key(prepared), source, encrypted.file, this.services.hash);
-                if (this.stopped) throw new Error('File preparation retired');
+                if (this.stopped) throw new Error('File preparation ended.');
                 await this.save(source, prepared);
-                if (this.stopped) throw new Error('File preparation retired');
+                if (this.stopped) throw new Error('File preparation ended.');
                 return prepared;
             } finally { await this.discard(encrypted); }
         } finally { release(); }
@@ -257,7 +257,7 @@ export class RuntimeBlobs {
                 try {
                     if (!scope) this.services.cache({ kind: 'observe', digest: reference.digest, length: cached.getSize() });
                     const blocks = await this.verify(cached, reference);
-                    if (this.stopped) throw new Error('File preparation retired');
+                    if (this.stopped) throw new Error('File preparation ended.');
                     const ready = { file: cached, blocks, pins: 0 }; file = null; return ready;
                 } catch (error) {
                     if (!(error instanceof CacheCorruption) || scope || !this.services.managed()) throw error;
@@ -274,7 +274,7 @@ export class RuntimeBlobs {
                     try {
                         await decryptBlob(reference, this.services.key(reference), encrypted.file, plain.file, this.services.hash);
                         this.services.authorize(reference, false, false);
-                        if (this.stopped) throw new Error('File preparation retired');
+                        if (this.stopped) throw new Error('File preparation ended.');
                         await this.save(plain.file, reference);
                         this.services.cache({ kind: 'saved', digest: reference.digest, length: reference.len_bytes, confirmed: true });
                     } finally { await this.discard(plain); }
@@ -283,7 +283,7 @@ export class RuntimeBlobs {
                 if (!file) throw new Error('Verified file publication failed');
             }
             const blocks = await this.verify(file, reference);
-            if (this.stopped) throw new Error('File preparation retired');
+            if (this.stopped) throw new Error('File preparation ended.');
             const ready = { file, blocks, pins: 0 }; file = null; return ready;
         } finally { file?.close(); this.active--; }
     }
@@ -295,7 +295,7 @@ export class RuntimeBlobs {
         try {
             ready = await loading.promise;
             this.services.authorize(lease.reference, false, false);
-            if (this.stopped) throw new Error('File preparation retired');
+            if (this.stopped) throw new Error('File preparation ended.');
             lease.ready = ready;
         } catch (error) { lease.failed = code(error); }
         finally {
@@ -383,15 +383,15 @@ export class RuntimeBlobs {
             try {
                 for (let offset = 0; offset < content.length; offset += BLOB_CHUNK) {
                     const bytes = content.subarray(offset, offset + BLOB_CHUNK);
-                    if (plain.file.write(bytes, { at: offset }) !== bytes.length) throw new Error('Could not prepare file');
+                    if (plain.file.write(bytes, { at: offset }) !== bytes.length) throw new Error('Playbit couldn’t prepare the file.');
                 }
                 plain.file.truncate(content.length); plain.file.flush();
                 const encrypted = await this.temporary();
                 try {
                     reference.encrypted_key = await encryptBlob(reference, this.services.key(reference), plain.file, encrypted.file, this.services.hash);
-                    if (this.stopped) throw new Error('File preparation retired');
+                    if (this.stopped) throw new Error('File preparation ended.');
                     await this.save(plain.file, reference);
-                    if (this.stopped) throw new Error("File preparation retired");
+                    if (this.stopped) throw new Error("File preparation ended.");
                     return publish(reference);
                 } finally { await this.discard(encrypted); }
             } finally { await this.discard(plain); }
@@ -431,7 +431,7 @@ export class RuntimeBlobs {
                 if (await encryptBlob(reference, this.services.key(reference), plain, encrypted.file, this.services.hash) !== reference.encrypted_key) throw new Error('Pending file envelope changed');
                 this.services.authorize(reference, true, true);
                 await transferBlob(this.services.ap, this.services.operation(reference, true), reference, encrypted.file, true);
-                if (this.stopped) throw new Error("File upload retired");
+                if (this.stopped) throw new Error("File upload ended.");
                 this.services.authorize(reference, true, true); this.services.acknowledge(reference);
             } finally { await this.discard(encrypted); }
         } finally { if (shared) { shared.pins--; this.releaseReady(shared); } else plain?.close(); release(); }

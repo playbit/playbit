@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::desktop::table::{self, Column};
 use crate::ui::desktop::typography::tabular_numerals;
 use crate::ui::desktop::zoom::length as ui;
 
@@ -40,7 +41,7 @@ impl Browser {
             [self.text("kv-key-heading", "Key", cx), self.text("kv-value-heading", "Value", cx)];
         let add = self.button(
             "kv-add",
-            "New entry",
+            "New Entry",
             !self.kv_can_add(cx),
             |this, cx| {
                 this.overview = false;
@@ -51,7 +52,7 @@ impl Browser {
         add.update(cx, |control, cx| {
             control.set_sidebar_icon(controls::SidebarIcon::Glyph("add"), false, false, cx);
         });
-        let header = crate::ui::desktop::table::header(labels, window)
+        let header = table::header(labels, Column::SortedKey, window)
             .debug_selector(|| "kv-header".into())
             .child(div().flex_none().occlude().child(add));
         let content = if self.kv.page.is_none() && self.kv_is_loading() {
@@ -118,7 +119,7 @@ impl Browser {
             }
         } else if !self.details.as_ref().is_some_and(|d| d.readable) {
             rows = rows.child(
-                self.text("kv-read-denied", "Read access is required to list keys.", cx)
+                self.text("kv-read-denied", "You need read access to see the keys.", cx)
                     .px(ui(16.)),
             );
         } else if self.kv.read_unavailable && !self.kv_editor_open() {
@@ -136,7 +137,7 @@ impl Browser {
                 continue;
             };
             let id = draft.id;
-            let label = if state.key_text.is_empty() { "New entry" } else { &state.key_text };
+            let label = if state.key_text.is_empty() { "New Entry" } else { &state.key_text };
             let (preview, binary) = draft_preview_label(&state.value_text, state.value_encoding);
             let control = self.button(
                 &format!("kv-draft-{id}"),

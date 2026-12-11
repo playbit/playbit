@@ -83,7 +83,7 @@ test("revoked delivery retains accepted I/O credit until completion and never re
     assert.equal(data.take(...parts(slot), FILE_READ, ok), -2);
     assert.equal(data.pending, 0); assert.equal(data.waiting, true);
     assert.throws(() => data.begin(9, 1, ready, ok), error => error.status === -9);
-    assert.throws(() => data.reset(), /accepted work/);
+    assert.throws(() => data.reset(), /finishing work it already started/);
     const done = data.wait(); finish({ status: 0, value: "committed" }); await done;
     assert.equal(data.waiting, false); assert.equal(effects, 1);
     assert.equal(notifications, 0); assert.equal(events.length, 0);
@@ -131,7 +131,7 @@ test('individual disposal retains pending quota and ordering, removes ready even
     assert.throws(() => data.disposeOperation(...parts(slot)), error => error.status === -8);
     assert.throws(() => data.take(...parts(slot), 9, ok), error => error.status === -8);
     assert.throws(() => data.begin(9, 1, ready, ok), error => error.status === -9);
-    assert.throws(() => data.reset(), /accepted work/);
+    assert.throws(() => data.reset(), /finishing work it already started/);
     const done = data.wait(); finish({ status: -2 }); await done;
     assert.equal(effects, 1); assert.equal(events.length, 0); assert.equal(data.failed, true);
     const completed = data.begin(FILE_READ, 1, ready, ok);

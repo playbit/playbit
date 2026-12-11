@@ -56,10 +56,10 @@ impl Shell {
         let mut bar =
             div().h(ui(32.)).flex_none().flex().items_center().justify_between().px(ui(6.));
         for (key, label, target) in [
-            ("previous-volume-page", "Previous page", page.index.checked_sub(1)),
+            ("previous-volume-page", "Previous Page", page.index.checked_sub(1)),
             (
                 "next-volume-page",
-                "Next page",
+                "Next Page",
                 (page.index + 1 < page.pages).then_some(page.index + 1),
             ),
         ] {

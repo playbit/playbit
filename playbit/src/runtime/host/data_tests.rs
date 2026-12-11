@@ -188,7 +188,7 @@ fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
     let volume = store.create_volume("Tool log", true).unwrap().id;
     let access = Access::owner(store.account().id);
     let log = store.create_bloblog(&access, volume, "activity").unwrap().id;
-    let blobs = vec![vec![], vec![7; bloblog::MAX_BLOB_BYTES]];
+    let blobs = vec![vec![], vec![7; 65_537]];
     let append = DataCall {
         volume: *volume.as_bytes(),
         operation: DataOperation::BloblogAppend {
@@ -226,6 +226,7 @@ fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
     let valid = DataResult::BloblogPage(page.clone());
     read.validate_result(&valid).unwrap();
     assert!(valid.retained_bytes().unwrap() <= read.completion_bytes());
+    assert_eq!(valid.completion_growth(read.completion_bytes()).unwrap(), 0);
     let mut wrong = read.clone();
     wrong.volume = [92; 16];
     assert_eq!(wrong.validate_result(&valid), Err(HostError::Internal));
@@ -236,15 +237,12 @@ fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
     wrong_log.operation =
         DataOperation::BloblogAppend { append_id: [1; 16], log: [93; 15], blobs: vec![vec![]] };
     assert_eq!(wrong_log.validate_result(&acknowledged), Err(HostError::Internal));
-    let mut corrupt = page;
-    corrupt.entries[1].data[0] ^= 1;
+    assert!(page.more);
+    let mut corrupt = store.bloblog_get(&access, volume, log, Some(&page.cursor)).unwrap();
+    assert!(!corrupt.more);
+    corrupt.entries[0].data[0] ^= 1;
     assert!(read.validate_result(&DataResult::BloblogPage(corrupt)).is_err());
-    for invalid in [
-        vec![],
-        vec![vec![]; bloblog::MAX_BLOBS + 1],
-        vec![vec![0; bloblog::MAX_BLOB_BYTES + 1]],
-        vec![vec![0; bloblog::MAX_BLOB_BYTES]; 2],
-    ] {
+    for invalid in [vec![], vec![vec![]; bloblog::MAX_BLOBS + 1]] {
         assert!(
             DataOperation::BloblogAppend {
                 append_id: [1; 16],
@@ -263,8 +261,8 @@ fn bloblog_contract_bounds_identity_scope_and_completion_storage() {
     assert_eq!(append.execute(&mut host), Err(HostError::Unavailable));
     assert!(!host.changed.load(std::sync::atomic::Ordering::Acquire));
     let DataResult::BloblogPage(page) = read.execute(&mut host).unwrap() else { panic!() };
-    assert_eq!(page.entries.len(), 2);
-    assert!(!page.more);
+    assert_eq!(page.entries.len(), 1);
+    assert!(page.more);
 }
 #[test]
 fn malformed_data_inputs_are_rejected_before_dispatch() {

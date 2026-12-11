@@ -179,7 +179,23 @@ impl BlobTransport {
         let connection = self.connection.clone();
         let transfers = self.transfers.clone();
         let mut session = store.session(&session)?;
-        session.resolved_build_id = crate::identifier::encode(&build);
+        let instance_build = crate::identifier::encode(&build);
+        // An instance of a build the session has moved on from cannot publish
+        // it: the store would initialize the volume from a build it does not run.
+        let current = session.resolved_build_id == instance_build;
+        session.resolved_build_id = instance_build;
+        // Only a named publish (1) or subscribe (2) is the app's use of the
+        // session. The listener every instance starts with, and leaving a
+        // channel, never publish it.
+        if current
+            && matches!(
+                operation,
+                crate::runtime::host::DataOperation::ChannelCommand { action: 1 | 2, .. }
+            )
+        {
+            // Storage work stays on the caller's lane, before the network future.
+            transfers.channels.publish_lazy_session(&store, &session)?;
+        }
         Ok(async move {
             if let crate::runtime::host::DataOperation::ChannelCommand {
                 instance,
@@ -544,7 +560,7 @@ impl BlobTransport {
             .lock()
             .map_err(|_| "AP connection state is unavailable")?
             .clone()
-            .ok_or_else(|| "file content is unavailable offline".into())
+            .ok_or_else(|| "This file’s contents aren’t available offline.".into())
     }
     fn credit(&self) -> Result<TransferCredit> {
         Ok(Arc::new(

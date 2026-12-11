@@ -3,7 +3,7 @@
 import { decodeId, encodeId, validId } from './identifier.ts';
 import type { PersonalSelection } from './account-record.ts';
 
-export const UNSUPPORTED_ACCOUNT = 'This account requires a newer version of Playbit. Its saved data has been kept; account access is paused.';
+export const UNSUPPORTED_ACCOUNT = 'A newer version of Playbit is required to access this account. Your saved data is still available. Account access is paused.';
 export function unsupportedAccount(): Error & { code: string } {
     return Object.assign(Error(UNSUPPORTED_ACCOUNT), { code: 'unsupported-account-semantics' });
 }
@@ -141,12 +141,12 @@ function merge(old: Uint8Array, known: Uint8Array, next: Uint8Array, depth = 0):
         && integer(old, 1, 2) === integer(known, 1, 2) && integer(old, 1, 2) === integer(next, 1, 2)) {
         return join(old.subarray(0, 3), merge(old.subarray(3), known.subarray(3), next.subarray(3), depth + 1));
     }
-    if (old[0] !== 8 || known[0] !== 8 || next[0] !== 8) throw Error('Cannot preserve optional account data through this edit');
+    if (old[0] !== 8 || known[0] !== 8 || next[0] !== 8) throw Error('Playbit can’t keep the optional account data with this edit.');
     const before = fields(old), projection = fields(known), after = fields(next), result = [];
     for (const id of [...new Set([...before.keys(), ...after.keys()])].sort((a, b) => a - b)) {
         const old = before.get(id), known = projection.get(id), next = after.get(id);
         if (old && next) {
-            if (!known) throw Error('Account field identity collision');
+            if (!known) throw Error('Two account fields have the same ID.');
             result.push(field(next.tag, merge(old.value, known.value, next.value, depth + 1)));
         } else if (old && !known) result.push(field(old.tag, old.value));
         else if (old && known) { if (!same(old.value, known.value)) throw Error('Edit removes optional account data'); }

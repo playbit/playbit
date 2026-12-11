@@ -24,12 +24,12 @@ pub unsafe extern "C" fn pb_ios_provider_state(
             serde_json::from_slice(unsafe { std::slice::from_raw_parts(known, known_length) })
                 .map_err(|_| "Invalid File Provider location identities")?;
         if known.len() > crate::store::file_provider::PROVIDER_VOLUME_LIMIT {
-            return Err("File Provider known location limit exceeded".into());
+            return Err("Playbit has reached the limit for known File Provider locations.".into());
         }
         unsafe {
             *output = std::ptr::null_mut();
         }
-        let host = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let host = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = host.0.lock().map_err(|_| "runtime lock poisoned")?;
         let previous = (state.provider_known == known).then_some(state.provider_revision).flatten();
         let snapshot = crate::engine::file_provider::app_snapshot(&state.engine, previous, &known)
@@ -60,7 +60,7 @@ pub unsafe extern "C" fn pb_ios_provider_state(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_provider_state_committed(handle: *mut IosEngine) -> *mut c_char {
     native_result(|| {
-        let host = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let host = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let mut state = host.0.lock().map_err(|_| "runtime lock poisoned")?;
         state.provider_revision = Some(
             state
@@ -125,7 +125,7 @@ pub unsafe extern "C" fn pb_ios_provider_push_prepare(
         }
         let token = unsafe { std::slice::from_raw_parts(token, length) };
         let token = token.iter().map(|byte| format!("{byte:02x}")).collect();
-        let host = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let host = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let state = host.0.lock().map_err(|_| "runtime lock poisoned")?;
         let engine = &state.engine;
         if engine.channel() != crate::release_channel::ReleaseChannel::Public

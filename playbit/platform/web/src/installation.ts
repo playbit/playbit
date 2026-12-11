@@ -19,10 +19,10 @@ export async function installationIdentity(): Promise<string> {
             transaction.oncomplete = () => {
                 const value: unknown = request.result;
                 if (typeof value !== 'string' || !validId(value, 16) || /^1+$/.test(value)) {
-                    reject(Error('Corrupt web browser installation identity'));
+                    reject(Error('This browser’s saved Playbit installation ID is damaged.'));
                 } else resolve(value);
             };
-            transaction.onabort = () => reject(transaction.error ?? Error('Web browser installation storage failed'));
+            transaction.onabort = () => reject(transaction.error ?? Error('This browser couldn’t store the Playbit installation ID.'));
         });
     } finally {
         database.close();

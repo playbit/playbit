@@ -36,7 +36,7 @@ pub fn app_main() {
             let profile = crate::engine::profile_path();
             if let Err(error) = crate::desktop::process_log::initialize(&profile) {
                 crate::desktop::update::launch_error(&format!(
-                    "Cannot open Playbit GUI log: {error}"
+                    "Playbit couldn’t open its interface log: {error}"
                 ));
                 return;
             }

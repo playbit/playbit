@@ -9,5 +9,8 @@ export function transportFailure(error: unknown): Failure {
 }
 export function retryable(error: unknown): boolean { return (['ap-transport', 'ap-capacity', 'replica-gap'] as readonly unknown[]).includes((error as Errorish)?.code); }
 export function corruptStoreOpenMessage(message: string): boolean {
-    return /^(Corrupt database|Corrupt local profile|corrupt Archipelago store|corrupt database|incompatible database version|store error: corrupt database|store error: incompatible database version)/.test(message);
+    return message === 'This browser’s local Playbit profile is damaged.'
+        || message === 'The database entry count is damaged.'
+        || message.startsWith('The Archipelago data store is damaged: ')
+        || /^(Corrupt database|Corrupt local profile|corrupt Archipelago store|corrupt database|incompatible database version|(?:Data store error|store error): (?:corrupt database|incompatible database version))/.test(message);
 }

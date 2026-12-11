@@ -104,9 +104,14 @@ Append-only logs use the same lifecycle. Resolve a provisioned log with
 `begin_bloblog_append(log, &append_id, &[payload])` and collect its AP durable receipt with
 `take_bloblog_append`. Read with `begin_bloblog_read(log, cursor)` and
 `take_bloblog_read`. The returned page borrows your byte buffer and contains
-entries, an opaque cursor and `more`. Keep the cursor, drain additional pages
-while `more`, and resume after `DataChanged` when caught up. Reuse a buffer sized
-to `abi::bloblog::MAX_PAGE_BYTES`. Entry IDs allow deduplication after replica
+up to 64 KiB of payload. To continue, pass `Some(page.cursor)` and
+`page.next_offset` to `begin_bloblog_read_at`. A large entry occupies several
+pages with the same ID. Process each chunk at `entry.offset`, and keep the
+cursor and offset together when saving progress. After the last page, resume
+on `DataChanged`. Use
+`take_bloblog_read_growing` with a reusable vector, or use
+`take_bloblog_read_with_size` to obtain the required `u64` capacity on short output.
+Entry IDs allow deduplication after replica
 replacement. Give each new append its own 16-byte ID. The client durably queues
 appends offline and retries them in order for each log, including after the
 guest exits. The receipt stays pending through network failures and reports an
@@ -194,8 +199,7 @@ if let TextEvent::Changed { text, edits: Some(edits) } = event {
 `was_changed()` and `was_submitted()` remain true once the respective
 event occurs in a turn, regardless of later events. `changed_text()` and
 `submitted_text()` provide the latest value of each kind; an empty string remains
-`Some("")`. Canvas `events()` preserves all pointer, key and frame input, including
-press/release pairs and repeated frames.
+`Some("")`. Canvas `events()` preserves all frame input, including repeated frames.
 
 `text_field` takes `value: &mut String` and applies the latest delivered edit or
 submission before encoding the field. The string and the submitted scene therefore
@@ -292,17 +296,21 @@ readable. Closing the log in a healthy app restores its current scene policy.
 `ViewEncoder::canvas` accepts a `CanvasFrames` value and draws an inline
 canvas with a transparent background. Use `ViewEncoder::canvas_with_options`
 to set an extent or clear color. Static
-canvases redraw when their scene changes and retain pointer/key input without
+canvases redraw when their scene changes and retain input without
 scheduling animation. Continuous canvases request display-driven frame events
 while visible; the host retains at most one pending frame input. Micro Kart
 opts into continuous frames. A frame event addressed to a static or replaced
 Canvas is rejected by the current scene's input validator.
 
-Use `canvas.events()` for canvas-targeted pointer, key and frame events, or
-`canvas.frames()` for frame timing alone. Calling `view.window_input(families)`
-opts the guest into window input. Read subscribed families from
-`context.raw_events()`. On subsequent scene submissions, omitting
+Use `canvas.frames()` for frame timing. For keys and pointers, declare
+`ui.input.v1` and call `view.window_input(families)`. Read subscribed families
+from `context.raw_events()`. On subsequent scene submissions, omitting
 `window_input` disables those families. A held input can still deliver its release.
+
+The canvas key and pointer events that `canvas.events()` reports as
+`CanvasEvent::Key` and `CanvasEvent::Pointer` are deprecated. They carry five
+keys without modifiers and a primary-button drag. Hosts keep delivering them to
+an app that never calls `window_input`.
 
 On macOS, use `CanvasExtent::Viewport` for the padded content area or
 `CanvasExtent::Window` to cover the window edge to edge, including beneath

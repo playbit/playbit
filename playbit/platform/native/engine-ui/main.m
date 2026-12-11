@@ -115,7 +115,7 @@ static NSTextField* label(NSString* text, CGFloat size, NSFontWeight weight) {
             NSAlert* alert = [NSAlert new];
             alert.messageText = @"Could not open the lists";
             alert.informativeText =
-                @"Use a separate folder for this example. Existing data was not reset.";
+                @"Use a separate folder for this example. Your existing data is still there.";
             [alert runModal];
             [NSApp terminate:nil];
             return NO;

@@ -88,9 +88,17 @@ fn prepared() -> Result<Rc<Preparation>> {
     PREPARED.with(|cell| cell.borrow().clone().ok_or(Error::Unavailable))
 }
 pub(super) fn call(length: usize, run: impl FnOnce(&Host, &[u8]) -> Result<Vec<u8>>) -> i32 {
+    call_with_limit(length, LIMIT, run)
+}
+
+fn call_with_limit(
+    length: usize,
+    limit: usize,
+    run: impl FnOnce(&Host, &[u8]) -> Result<Vec<u8>>,
+) -> i32 {
     crate::platform::failure::guard();
     let result = (|| {
-        let input = admit_input(length, LIMIT)?;
+        let input = admit_input(length, limit)?;
         let host = HOST.with(|host| host.borrow().clone()).ok_or(Error::Unavailable)?;
         if SYNC.with(|sync| sync.borrow().is_some()) {
             return Err(Error::Unavailable);
@@ -632,14 +640,12 @@ pub extern "C" fn pb_volume_admission(length: usize) -> i32 {
     })
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn pb_volume_log_page(length: usize) -> i32 {
-    call(length, |host, bytes| {
-        if bytes.len() > 384 * 1024 {
-            return Err(Error::LimitExceeded);
-        }
-        let receipt: crate::store::bloblog::ReplicaPage =
-            serde_json::from_slice(bytes).map_err(map_error)?;
-        receipt.cut().map_err(store_error)?;
+pub extern "C" fn pb_volume_log_page(length: usize, metadata_length: usize) -> i32 {
+    call_with_limit(length, INPUT_LIMIT, |host, bytes| {
+        let (metadata, batch) = bloblog::split_page(bytes, metadata_length)?;
+        let mut receipt: crate::store::bloblog::ReplicaPage =
+            serde_json::from_slice(metadata).map_err(map_error)?;
+        bloblog::complete_page(&mut receipt, batch)?;
         let stage = prepared()?;
         if !stage.log_prepared.get() {
             return Err(Error::Unavailable);

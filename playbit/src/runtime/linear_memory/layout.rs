@@ -513,18 +513,18 @@ pub(crate) mod kv {
 pub(crate) mod bloblog {
     pub(crate) mod blob {
         use super::super::Layout;
-        pub(crate) const MIN_SIZE: u32 = 16;
-        pub(crate) const SIZEOF: u32 = 16;
-        pub(crate) const ALIGNMENT: u32 = 4;
+        pub(crate) const MIN_SIZE: u32 = 32;
+        pub(crate) const SIZEOF: u32 = 32;
+        pub(crate) const ALIGNMENT: u32 = 8;
         pub(crate) const SIZE: usize = 0;
-        pub(crate) const WRITTEN: usize = 4;
-        pub(crate) const DATA: usize = 8;
-        pub(crate) const LENGTH: usize = 12;
+        pub(crate) const WRITTEN: usize = 8;
+        pub(crate) const DATA: usize = 16;
+        pub(crate) const LENGTH: usize = 24;
         pub(crate) const LAYOUT: Layout = Layout {
             minimum: MIN_SIZE,
             size: SIZEOF,
             alignment: ALIGNMENT,
-            fields: &[(SIZE, 4), (WRITTEN, 4), (DATA, 4), (LENGTH, 4)],
+            fields: &[(SIZE, 8), (WRITTEN, 8), (DATA, 4), (LENGTH, 8)],
         };
     }
 }

@@ -114,7 +114,7 @@ pub(super) fn stage_requirement(
     Ok(())
 }
 
-fn enable_app_scopes(store: &LocalStore, feature: &str) -> Result<()> {
+pub(super) fn enable_app_scopes(store: &LocalStore, feature: &str) -> Result<()> {
     if let Some(descriptor) = publish_requirement(store, feature)? {
         let mut tx = store.metadata.begin_write(now_unix_secs())?;
         tx.put(profile::format::KEY, &descriptor)?;

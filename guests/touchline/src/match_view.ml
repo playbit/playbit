@@ -50,7 +50,7 @@ let result_panel full_time =
     else if full_time.home_score < full_time.away_score then "Rovers won", 0x91acedffl
     else "Tie", 0xefda95ffl in
   let prompt = match full_time.replay with
-    | Keyboard -> "Press SPACE to play again"
+    | Keyboard -> "Press the Space bar to play again"
     | Touch -> "Tap to play again"
     | Waiting -> "Waiting for the next kickoff" in
   let title_w = 2 * Pixel_font.measure title and prompt_w = Pixel_font.measure prompt in

@@ -43,6 +43,17 @@ impl Error for Failure {
     }
 }
 
+/// The volume a rendered failure names: the ID closing its scope line. A volume
+/// or entry name inside a label is never read as an ID.
+pub fn failed_volume(message: &str) -> Option<Id> {
+    let scope = message.lines().next()?.strip_prefix(PREFIX)?;
+    let id = match scope.strip_suffix(')') {
+        Some(labelled) => labelled.rsplit_once('(')?.1,
+        None => scope.rsplit_once(' ')?.1,
+    };
+    Id::parse(id).ok()
+}
+
 #[cfg(feature = "app-host")]
 pub(crate) fn sync_failure_parts(message: &str) -> Option<(&str, &str)> {
     let (scope, cause) = message.split_once('\n')?;
@@ -309,6 +320,13 @@ mod tests {
             assert_eq!(scope.lines().count(), 1);
             assert!(scope.contains(&database.to_string()));
             assert!(scope.ends_with(&format!("({volume})")));
+            assert_eq!(failed_volume(&format!("{scope}\ncause")), Some(volume));
         }
+        // A name that is another volume's ID does not redirect the diagnosis.
+        let other = Id::from_bytes([1; 16]);
+        let scope = format!("{PREFIX}volume {}\n({other})", label(volume, &other.to_string()));
+        assert_eq!(failed_volume(&scope), Some(volume));
+        assert_eq!(failed_volume(&format!("{PREFIX}volume {volume}\ncause")), Some(volume));
+        assert_eq!(failed_volume("AP connection ended"), None);
     }
 }

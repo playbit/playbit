@@ -9,7 +9,7 @@ export interface BloblogPage {
     more: boolean;
     entries: { clock: bigint; [key: string]: unknown }[];
 }
-export function bloblogPage(candidate: unknown, volume: string, log: string): {
+export function bloblogPage(candidate: unknown, volume: string, log: string, live = false): {
     receipt: ReplicaReceipt; page: BloblogPage; bytes: Uint8Array;
 } {
     const value = candidate as { page?: BloblogPage; database_clock?: bigint; policy_revision?: bigint; source?: unknown } | null;
@@ -23,7 +23,6 @@ export function bloblogPage(candidate: unknown, volume: string, log: string): {
         throw new Error('Invalid append-log replica page');
     }
     const receipt = replicaReceipt({ namespace: { status: "unavailable" }, root: null, revision: value.database_clock, policy_revision: value.policy_revision, source: value.source });
-    const bytes = encoder.encode(replicaJSON(value));
-    if (bytes.length > 384 * 1024) throw new Error('Append-log JSON page exceeds its limit');
+    const bytes = encoder.encode(replicaJSON(live ? { address: { volume, database: log }, receipt: value } : value));
     return { receipt, page, bytes };
 }

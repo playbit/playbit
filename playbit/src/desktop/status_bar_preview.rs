@@ -58,7 +58,6 @@ fn set(
 
 fn initialize(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    crate::ui::desktop::appearance::set_light_appearance();
     cx.text_system()
         .add_fonts(vec![
             std::borrow::Cow::Borrowed(crate::ui::desktop::UI_FONT_DATA),
@@ -66,6 +65,7 @@ fn initialize(cx: &mut App) {
         ])
         .expect("bundled control font");
     text_editor::install_keybindings(cx);
+    theme::install(cx);
     menus::install(cx);
 }
 
@@ -108,6 +108,10 @@ fn run(updates: bool, sidebar: Option<Option<std::path::PathBuf>>, session: Opti
             });
             host.sessions = (1..=4)
                 .map(|n| SessionRow {
+                    app: crate::package::AppIdentity {
+                        publisher: crate::store::Id::from_bytes([0x91; 16]),
+                        app_id: format!("status-preview-{n}"),
+                    },
                     reference: String::new(),
                     id: format!("status-preview-{n}"),
                     resolved_build_id: String::new(),
@@ -243,6 +247,10 @@ fn run(updates: bool, sidebar: Option<Option<std::path::PathBuf>>, session: Opti
                         .into_iter()
                         .enumerate()
                         .map(|(n, name)| SessionRow {
+                            app: crate::package::AppIdentity {
+                                publisher: crate::store::Id::from_bytes([0x91; 16]),
+                                app_id: name.to_ascii_lowercase().replace(' ', "-"),
+                            },
                             reference: String::new(),
                             id: crate::identifier::encode(&[0x31 + n as u8; 32]),
                             resolved_build_id: crate::identifier::encode(&{
@@ -323,7 +331,7 @@ fn run(updates: bool, sidebar: Option<Option<std::path::PathBuf>>, session: Opti
                         BuildState::NotDownloaded,
                         BuildState::Downloading,
                         BuildState::Unreadable { error: "Permission denied".into() },
-                        BuildState::Invalid { error: "build content hash mismatch".into() },
+                        BuildState::Invalid { error: "The build’s contents don’t match its expected hash.".into() },
                         BuildState::DownloadFailed { error: "blob not found".into() },
                     ]) {
                         row.build_state = state;
@@ -425,7 +433,7 @@ fn run(updates: bool, sidebar: Option<Option<std::path::PathBuf>>, session: Opti
             let target = host.clone();
             cx.on_action(move |_: &Feedback, cx| {
                 target.update(cx, |host, cx| {
-                    host.show_visual_bell("Account info copied to clipboard", "session-share", cx)
+                    host.show_visual_bell("Account information copied", "session-share", cx)
                 });
             });
             let target = host.clone();
@@ -554,6 +562,10 @@ fn measure_sessions(host: Entity<Shell>, cx: &mut App) {
             host.update(cx, |host, cx| {
                 host.sessions = (0..count)
                     .map(|i| SessionRow {
+                        app: crate::package::AppIdentity {
+                            publisher: crate::store::Id::from_bytes([0x91; 16]),
+                            app_id: format!("fixture-{i}"),
+                        },
                         reference: String::new(),
                         build_state: crate::engine::builds::BuildState::Ready,
                         id: format!("fixture-{i}"),
@@ -713,7 +725,7 @@ fn measure_sessions(host: Entity<Shell>, cx: &mut App) {
         for _ in 0..1000 {
             let start = std::time::Instant::now();
             host.update(cx, |host, cx| {
-                host.show_visual_bell("Account info copied to clipboard", "session-share", cx)
+                host.show_visual_bell("Account information copied", "session-share", cx)
             })
             .expect("fixture feedback");
             gpui::AnyWindowHandle::from(handle)

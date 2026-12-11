@@ -15,7 +15,7 @@ fuzz_target!(|input: &[u8]| {
         assert_eq!(encoded, input);
     }
     if let Ok(page) = playbit_api::abi::bloblog::decode_page(input) {
-        let mut encoded = vec![0; playbit_api::abi::bloblog::MAX_PAGE_BYTES];
+        let mut encoded = vec![0; input.len()];
         let length = playbit_api::abi::bloblog::encode_page(
             &mut encoded,
             page.entries,

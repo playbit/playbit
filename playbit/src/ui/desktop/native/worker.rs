@@ -31,7 +31,7 @@ const MAX_INPUTS: usize = 8;
 // between receipts and lifecycle/control messages for each native app.
 const OUTPUT_CAPACITY: usize = MAX_APPS * (2 * MAX_INPUTS + 4);
 const MAX_TITLE_BYTES: usize = 256;
-const ADMISSION_ERROR: &str = "Input could not be queued. Try the action again.";
+const ADMISSION_ERROR: &str = "Playbit couldn’t send your input. Try the action again.";
 mod ready_output;
 
 // Queue items and reserved terminal edges share one atomic admission bound.
@@ -117,6 +117,7 @@ impl Message {
     }
 }
 impl InputSource {
+    #[allow(deprecated, reason = "The host keeps serving released canvas input.")]
     fn event<'a>(
         self,
         input: Input,
@@ -137,6 +138,7 @@ impl InputSource {
 }
 
 #[cfg(feature = "process")]
+#[allow(deprecated, reason = "The host keeps serving released canvas input.")]
 fn map_tool_input(
     mut event: Event,
     offset: Option<[f32; 2]>,
@@ -200,6 +202,7 @@ fn map_tool_input(
 }
 
 #[cfg(feature = "process")]
+#[allow(deprecated, reason = "The host keeps serving released canvas input.")]
 fn window_pointer(
     pointer: playbit_api::abi::syscall::PointerInput,
 ) -> playbit_api::abi::input::Pointer {
@@ -340,6 +343,7 @@ impl Handle {
         self.enqueue(input, Some(epoch), InputSource::Menu(menu), None)
     }
     #[cfg(feature = "process")]
+    #[allow(deprecated, reason = "The host keeps serving released canvas input.")]
     pub(super) fn send_tool_input(
         &self,
         input: Input,
@@ -644,7 +648,7 @@ impl Worker {
                         .and_then(|reply| reply.into_owned())
                         .map_err(|e| e.to_string())?
                     else {
-                        return Err("Unexpected UI zoom reply".into());
+                        return Err("Playbit received an unexpected response while checking the zoom level.".into());
                     };
                     let location = profile.clone();
                     let save = Arc::new(move |scale| {
@@ -656,7 +660,7 @@ impl Worker {
                         .map_err(|e| e.to_string())
                     });
                     send.send_blocking(Output::UiZoom { scale, save })
-                        .map_err(|_| "UI stopped receiving zoom preferences")?;
+                        .map_err(|_| "The interface stopped receiving zoom settings.")?;
                     // The GUI guest bypasses the Sessions bootstrap. Register its
                     // initialized source asynchronously; collector ACK never gates app work.
                     if let Err(error) = crate::trace::attach(&profile) {
@@ -920,7 +924,7 @@ fn close_disconnected_guest(
         profile,
         "guest quitting",
         &format!(
-            "local engine connection closed {owner} ({reason}). Accepted operations may have completed and were not replayed."
+            "The connection to the local engine closed {owner} ({reason}). Previously accepted actions may have finished. Playbit didn’t repeat them."
         ),
     );
     let _ = output.send_blocking(Output::Closed(generation));
@@ -960,11 +964,25 @@ fn own_guest(
     };
     let publisher = controls.publisher();
     let host_wake = wake.clone();
-    let mut guest = match Guest::open(
+    let disconnected = |end: Option<&EventEnd>| {
+        let reason = disconnected_engine(&profile, end, true)?;
+        close_disconnected_guest(diagnostics, Some(instance.id), &reason, 0, output);
+        Some(())
+    };
+    let admission = match crate::engine::gui_guest::claim(
         &profile,
         instance.id,
         &instance.session,
         instance.root,
+    ) {
+        Ok(admission) => admission,
+        Err(error) if disconnected(error.downcast_ref()).is_some() => return Ok(()),
+        Err(error) => return Err(error.to_string().into()),
+    };
+    let owner = (admission.context.owner_generation, admission.instance.build.clone());
+    let mut guest = match Guest::open(
+        &profile,
+        admission,
         Arc::new(move || {
             let _ = host_wake.try_send(());
         }),
@@ -975,12 +993,10 @@ fn own_guest(
         },
     ) {
         Ok(guest) => guest,
+        Err(error) if disconnected(error.downcast_ref()).is_some() => return Ok(()),
         Err(error) => {
-            if let Some(reason) = disconnected_engine(&profile, error.downcast_ref(), true) {
-                close_disconnected_guest(diagnostics, Some(instance.id), &reason, 0, output);
-                return Ok(());
-            }
-            return Err(error.to_string().into());
+            let failure = error.to_string().into();
+            return hold_unopened(&publisher, owner, failure, output, &stop, &receive);
         }
     };
     let mut replaces = None;
@@ -995,6 +1011,7 @@ fn own_guest(
         backoff: Default::default(),
         fuel_limit,
         private_path: private_path.as_deref(),
+        unopened: None,
     };
     loop {
         let prior = guest.admission().clone();
@@ -1049,14 +1066,41 @@ fn own_guest(
         if let Some(details) = file_drain.failure() {
             error.details = details.into();
         }
-        let Some(recovered) =
-            recovery.recover(&prior, error, presented, file_drain.stop_reason())?
-        else {
-            return Ok(());
+        guest = match recovery.recover(&prior, error, presented, file_drain.stop_reason()) {
+            Ok(Some(recovered)) => recovered,
+            Ok(None) => return Ok(()),
+            Err(failure) => {
+                let Some(owner) = recovery.unopened.take() else { return Err(failure) };
+                return hold_unopened(&publisher, owner, failure, output, &stop, &receive);
+            }
         };
-        guest = recovered;
         replaces = presented;
     }
+}
+
+/// The engine admitted `owner`, a generation and build, but its app could not
+/// open, for example because it requires a host feature this Playbit lacks.
+/// Keep the control endpoint while the alert shows: the tool that launched or
+/// follows the instance reads the reason from its log and can ask it to quit.
+/// The admitted app ran nothing, so that quit has nothing to drain. A quit
+/// already under way gets the failure as the owner's result instead, so the
+/// alert is acknowledged before the app exits.
+#[cfg(feature = "process")]
+fn hold_unopened(
+    publisher: &super::control::Publisher,
+    owner: (u64, String),
+    failure: Failure,
+    output: &async_channel::Sender<Output>,
+    stop: &AtomicBool,
+    receive: &mpsc::Receiver<()>,
+) -> Result<(), Failure> {
+    if stop.load(Ordering::Acquire) {
+        return Err(failure);
+    }
+    publisher.unopened(owner.0, owner.1, &failure.details);
+    let _ = output.send_blocking(Output::Failed(failure));
+    while !stop.load(Ordering::Acquire) && receive.recv().is_ok() {}
+    Ok(())
 }
 
 #[cfg(feature = "process")]
@@ -1098,6 +1142,7 @@ fn initialize_guest_engine(
         backoff: Default::default(),
         fuel_limit: None,
         private_path: None,
+        unopened: None,
     };
     recovery.initialize()
 }
@@ -1114,6 +1159,9 @@ struct GuestRecovery<'a> {
     backoff: crate::engine::restart::Backoff,
     fuel_limit: Option<std::num::NonZeroU64>,
     private_path: Option<&'a std::path::Path>,
+    /// Owner generation and build the latest attempt was admitted with, when
+    /// its app did not open.
+    unopened: Option<(u64, String)>,
 }
 #[cfg(feature = "process")]
 impl GuestRecovery<'_> {
@@ -1129,8 +1177,12 @@ impl GuestRecovery<'_> {
             }
             crate::engine::restart::reap(&mut self.child, self.profile);
             let result = if self.child.is_none() {
-                let launch =
-                    crate::engine::launch::start_for_desktop(self.profile, self.engine, !first);
+                let launch = crate::engine::launch::start_for_desktop(
+                    self.profile,
+                    self.engine,
+                    !first,
+                    false,
+                );
                 first = false;
                 crate::engine::launch::retain(launch, &mut self.child)
             } else {
@@ -1257,18 +1309,23 @@ impl GuestRecovery<'_> {
                         );
                         return Ok(None);
                     }
-                    error = failure.to_string().into();
                     crate::platform::failure::log(
                         self.private_path.unwrap_or(self.profile),
                         "automatic app reconstruction",
                         &format!("{failure:?}"),
                     );
-                    if crate::engine::restart::terminal(&error.details)
-                        || matches!(
-                            failure.downcast_ref::<crate::engine::gui_guest::RecoveryError>(),
-                            Some(crate::engine::gui_guest::RecoveryError::AlreadyAttempted)
-                        )
-                    {
+                    // A repeated target adds no cause; report the failure that
+                    // stopped it, such as a host feature this runtime lacks.
+                    if matches!(
+                        failure.downcast_ref::<crate::engine::gui_guest::RecoveryError>(),
+                        Some(crate::engine::gui_guest::RecoveryError::AlreadyAttempted)
+                    ) {
+                        return Err(error);
+                    }
+                    error = failure.to_string().into();
+                    // An admitted app that did not open owns the instance now. The
+                    // engine admits nothing more for `prior`, so retrying cannot help.
+                    if self.unopened.is_some() || crate::engine::restart::terminal(&error.details) {
                         return Err(error);
                     }
                 }
@@ -1320,18 +1377,26 @@ impl GuestRecovery<'_> {
         attempted: &mut (crate::store::Id, String),
         stop_reason: Option<crate::engine::service_events::StopReason>,
     ) -> crate::engine::Result<crate::engine::gui_guest::Guest> {
+        self.unopened = None;
         crate::engine::restart::reap(&mut self.child, self.profile);
         if self.child.is_none() && self.private_path.is_none() {
             crate::engine::launch::retain(
-                crate::engine::launch::start_for_desktop(self.profile, self.engine, true),
+                crate::engine::launch::start_for_desktop(self.profile, self.engine, true, false),
                 &mut self.child,
             )?;
         }
         let wake = self.wake.clone();
-        crate::engine::gui_guest::Guest::recover(
+        let admission = crate::engine::gui_guest::Guest::readmit(
             self.profile,
             prior,
             attempted,
+            self.private_path.is_some(),
+            stop_reason,
+        )?;
+        let owner = (admission.context.owner_generation, admission.instance.build.clone());
+        let guest = crate::engine::gui_guest::Guest::open(
+            self.profile,
+            admission,
             Arc::new(move || {
                 let _ = wake.try_send(());
             }),
@@ -1340,8 +1405,9 @@ impl GuestRecovery<'_> {
                 private_path: self.private_path.map(std::path::Path::to_owned),
                 renderer: GuestRenderer::AppKit,
             },
-            stop_reason,
-        )
+        );
+        self.unopened = guest.is_err().then_some(owner);
+        guest
     }
 }
 
@@ -1431,7 +1497,7 @@ fn run_guest(
             closing = Some(
                 guest
                     .deactivate_with_inputs(receiver.len())
-                    .map_err(|error| format!("Cannot deactivate app: {error:?}"))?,
+                    .map_err(|error| format!("Playbit couldn’t deactivate the app: {error:?}"))?,
             );
         }
         if let Some(roots) = &mut closing {
@@ -1452,9 +1518,11 @@ fn run_guest(
         }
         if closing.is_some() {
             if guest.drain_failed() {
-                return Err("Accepted app work could not finish. Reopen from committed data; \
-                    uncertain edits were not replayed."
-                    .into());
+                return Err(
+                    "The app couldn’t finish its work. Reopen it from saved data. Playbit didn’t \
+                    repeat edits whose outcome was uncertain."
+                        .into(),
+                );
             }
             if receiver.is_empty() && !guest.accepted_work_pending() {
                 if let Some(error) = rejected_input {
@@ -1598,7 +1666,7 @@ fn publish_zoom(
         Arc::new(move |scale| store.set_ui_zoom(root, scale).map_err(|error| error.to_string()));
     output
         .send_blocking(Output::UiZoom { scale, save })
-        .map_err(|_| "UI stopped receiving zoom preferences".into())
+        .map_err(|_| "The interface stopped receiving zoom settings.".into())
 }
 
 fn drive(
@@ -1623,10 +1691,10 @@ fn drive(
         for slot in &mut slots {
             let generation = slot.handle.generation;
             if slot.inputs.is_closed() && slot.closing.is_none() {
-                slot.closing = Some(
-                    apps.deactivate_with_inputs(generation, slot.inputs.len())
-                        .map_err(|error| format!("Cannot deactivate app: {error:?}"))?,
-                );
+                slot.closing =
+                    Some(apps.deactivate_with_inputs(generation, slot.inputs.len()).map_err(
+                        |error| format!("Playbit couldn’t deactivate the app: {error:?}"),
+                    )?);
             }
             if let Some(roots) = &mut slot.closing {
                 if apps.step(generation, Instant::now()).map_err(|e| format!("{e:?}"))?.ready {
@@ -1681,7 +1749,7 @@ unsafe fn attach(
         }
         // SAFETY: the caller retains descriptors through this function and join.
         let generation = unsafe { apps.attach(services, launch.root, launch.app) }
-            .map_err(|error| format!("Cannot attach native app: {error:?}"))?;
+            .map_err(|error| format!("Playbit couldn’t attach the native app: {error:?}"))?;
         slots.push(open_slot(apps, generation, launch.title, wake, output)?);
     }
     Ok(slots)
@@ -1698,13 +1766,12 @@ fn open_slot(
     let handle = Handle {
         generation,
         #[cfg(all(feature = "native-audio", target_os = "macos"))]
-        audio_instance: Some(
-            apps.instance_id(generation)
-                .map_err(|error| format!("Cannot bind native app audio: {error:?}"))?,
-        ),
-        session: apps
-            .session_identity(generation)
-            .map_err(|error| format!("Cannot bind native app session: {error:?}"))?,
+        audio_instance: Some(apps.instance_id(generation).map_err(|error| {
+            format!("Playbit couldn’t connect audio for the native app: {error:?}")
+        })?),
+        session: apps.session_identity(generation).map_err(|error| {
+            format!("Playbit couldn’t connect the native app to its session: {error:?}")
+        })?,
         #[cfg(all(target_os = "macos", feature = "process"))]
         startup: None,
         inputs,
@@ -1724,7 +1791,7 @@ fn open_slot(
         view = frame.view().cloned();
         logs = frame.logs().to_vec();
     })
-    .map_err(|error| format!("Cannot initialize native app: {error:?}"))?;
+    .map_err(|error| format!("Playbit couldn’t start the native app: {error:?}"))?;
     let _ = output.send_blocking(Output::Opened {
         replaces: None,
         handle: handle.clone(),
@@ -1786,7 +1853,7 @@ unsafe fn run_connected(
                 prepared.blobs.clone(),
             )
         }
-        .map_err(|error| format!("Cannot attach native session: {error:?}"))?;
+        .map_err(|error| format!("Playbit couldn’t attach the native session: {error:?}"))?;
         let mut slot = open_slot(&mut apps, generation, title, &wake, output)?;
         slot._session_owner = Some(owner);
         slots.push(slot);
@@ -1816,14 +1883,15 @@ fn close_drained(
 ) -> Result<(), Failure> {
     for index in (0..slots.len()).rev() {
         if slots[index].closing.is_some()
-            && !apps
-                .drain_pending(slots[index].handle.generation)
-                .map_err(|error| format!("Accepted app work failed to drain: {error:?}"))?
+            && !apps.drain_pending(slots[index].handle.generation).map_err(|error| {
+                format!("The app couldn’t finish work it had started: {error:?}")
+            })?
             && slots[index].inputs.is_empty()
         {
             let slot = slots.remove(index);
             let generation = slot.handle.generation;
-            apps.detach(generation).map_err(|error| format!("Native close failed: {error:?}"))?;
+            apps.detach(generation)
+                .map_err(|error| format!("Playbit couldn’t close the native app: {error:?}"))?;
             if let Some(error) = slot.rejected_input {
                 if failure.is_none() {
                     *failure = Some(error.into());

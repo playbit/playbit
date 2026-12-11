@@ -45,17 +45,21 @@ def stage(resources, version, guest_name="little-list"):
     shutil.copytree(repo / "playbit/skills/playbit", skill)
     native = resources / "native-sdk/rust"
     shutil.copytree(repo / "playbit/platform/native/cargo", native)
-    template = resources / "project-template"
-    shutil.copytree(repo / "playbit/sdk/rust/template", template)
     # Copy the build's forced deployment target into the standalone project.
     target = [line for line in (repo / ".cargo/config.toml").read_text().splitlines()
               if line.startswith("MACOSX_DEPLOYMENT_TARGET = ")]
     if len(target) != 1:
         raise ValueError("expected one macOS deployment target in .cargo/config.toml")
-    config = template / ".cargo/config.toml"
-    config.write_text("[env]\n" + target[0] + "\n\n" + config.read_text())
-    (template / "src").mkdir()
-    write_template_guest(template, guest_name)
+    # `pb init --template` selects one of these complete Rust starters by directory.
+    for directory, guest in (("project-template", guest_name),
+                             ("project-template-canvas", "canvas-starter"),
+                             ("project-template-multiplayer", "multiplayer-starter")):
+        template = resources / directory
+        shutil.copytree(repo / "playbit/sdk/rust/template", template)
+        config = template / ".cargo/config.toml"
+        config.write_text("[env]\n" + target[0] + "\n\n" + config.read_text())
+        (template / "src").mkdir()
+        write_template_guest(template, guest)
     ocaml_api = resources / "ocaml-sdk"
     generator_dir = repo / "target/ocaml-bindgen"
     generator_dir.mkdir(parents=True, exist_ok=True)
@@ -78,11 +82,14 @@ def stage(resources, version, guest_name="little-list"):
     shutil.copyfile(repo / "playbit/assets/check-on.svg", starter / "icon.svg")
 
 
+# Guests whose whole `src` becomes a starter.
+STARTERS = ("little-list", "canvas-starter", "multiplayer-starter")
+
+
 def write_template_guest(template, guest_name):
     repo = Path(__file__).resolve().parents[3]
     guest = repo / "guests" / guest_name
-    if guest_name == "little-list":
-        shutil.copyfile(guest / "icon.png", template / "icon.png")
+    if guest_name in STARTERS:
         shutil.copytree(guest / "src", template / "src", dirs_exist_ok=True)
         (template / "src/lib.rs").unlink()
         # The installed SDK supplies native linking without the implementation crate.
@@ -98,8 +105,12 @@ def write_template_guest(template, guest_name):
     else:
         raise ValueError(f"unsupported template guest: {guest_name}")
     (template / "src/app.rs").write_text(app)
-    for name in ("playbit.toml", "playbit-volumes.json"):
-        shutil.copyfile(guest / name, template / name)
+    manifest = (guest / "playbit.toml").read_text()
+    if guest_name == "little-list":
+        manifest = "".join(line for line in manifest.splitlines(keepends=True)
+                           if line.partition("=")[0].strip() != "icon")
+    (template / "playbit.toml").write_text(manifest)
+    shutil.copyfile(guest / "playbit-volumes.json", template / "playbit-volumes.json")
 
 
 def stage_note_fixture(app, destination):

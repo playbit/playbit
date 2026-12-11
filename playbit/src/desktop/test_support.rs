@@ -2,6 +2,13 @@
 //! Shared desktop GUI fixtures and input helpers.
 use super::*;
 
+pub(super) fn app_identity() -> crate::package::AppIdentity {
+    crate::package::AppIdentity {
+        publisher: crate::store::Id::from_bytes([1; 16]),
+        app_id: "example".into(),
+    }
+}
+
 pub(super) fn host(
     cx: &mut gpui::TestAppContext,
 ) -> (Entity<Shell>, gpui::WindowHandle<Shell>, async_channel::Receiver<Message>) {

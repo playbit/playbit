@@ -32,12 +32,18 @@ or hyphens; resources follow ordinary path rules. Readers copy unknown extension
 content without interpreting it. It cannot grant permissions, create
 seed data or alter executable semantics.
 
+`app/extensions/docdb-schema/<path>.pbdoc-schema` is optional inspection data
+for the desktop DocDB viewer. Readers that use it limit each JSON document to
+1 MiB. Absent entries leave schema selection to the viewer's local file paths.
+These entries share the package's ordinary extension and signature rules.
+
 ## Manifest and JSON encoding
 
 The manifest requires string `app_id` and `name`. `required_host_features` is an
 optional sorted, distinct array of at most 64 exact guest capability names;
 absence means an empty list. Names use the guest ABI's 1–128-byte capability
-grammar. `playbit.toml` accepts the same field. Extra properties are descriptive,
+grammar. `playbit.toml` accepts the same names in any order; `pb` sorts them and
+removes duplicates when it packages the app. Extra properties are descriptive,
 cannot change execution or authority, and stay in the original package. Execution
 requirements belong in `required_host_features`; unknown names prevent execution.
 
@@ -204,7 +210,9 @@ The derivation is portable. Fixed vectors in [`identity.rs`](identity.rs) cover
 all six roles and both local principal kinds.
 Neither root overrides nor selected User volumes feed other scope derivations.
 A namespace changes the effective app ID to `<app-id>.<namespace>` before signing.
-Both components and the combined ID must follow the 64-byte app-ID grammar.
+The base can be a canonical 16-byte base58 ID or a symbolic ID. A namespace
+uses lowercase ASCII letters and digits separated by single dots or hyphens.
+The combined ID is limited to 64 bytes.
 `pinball` with namespace `dev` is the same identity as explicit app ID
 `pinball.dev`; there is no additional hidden environment dimension.
 

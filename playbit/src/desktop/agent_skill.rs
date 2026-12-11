@@ -12,8 +12,9 @@ pub(super) fn install() {
         if !skill.join("SKILL.md").is_file() {
             return Ok(());
         }
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| io::Error::other("HOME is unavailable for skill registration"))?;
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            io::Error::other("Playbit couldn’t find your home folder (HOME) to register the skill.")
+        })?;
         register(Path::new(&home), &skill)
     })();
     if let Err(error) = result {
@@ -44,7 +45,7 @@ fn link(path: &Path, skill: &Path) -> io::Result<()> {
         }
         Ok(_) => {
             return Err(io::Error::other(format!(
-                "{} points to another skill; keep it or move it aside to use Playbit's skill",
+                "{} already points to another skill. To use the Playbit skill, move the existing link aside.",
                 path.display()
             )));
         }

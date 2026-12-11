@@ -45,8 +45,8 @@ let submenu = children(more).first!
 precondition(value(submenu,kAXRoleAttribute) as? String == kAXMenuRole)
 print("AXMenuItem More → AXMenu exists before expansion")
 set(more,kAXFocusedAttribute)
-eventually("submenu is not nested under More") { find(more,kAXMenuItemRole,"Nested action") != nil }
-let nested = find(more,kAXMenuItemRole,"Nested action")!
+eventually("submenu is not nested under More") { find(more,kAXMenuItemRole,"Nested Action") != nil }
+let nested = find(more,kAXMenuItemRole,"Nested Action")!
 set(nested,kAXSelectedAttribute)
 eventually("AXSelected did not highlight nested item") { (value(nested,kAXSelectedAttribute) as? NSNumber)?.boolValue == true }
 precondition(windowCount() == originalWindows+1,"selection must not activate or close the menu")

@@ -90,7 +90,7 @@ impl Event<'_> {
         crate::abi::input::Input::decode(self.kind, self.data)
     }
 }
-fn status(value: i64) -> Result<(), Error> {
+pub(crate) fn status(value: i64) -> Result<(), Error> {
     if value == 0 { Ok(()) } else { Err(Error::try_from(value).unwrap_or(Error::Internal)) }
 }
 impl<'a> Context<'a> {

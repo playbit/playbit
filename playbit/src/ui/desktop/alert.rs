@@ -24,6 +24,7 @@ pub enum Kind {
     GuestLaunch,
     AppContextUnavailable,
     FinderOpen,
+    MakeApp,
     Critical,
     EngineStartup,
     RecoverySlow,
@@ -35,6 +36,8 @@ impl Kind {
             Self::EngineStartup => Some("OK"),
             // A local draft can be the only copy of an unsaved edit.
             Self::LocalDraft => Some("Dismiss"),
+            // The person just chose a folder and is waiting; say why nothing came of it.
+            Self::MakeApp => Some("OK"),
             Self::Recoverable
             | Self::InputRejected
             | Self::DraftRetained
@@ -126,6 +129,10 @@ fn corrupt_error(details: &str) -> bool {
     }
 }
 
+fn unsupported_host_feature(details: &str) -> bool {
+    details.starts_with(crate::runtime::UNSUPPORTED_HOST_FEATURE)
+}
+
 fn unsupported_volume_format(details: &str) -> bool {
     #[cfg(feature = "app-host")]
     {
@@ -194,29 +201,27 @@ fn unscoped_message(kind: Kind, details: &str, profile: &Path) -> (&'static str,
         .unwrap_or(details);
     match kind {
         Kind::DraftRetained => ("Local draft retained", bounded(details, MAX_DETAILS).into()),
-        Kind::Recoverable if details.starts_with("Couldn’t save UI zoom.") => {
-            ("Zoom setting couldn’t be saved", "Zoom wasn’t saved. Retry zoom or Quit.".into())
+        Kind::Recoverable if details.starts_with("Playbit couldn’t save the zoom level.") => {
+            ("Playbit couldn’t save the zoom level.", "Try changing the zoom level again or quitting Playbit again.".into())
         }
         Kind::InputRejected => ("Input wasn’t delivered", bounded(details, MAX_DETAILS).into()),
         Kind::AppContextUnavailable => (
             "This app needs to be reopened",
-            "This app can no longer use its data. \
-             Close this window, then reopen the session from your library after access or \
-             synchronization has recovered. Earlier accepted changes may have been saved; \
-             no actions were repeated. (#1020)"
+            "This app can no longer access its data. When access or syncing resumes, close this \
+             window and reopen the session from your library. Earlier changes may have been saved. \
+             Playbit didn’t repeat any actions. (#1020)"
                 .into(),
         ),
         Kind::RecoverySlow => (
             "Playbit is still recovering",
-            "Playbit is reconnecting to its background process. Please wait a moment. (#1003)"
+            "Playbit is reconnecting to its background process. (#1003)"
                 .into(),
         ),
         #[cfg(feature = "process")]
         Kind::EngineStartup if details == crate::engine::launch_agent::START_TIMEOUT_ERROR => (
             "Playbit couldn’t start its background engine",
-            "The background service did not respond before startup timed out. \
-             Check that Playbit is allowed in System Settings > General > Login Items & Extensions. \
-             Then quit and reopen Playbit. (#1021)"
+            "The background service took too long to start. Check that Playbit is allowed in System \
+             Settings > General > Login Items & Extensions. Then quit and reopen Playbit. (#1021)"
                 .into(),
         ),
         Kind::EngineStartup => (
@@ -230,24 +235,33 @@ fn unscoped_message(kind: Kind, details: &str, profile: &Path) -> (&'static str,
              Reopen Playbit after that engine has stopped. (#1022)"
                 .into(),
         ),
+        // Admission refused the app before it ran, so only this app's process stops.
+        // The manifest names the features, so a rebuild alone may not help: the
+        // app may need a newer Playbit, or its manifest updated before rebuilding.
+        Kind::Critical if unsupported_host_feature(details) => (
+            "This app can’t run in this version of Playbit",
+            format!(
+                "{}. Update Playbit, or update the app’s required host features and \
+                 rebuild it with this version of Playbit. Its saved data has been kept. (#1025)",
+                bounded(details, MAX_DETAILS)
+            ),
+        ),
         Kind::Critical => (
             "Playbit can’t continue",
             if profile_error(details) {
-                "Playbit couldn’t open your local profile. \
-                 Quit Playbit and check the profile’s logs for details. \
-                 Your local data has been kept. (#1002)"
+                "Playbit couldn’t open your local profile. Your local data is still there. Quit \
+                 Playbit and check the profile’s logs for details. (#1002)"
                     .into()
             } else if corrupt_error(details) {
-                "Playbit can’t open your saved data because the local store is damaged. \
-                 Quit Playbit. Your data has been kept for recovery. (#1001)"
+                "Playbit couldn’t open your saved data because the local store is damaged. Quit \
+                 Playbit. Your data is still available for recovery. (#1001)"
                     .into()
             } else if details == "The Playbit installation is incomplete. Reinstall Playbit." {
                 "Playbit’s installation is incomplete. Quit Playbit and reinstall it. (#1011)"
                     .into()
             } else {
-                "Playbit encountered an unrecoverable error. Quit and reopen Playbit. \
-                 Your last action may already have been saved; check before repeating it. \
-                 (#1000)"
+                "Quit and reopen Playbit. Your last action may have been saved. Check before \
+                 repeating it. (#1000)"
                     .into()
             },
         ),
@@ -273,7 +287,7 @@ fn unscoped_message(kind: Kind, details: &str, profile: &Path) -> (&'static str,
         Kind::Recoverable if details == "invalid account record fields" => (
             "Playbit couldn’t read your account data",
             format!(
-                "A saved account record has an invalid format. Account synchronization couldn’t finish.\n\n{} (#1012)",
+                "Playbit couldn’t finish syncing your account because a saved record has an invalid format.\n\n{} (#1012)",
                 log_hint(profile)
             ),
         ),
@@ -285,8 +299,8 @@ fn unscoped_message(kind: Kind, details: &str, profile: &Path) -> (&'static str,
             ) =>
         {
             (
-                "This data hasn’t finished synchronizing",
-                "Wait for synchronization to finish, then try again. (#1017)".into(),
+                "This data hasn’t finished syncing.",
+                "Wait for syncing to finish, then try again. (#1017)".into(),
             )
         }
         Kind::Recoverable
@@ -299,7 +313,7 @@ fn unscoped_message(kind: Kind, details: &str, profile: &Path) -> (&'static str,
         {
             (
                 "This data’s permissions need to be refreshed",
-                "Wait for permission updates to finish synchronizing, then try again. (#1018)"
+                "Wait for permission changes to finish syncing, then try again. (#1018)"
                     .into(),
             )
         }
@@ -327,13 +341,14 @@ fn unscoped_message(kind: Kind, details: &str, profile: &Path) -> (&'static str,
         Kind::GuestLaunch => (
             "Playbit couldn’t open this app",
             format!(
-                "{}\n\nAfter resolving this, select the session in Sessions to open it again.",
+                "{}\n\nAfter resolving this issue, open the session again from Sessions.",
                 bounded(details, MAX_DETAILS)
             ),
         ),
         Kind::FinderOpen => {
             ("Playbit couldn’t open this volume in Finder", bounded(details, MAX_DETAILS).into())
         }
+        Kind::MakeApp => ("Playbit couldn’t make this app", bounded(details, MAX_DETAILS).into()),
     }
 }
 
@@ -351,12 +366,12 @@ fn recoverable_message(details: &str) -> String {
     {
         "Playbit couldn’t access the data for this action. Check the app’s volume access, then try again. (#1007)"
     } else if details.contains("busy") || details.contains("restarting") {
-        "Playbit is busy. Wait a moment, then try again. This action did not start. (#1005)"
+        "Playbit is busy. This action didn’t start. Wait a moment, then try again. (#1005)"
     } else if details.contains("invitation") || details.contains("session link") {
         "Playbit couldn’t open this session link. Check the link and try again. (#1008)"
     } else {
-        return "Playbit couldn’t finish this action. \
-                Your change may already have been saved; check before trying again. (#1004)"
+        return "Playbit couldn’t finish this action. Check whether your change was saved before \
+                trying again. (#1004)"
             .into();
     };
     guidance.into()
@@ -600,8 +615,10 @@ fn run_modal(title: &str, body: &str, button: &str) {
     unsafe {
         let pool: *mut Object = msg_send![class!(NSAutoreleasePool), new];
         let alert: *mut Object = msg_send![class!(NSAlert), new];
-        let panel: *mut Object = msg_send![alert, window];
-        let _: () = msg_send![panel, setAppearance: super::appearance::aqua()];
+        if !super::appearance::has_management_appearance() {
+            let panel: *mut Object = msg_send![alert, window];
+            let _: () = msg_send![panel, setAppearance: super::appearance::native_appearance()];
+        }
         for (text, role) in [(title, 0), (body, 1), (button, 2)] {
             let text = std::ffi::CString::new(text.replace('\0', "�")).expect("NUL removed");
             let string: *mut Object =
@@ -798,6 +815,16 @@ mod tests {
     }
 
     #[test]
+    fn make_app_failure_states_its_cause_in_a_dialog() {
+        // The generic action guidance would hide which folder rule or build step failed.
+        let details = "This folder already holds a Playbit project. Choose an empty folder.";
+        let (title, body) = message(Kind::MakeApp, details, Path::new("/profile"));
+        assert_eq!(title, "Playbit couldn’t make this app");
+        assert_eq!(body, details);
+        assert_eq!(Kind::MakeApp.modal_button(), Some("OK"));
+    }
+
+    #[test]
     #[cfg(feature = "app-host")]
     fn unsupported_volume_explains_compatibility_and_preserves_data() {
         let details = crate::store::Error::UNSUPPORTED_VOLUME_FORMAT;
@@ -842,6 +869,21 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_host_feature_explains_the_app_instead_of_restarting_playbit() {
+        // The runtime refusal reaches the guest's fatal path; it must name the
+        // feature and point at the app or Playbit version, not a restart.
+        let details =
+            crate::runtime::RuntimeError::UnsupportedHostFeature("bloblog.append.begin".into())
+                .to_string();
+        let (title, body) = message(Kind::Critical, &details, Path::new("/profile"));
+        assert_eq!(title, "This app can’t run in this version of Playbit");
+        assert!(body.contains("Update Playbit"), "{body}");
+        assert!(body.starts_with(&details), "{body}");
+        assert!(body.contains("`bloblog.append.begin`"), "{body}");
+        assert!(body.ends_with("(#1025)"), "{body}");
+    }
+
+    #[test]
     #[cfg(feature = "app-host")]
     fn scoped_sync_failure_keeps_its_target_and_classifies_only_the_cause() {
         let scope = "Couldn’t sync database \"credentials\" in volume \"Shared\"";
@@ -864,7 +906,7 @@ mod tests {
         assert_eq!(title, "This app needs to be reopened");
         assert_eq!(
             body,
-            "This app can no longer use its data. Close this window, then reopen the session from your library after access or synchronization has recovered. Earlier accepted changes may have been saved; no actions were repeated. (#1020)"
+            "This app can no longer access its data. When access or syncing resumes, close this window and reopen the session from your library. Earlier changes may have been saved. Playbit didn’t repeat any actions. (#1020)"
         );
         assert_eq!(Kind::AppContextUnavailable.modal_button(), None);
         // Pending initial synchronization reports readiness without claiming an uncertain write.
@@ -878,8 +920,8 @@ mod tests {
                 &crate::store::Error::System(details.into()),
             );
             let (title, body) = message(Kind::Recoverable, details, Path::new("/profile"));
-            assert_eq!(title, "This data hasn’t finished synchronizing");
-            assert_eq!(body, "Wait for synchronization to finish, then try again. (#1017)");
+            assert_eq!(title, "This data hasn’t finished syncing.");
+            assert_eq!(body, "Wait for syncing to finish, then try again. (#1017)");
         }
         for details in [
             "access denied: current authority requires authenticated catch-up",
@@ -890,7 +932,7 @@ mod tests {
             assert_eq!(title, "This data’s permissions need to be refreshed");
             assert_eq!(
                 body,
-                "Wait for permission updates to finish synchronizing, then try again. (#1018)"
+                "Wait for permission changes to finish syncing, then try again. (#1018)"
             );
         }
         for prefix in ["", "Couldn’t copy invitation: ", "Couldn’t copy session link: "] {
@@ -931,7 +973,7 @@ mod tests {
         assert!(!message.contains("instance identity"));
         let (_, message) =
             super::message(Kind::Recoverable, "failed to fill whole buffer", Path::new("/profile"));
-        assert!(message.contains("check before trying again"));
+        assert!(message.contains("Check whether your change was saved"));
         assert!(!message.contains("failed to fill whole buffer"));
         assert!(!message.contains("/profile"));
     }
@@ -942,7 +984,7 @@ mod tests {
         let profile = tempfile::tempdir().expect("isolated diagnostic profile");
         let (title, body) = message(Kind::Recoverable, details, profile.path());
         assert_eq!(title, "Playbit couldn’t read your account data");
-        assert!(body.contains("Account synchronization couldn’t finish"));
+        assert!(body.contains("couldn’t finish syncing your account"));
         assert!(body.contains("invalid format"));
         assert!(body.contains("logs/engine.log"));
 

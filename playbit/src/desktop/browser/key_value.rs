@@ -46,7 +46,7 @@ impl Encoding {
         match self {
             Self::Text => std::str::from_utf8(bytes)
                 .map(str::to_owned)
-                .map_err(|_| "This value contains bytes that are not valid UTF-8. Use Binary."),
+                .map_err(|_| "This value isn’t valid UTF-8 text. Choose Binary to view it."),
             Self::Hex => Ok(hex_value(bytes)),
         }
     }
@@ -61,7 +61,7 @@ impl Encoding {
         if self == Self::Text {
             value_text(&chunk.bytes, (chunk.bytes.len() as u64) < chunk.total_bytes)
                 .map(str::to_owned)
-                .ok_or("This value contains bytes that are not valid UTF-8. Use Binary.")
+                .ok_or("This value isn’t valid UTF-8 text. Choose Binary to view it.")
         } else {
             self.display_value(&chunk.bytes)
         }
@@ -69,9 +69,9 @@ impl Encoding {
 
     fn display(self, bytes: &[u8]) -> Result<String, &'static str> {
         match self {
-            Self::Text => printable_text(bytes)
-                .map(str::to_owned)
-                .ok_or("These bytes cannot be displayed as single-line text. Use Hexadecimal."),
+            Self::Text => printable_text(bytes).map(str::to_owned).ok_or(
+                "These bytes can’t appear on a single line. Choose Hexadecimal to view them.",
+            ),
             Self::Hex => Ok(hex(bytes)),
         }
     }
@@ -323,7 +323,7 @@ impl Browser {
         }
         if self.kv.uncertain {
             return Some(
-                "The write outcome could not be confirmed. Inspect the value or discard the draft before another save.",
+                "Playbit couldn’t confirm that the value was saved. Check the value or discard the draft before saving again.",
             );
         }
         if self.kv.read_unavailable {
@@ -340,7 +340,7 @@ impl Browser {
             .as_ref()
             .is_some_and(|chunk| (chunk.bytes.len() as u64) < chunk.total_bytes)
         {
-            return Some("Read-only preview. This value is too large to edit here.");
+            return Some("This value is too large to edit here. You can still preview it.");
         }
         None
     }
@@ -418,7 +418,7 @@ impl Browser {
             return false;
         }
         let Some(sequence) = self.kv.sequence.checked_add(1) else {
-            self.error = "The browser operation counter is exhausted.".into();
+            self.error = "The browser has reached its operation limit.".into();
             return false;
         };
         let call = DataCall { volume: *self.volume.id.as_bytes(), operation };
@@ -578,7 +578,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         if pending.call.validate_result(&result).is_err() {
-            self.error = "The key-value reply does not match its request.".into();
+            self.error = "The response from the key-value store doesn’t match the request.".into();
             return;
         }
         match result {
@@ -803,7 +803,7 @@ impl Browser {
             DraftField::Value => (self.kv.value.clone(), self.kv.value_encoding, MAX_BYTES),
         };
         if editor.read(cx).is_composing() {
-            self.show_hint("Finish composing text before changing its representation.", cx);
+            self.show_hint("Finish entering text before switching formats.", cx);
             return;
         }
         if previous == encoding {

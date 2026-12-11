@@ -12,11 +12,11 @@ final class Phase1Tests: XCTestCase {
         app.launch()
         func openSelector() {
             let available = NSPredicate { _, _ in
-                app.buttons["environment-menu"].exists || app.buttons["Sign in"].firstMatch.exists
+                app.buttons["environment-menu"].exists || app.buttons["Sign In"].firstMatch.exists
             }
             expectation(for: available, evaluatedWith: app)
             waitForExpectations(timeout: 20)
-            if !app.buttons["environment-menu"].exists { app.buttons["Sign in"].firstMatch.tap() }
+            if !app.buttons["environment-menu"].exists { app.buttons["Sign In"].firstMatch.tap() }
             XCTAssertTrue(app.buttons["environment-menu"].waitForExistence(timeout: 20))
         }
         func select(_ channel: String) {
@@ -29,7 +29,7 @@ final class Phase1Tests: XCTestCase {
             choice.tap()
             let completed = NSPredicate { _, _ in
                 app.buttons["environment-menu"].label == "Environment: \(channel)"
-                    || (!app.buttons["environment-menu"].exists && app.buttons["Sign in"].firstMatch.exists)
+                    || (!app.buttons["environment-menu"].exists && app.buttons["Sign In"].firstMatch.exists)
             }
             expectation(for: completed, evaluatedWith: app)
             waitForExpectations(timeout: 20)
@@ -42,7 +42,7 @@ final class Phase1Tests: XCTestCase {
         openSelector()
         XCTAssertFalse(app.textFields["sign-in-email"].isEnabled)
         XCTAssertTrue(app.buttons["User agreement"].isEnabled)
-        XCTAssertTrue(app.buttons["Privacy policy"].isEnabled)
+        XCTAssertTrue(app.buttons["Privacy Policy"].isEnabled)
         XCTAssertTrue(app.staticTexts["Choose an environment to continue."].exists)
         select("Public")
         XCTAssertTrue(app.textFields["sign-in-email"].isEnabled)
@@ -139,18 +139,18 @@ final class Phase1Tests: XCTestCase {
         }
         let app = XCUIApplication()
         app.launch()
-        let alert = app.alerts["Replace Existing Data?"]
+        let alert = app.alerts["Replace the existing data?"]
         guard alert.waitForExistence(timeout: 10) else {
             XCTFail("Seed an isolated conflicting-account profile before this test"); return
         }
-        XCTAssertTrue(alert.staticTexts["This installation contains data for a different account. Continuing with signing in will replace that information."].exists)
+        XCTAssertTrue(alert.staticTexts["Signing in will replace the data on this device that belongs to another account."].exists)
         XCTAssertTrue(alert.buttons["Sign Out"].exists)
         XCTAssertTrue(alert.buttons["Replace"].exists)
         let capture = XCTAttachment(screenshot: app.screenshot())
         capture.name = "Replace existing data"; capture.lifetime = .keepAlways; add(capture)
         alert.buttons[choice].tap()
         XCTAssertTrue(alert.waitForNonExistence(timeout: 10))
-        XCTAssertTrue(app.navigationBars["Sign in"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars["Sign In"].waitForExistence(timeout: 10))
         if choice == "Sign Out" {
             XCTAssertTrue(app.textFields["sign-in-email"].exists)
         }
@@ -169,10 +169,10 @@ final class Phase1Tests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         if mode == "pending" {
-            XCTAssertTrue(app.alerts["Replace Existing Data?"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.alerts["Replace the existing data?"].waitForExistence(timeout: 10))
         } else {
             XCTAssertTrue(app.navigationBars.firstMatch.waitForExistence(timeout: 10))
-            XCTAssertFalse(app.alerts["Replace Existing Data?"].exists)
+            XCTAssertFalse(app.alerts["Replace the existing data?"].exists)
         }
         app.terminate()
         let options = XCTMeasureOptions()
@@ -198,7 +198,7 @@ final class Phase1Tests: XCTestCase {
             app.terminate()
         }
         app.launch()
-        let saved = app.staticTexts["Account key recovery copy saved"]
+        let saved = app.staticTexts["Backup copy of your account key saved"]
         XCTAssertTrue(saved.waitForExistence(timeout: 30))
         let capture = XCTAttachment(screenshot: app.screenshot())
         capture.name = "Distribution account recovery copy saved"
@@ -270,29 +270,29 @@ final class Phase1Tests: XCTestCase {
     }
 
     private func openSignIn(_ app: XCUIApplication) {
-        let signIn = app.navigationBars["Sessions"].buttons["Sign in"]
+        let signIn = app.navigationBars["Sessions"].buttons["Sign In"]
         if signIn.waitForExistence(timeout: 5) { signIn.tap() }
-        XCTAssertTrue(app.navigationBars["Sign in"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.navigationBars["Sign In"].waitForExistence(timeout: 30))
     }
 
     func testCorruptStoreCanResetAndOpenAgain() {
         let app = XCUIApplication()
         app.launchArguments.append("--phase1-corrupt-store")
         app.launch()
-        XCTAssertTrue(app.staticTexts["Oh no…"].waitForExistence(timeout: 30))
-        XCTAssertTrue(app.staticTexts["The local store has become corrupt. Some data may not have been backed up."].exists)
+        XCTAssertTrue(app.staticTexts["Playbit couldn’t open your local data"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.staticTexts["Some data on this device is damaged and may not have been backed up."].exists)
         let capture = XCTAttachment(screenshot: app.screenshot())
         capture.name = "Corrupt local store recovery"; capture.lifetime = .keepAlways; add(capture)
         let reset = app.buttons["reset-corrupt-store"]
         XCTAssertTrue(reset.exists)
         reset.tap()
-        XCTAssertTrue(app.navigationBars["Sign in"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.navigationBars["Sign In"].waitForExistence(timeout: 30))
         XCTAssertTrue(app.textFields["sign-in-email"].exists)
         XCTAssertFalse(reset.exists)
         app.terminate()
         app.launchArguments.removeAll()
         app.launch()
-        XCTAssertTrue(app.navigationBars["Sign in"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.navigationBars["Sign In"].waitForExistence(timeout: 30))
         XCTAssertFalse(reset.exists)
     }
 
@@ -530,7 +530,7 @@ final class Phase1Tests: XCTestCase {
     private func selectTestingBeforeSignIn(_ app: XCUIApplication) throws {
         func openSelector() throws {
             let menu = app.buttons["environment-menu"]
-            let signIn = app.navigationBars["Sessions"].buttons["Sign in"]
+            let signIn = app.navigationBars["Sessions"].buttons["Sign In"]
             let available = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                 menu.exists || (signIn.exists && signIn.isHittable)
             }, object: nil)
@@ -830,7 +830,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(guestReady.waitForExistence(timeout: 60))
         app.terminate(); app.launch()
         XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 30))
-        app.navigationBars["Sessions"].buttons["Edit sessions"].tap()
+        app.navigationBars["Sessions"].buttons["Edit Sessions"].tap()
         guard let session = matchingSession(in: app, reference: reference) else {
             XCTFail("The supplied reference did not match a retained native session"); return
         }
@@ -917,7 +917,7 @@ final class Phase1Tests: XCTestCase {
         app.launch()
         let row = app.cells["session-row:" + session]
         XCTAssertTrue(row.waitForExistence(timeout: 30))
-        app.navigationBars["Sessions"].buttons["Edit sessions"].tap()
+        app.navigationBars["Sessions"].buttons["Edit Sessions"].tap()
         row.tap()
         let leave = app.cells["session-detail-0-4"]
         XCTAssertTrue(leave.waitForExistence(timeout: 5))
@@ -1141,7 +1141,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(recovery.waitForExistence(timeout: 30)); recovery.tap()
         app.cells["account-recovery"].tap()
         XCTAssertTrue(app.staticTexts["Recovery is set up. Keep your account key somewhere safe."].waitForExistence(timeout: 30))
-        XCTAssertFalse(app.buttons["Retry backup"].exists)
+        XCTAssertFalse(app.buttons["Retry Backup"].exists)
         let complete = XCTAttachment(screenshot: app.screenshot())
         complete.name = "Recovery backup saved through ordinary AP"; complete.lifetime = .keepAlways; add(complete)
     }
@@ -1175,7 +1175,7 @@ final class Phase1Tests: XCTestCase {
         field.tap(); field.typeText(wrong)
         app.buttons["sign-in-submit"].tap()
         let failed = XCTNSPredicateExpectation(predicate: NSPredicate(format:
-            "label CONTAINS %@", "Email or account key is incorrect"), object: app.staticTexts["sign-in-status"])
+            "label CONTAINS %@", "The email address or account key is incorrect."), object: app.staticTexts["sign-in-status"])
         XCTAssertEqual(XCTWaiter.wait(for: [failed], timeout: 30), .completed)
         XCTAssertFalse(app.textFields["sign-in-code"].exists)
         XCTAssertEqual(sessionRows(app).count, 0)
@@ -1223,7 +1223,7 @@ final class Phase1Tests: XCTestCase {
         let wrongSecret = secret == zeros
             ? "a" + String(repeating: "1", count: 21) + "2" : zeros
         field.tap(); field.typeText(wrongSecret)
-        app.buttons["Recover private data"].tap()
+        app.buttons["Recover Private Data"].tap()
         let failure = app.staticTexts["recovery-status"]
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
             NSPredicate(format: "label CONTAINS %@", "account key or credential backup does not match"),
@@ -1243,7 +1243,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 30))
         XCTAssertFalse(app.buttons["recovery-copy"].exists, "Failed recovery must preserve the existing backup across restart")
         field.tap(); field.typeText(secret)
-        app.buttons["Recover private data"].tap()
+        app.buttons["Recover Private Data"].tap()
         if app.navigationBars["Account"].waitForExistence(timeout: 5) {
             app.navigationBars["Account"].buttons.element(boundBy: 0).tap()
         }
@@ -1733,7 +1733,7 @@ final class Phase1Tests: XCTestCase {
         app.buttons["Open"].firstMatch.tap()
         XCTAssertFalse(app.buttons["invitation-open"].isEnabled)
         app.buttons["Cancel"].firstMatch.tap()
-        app.navigationBars.buttons["Sign in"].tap()
+        app.navigationBars.buttons["Sign In"].tap()
         XCTAssertTrue(app.textFields["sign-in-email"].waitForExistence(timeout: 5))
         let reopened = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true"), object: field)
         reopened.isInverted = true
@@ -1788,7 +1788,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 30))
         XCTAssertEqual(rows.count, 3)
         let original = rows.allElementsBoundByIndex.map { retainedID($0) }
-        app.navigationBars["Sessions"].buttons["Edit sessions"].tap()
+        app.navigationBars["Sessions"].buttons["Edit Sessions"].tap()
         XCTAssertTrue(app.navigationBars["Editing Sessions"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["new-session"].isHittable)
         let source = rows.element(boundBy: 2).coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5))
@@ -1804,7 +1804,7 @@ final class Phase1Tests: XCTestCase {
         app.terminate(); app.launch()
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 30))
         XCTAssertEqual(retainedID(rows.firstMatch), original[2])
-        app.navigationBars["Sessions"].buttons["Edit sessions"].tap()
+        app.navigationBars["Sessions"].buttons["Edit Sessions"].tap()
         rows.firstMatch.tap()
         let leave = app.cells["session-detail-0-4"]
         XCTAssertTrue(leave.waitForExistence(timeout: 5))
@@ -1846,7 +1846,7 @@ final class Phase1Tests: XCTestCase {
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
         app.launch()
-        app.navigationBars["Sessions"].buttons["Edit sessions"].tap()
+        app.navigationBars["Sessions"].buttons["Edit Sessions"].tap()
         let rows = sessionRows(app)
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10))
         XCTAssertEqual(rows.count, 3)
@@ -1924,7 +1924,7 @@ final class Phase1Tests: XCTestCase {
         let shortened = String(fullID.prefix(10)) + "…"
         XCTAssertTrue(row.staticTexts[shortened].exists)
         row.tap()
-        XCTAssertTrue(row.staticTexts["✓ Copied"].waitForExistence(timeout: 1))
+        XCTAssertTrue(row.staticTexts["Copied"].waitForExistence(timeout: 1))
         let copied = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         copied.name = "Account ID copied feedback"; copied.lifetime = .keepAlways; add(copied)
         XCTAssertTrue(row.staticTexts[shortened].waitForExistence(timeout: 3))
@@ -2023,8 +2023,8 @@ final class Phase1Tests: XCTestCase {
         signOut.tap()
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
         alert.buttons["Sign Out"].tap()
-        XCTAssertTrue(app.navigationBars["Sign in"].waitForExistence(timeout: 10))
-        app.navigationBars["Sign in"].buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["Sign In"].waitForExistence(timeout: 10))
+        app.navigationBars["Sign In"].buttons.element(boundBy: 0).tap()
         XCTAssertTrue(app.cells["session-row:" + session].waitForExistence(timeout: 5))
         app.cells["session-row:" + session].tap()
         XCTAssertTrue(saved.waitForExistence(timeout: 30))
@@ -2033,8 +2033,8 @@ final class Phase1Tests: XCTestCase {
         app.launch()
         // Ordinary iOS launch may open the sign-in form; it must remain
         // dismissible so retained local sessions can still be used offline.
-        if app.navigationBars["Sign in"].waitForExistence(timeout: 5) {
-            app.navigationBars["Sign in"].buttons.element(boundBy: 0).tap()
+        if app.navigationBars["Sign In"].waitForExistence(timeout: 5) {
+            app.navigationBars["Sign In"].buttons.element(boundBy: 0).tap()
         }
         XCTAssertTrue(app.cells["session-row:" + session].waitForExistence(timeout: 30))
         app.cells["session-row:" + session].tap()
@@ -2055,7 +2055,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertFalse(save.isEnabled)
         field.typeText("   ")
         XCTAssertFalse(save.isEnabled)
-        XCTAssertTrue(app.staticTexts["Enter a display name using one line of text."].exists)
+        XCTAssertTrue(app.staticTexts["Enter a display name on one line."].exists)
         field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3) + "Robin edited")
         XCTAssertTrue(save.isEnabled)
         let editing = XCTAttachment(screenshot: app.screenshot())
@@ -2143,7 +2143,7 @@ final class Phase1Tests: XCTestCase {
         app.launch()
         let email = app.textFields["sign-in-email"]
         if !email.waitForExistence(timeout: 4) {
-            let manual = app.navigationBars.buttons["Sign in"]
+            let manual = app.navigationBars.buttons["Sign In"]
             XCTAssertTrue(manual.waitForExistence(timeout: 10))
             if manual.isHittable { manual.tap() }
         }
@@ -2153,7 +2153,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(app.secureTextFields["sign-in-account-key"].exists)
         XCTAssertEqual(send.label, "Continue")
         XCTAssertTrue(app.buttons["User agreement"].exists)
-        XCTAssertTrue(app.buttons["Privacy policy"].exists)
+        XCTAssertTrue(app.buttons["Privacy Policy"].exists)
         app.buttons["User agreement"].tap()
         let agreement = app.textViews["user-agreement-document"]
         XCTAssertTrue(agreement.waitForExistence(timeout: 5))
@@ -2191,7 +2191,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertFalse(email.exists)
         let local = XCTAttachment(screenshot: app.screenshot())
         local.name = "Back retains local navigation"; local.lifetime = .keepAlways; add(local)
-        app.navigationBars.buttons["Sign in"].tap()
+        app.navigationBars.buttons["Sign In"].tap()
         XCTAssertTrue(email.waitForExistence(timeout: 5))
         XCTAssertFalse(send.isEnabled)
     }
@@ -2209,12 +2209,12 @@ final class Phase1Tests: XCTestCase {
         app.open(link)
         let action = app.buttons["invitation-action"]
         XCTAssertTrue(action.waitForExistence(timeout: 10))
-        XCTAssertEqual(action.label, "Review agreement")
+        XCTAssertEqual(action.label, "Review Agreement")
         action.tap()
         XCTAssertTrue(accept.waitForExistence(timeout: 5))
         app.navigationBars["User agreement"].buttons.element(boundBy: 0).tap()
         XCTAssertTrue(action.waitForExistence(timeout: 5))
-        XCTAssertEqual(action.label, "Review agreement", "Back cannot authorize a transfer.")
+        XCTAssertEqual(action.label, "Review Agreement", "Back cannot authorize a transfer.")
         let gated = XCTAttachment(screenshot: app.screenshot())
         gated.name = "Invitation awaiting agreement"; gated.lifetime = .keepAlways; add(gated)
         action.tap()
@@ -2222,7 +2222,7 @@ final class Phase1Tests: XCTestCase {
         accept.tap()
         XCTAssertTrue(action.waitForExistence(timeout: 10))
         let canCheckInvitation = XCTNSPredicateExpectation(predicate:
-            NSPredicate(format: "label != %@", "Review agreement"), object: action)
+            NSPredicate(format: "label != %@", "Review Agreement"), object: action)
         XCTAssertEqual(XCTWaiter.wait(for: [canCheckInvitation], timeout: 10), .completed)
     }
 
@@ -2237,7 +2237,7 @@ final class Phase1Tests: XCTestCase {
         row.tap()
         XCTAssertTrue(app.textFields["guest-input-1"].waitForExistence(timeout: 40))
         app.navigationBars.buttons["App"].tap()
-        app.buttons["Copy invitation"].tap()
+        app.buttons["Copy Invitation"].tap()
         XCTAssertTrue(app.staticTexts["Invitation copied"].waitForExistence(timeout: 5))
         app.navigationBars.buttons.element(boundBy: 0).tap()
         openInvitation(app)
@@ -2252,7 +2252,7 @@ final class Phase1Tests: XCTestCase {
         let action = app.buttons["invitation-action"]
         XCTAssertTrue(action.waitForExistence(timeout: 10))
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
-            NSPredicate(format: "label == %@", "Sign in"), object: action)], timeout: 10), .completed)
+            NSPredicate(format: "label == %@", "Sign In"), object: action)], timeout: 10), .completed)
         app.navigationBars.buttons["Pause"].tap()
         let invitation = app.cells["invitation-row"].firstMatch
         XCTAssertTrue(invitation.waitForExistence(timeout: 10))
@@ -2265,7 +2265,7 @@ final class Phase1Tests: XCTestCase {
         paused.name = "Invitation pause retained after restart"; paused.lifetime = .keepAlways; add(paused)
         action.tap()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate:
-            NSPredicate(format: "label == %@", "Sign in"), object: action)], timeout: 10), .completed)
+            NSPredicate(format: "label == %@", "Sign In"), object: action)], timeout: 10), .completed)
         XCTAssertTrue(app.navigationBars.buttons["Pause"].exists)
         XCTAssertFalse(app.textFields["guest-input-1"].exists)
         let resumed = XCTAttachment(screenshot: app.screenshot())
@@ -2293,7 +2293,7 @@ final class Phase1Tests: XCTestCase {
         // the original invitation and its authority for a later sign-in.
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(action.waitForExistence(timeout: 5))
-        XCTAssertEqual(action.label, "Sign in")
+        XCTAssertEqual(action.label, "Sign In")
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertEqual(retainedID(row), sessionID)
     }
@@ -2336,7 +2336,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 40)); row.tap()
         let trap = app.buttons["Trap"]
         XCTAssertTrue(trap.waitForExistence(timeout: 40)); trap.tap()
-        app.navigationBars.buttons["App"].tap(); app.buttons["Quit app"].tap()
+        app.navigationBars.buttons["App"].tap(); app.buttons["Quit App"].tap()
         let alert = app.alerts["App closed before finishing its work"]
         XCTAssertTrue(alert.waitForExistence(timeout: 10))
         let capture = XCTAttachment(screenshot: app.screenshot())
@@ -2345,7 +2345,7 @@ final class Phase1Tests: XCTestCase {
         alert.buttons["OK"].tap()
         XCTAssertTrue(row.waitForExistence(timeout: 10)); row.tap()
         XCTAssertTrue(trap.waitForExistence(timeout: 10))
-        app.navigationBars.buttons["App"].tap(); app.buttons["Quit app"].tap()
+        app.navigationBars.buttons["App"].tap(); app.buttons["Quit App"].tap()
         XCTAssertTrue(row.waitForExistence(timeout: 10), "The fresh owner drains normally")
     }
 
@@ -2418,7 +2418,7 @@ final class Phase1Tests: XCTestCase {
         func openNote() {
             let row = app.cells["session-row:" + session]
             XCTAssertTrue(row.waitForExistence(timeout: 40)); row.tap()
-            XCTAssertTrue(app.buttons["Send live preview"].waitForExistence(timeout: 30))
+            XCTAssertTrue(app.buttons["Send Live Preview"].waitForExistence(timeout: 30))
             let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: app.buttons["Wave"])
             XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed)
         }
@@ -2445,7 +2445,7 @@ final class Phase1Tests: XCTestCase {
         openNote()
         XCTAssertTrue(app.staticTexts["2 connected app instances · 0 waves"].waitForExistence(timeout: 60))
         replaceDraft("iPhone channel preview")
-        app.buttons["Send live preview"].tap(); app.buttons["Wave"].tap()
+        app.buttons["Send Live Preview"].tap(); app.buttons["Wave"].tap()
         XCTAssertTrue(app.staticTexts["Live preview: Mac channel preview"].waitForExistence(timeout: 180))
         XCTAssertTrue(app.staticTexts["2 connected app instances · 2 waves"].waitForExistence(timeout: 60))
         replaceDraft("iPhone root record")
@@ -2586,7 +2586,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(session.waitForExistence(timeout: 10)); session.tap()
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         XCTAssertEqual(input.value as? String, title + " draft")
-        app.navigationBars.buttons["App"].tap(); app.buttons["Quit app"].tap()
+        app.navigationBars.buttons["App"].tap(); app.buttons["Quit App"].tap()
         XCTAssertTrue(session.waitForExistence(timeout: 10)); session.tap()
         XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 10))
         XCTAssertEqual(input.value as? String, title)
@@ -2620,7 +2620,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertEqual(input.value as? String, "Consent draft preserved")
         openAccess()
         XCTAssertTrue(access.buttons["Read"].isSelected)
-        access.buttons["Read/write"].tap()
+        access.buttons["Read and Write"].tap()
         capture("Unsaved write access")
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(input.waitForExistence(timeout: 5))
@@ -2657,7 +2657,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 40))
         let session = retainedID(row)
         func openDetails() {
-            app.navigationBars["Sessions"].buttons["Edit sessions"].tap()
+            app.navigationBars["Sessions"].buttons["Edit Sessions"].tap()
             app.cells["session-row:" + session].tap()
             XCTAssertTrue(app.cells["session-detail-1-0"].waitForExistence(timeout: 5))
         }
@@ -2672,32 +2672,32 @@ final class Phase1Tests: XCTestCase {
             XCTAssertTrue(app.staticTexts[expected].waitForExistence(timeout: 5))
         }
         openDetails()
-        XCTAssertTrue(app.staticTexts["Choose personal volumes…"].exists)
+        XCTAssertTrue(app.staticTexts["Choose Personal Volumes…"].exists)
         openAccess()
         XCTAssertTrue(app.segmentedControls[volumeName].buttons["Off"].isSelected)
-        save("Read", "Read only")
+        save("Read", "Read Only")
         XCTAssertTrue(app.staticTexts[volumeName].exists)
         let readOnly = XCTAttachment(screenshot: app.screenshot())
         readOnly.name = "Session details show saved read-only personal access"
         readOnly.lifetime = .keepAlways; add(readOnly)
         try app.performAccessibilityAudit()
         openAccess()
-        app.segmentedControls[volumeName].buttons["Read/write"].tap()
+        app.segmentedControls[volumeName].buttons["Read and Write"].tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(app.staticTexts["Read only"].waitForExistence(timeout: 5), "Back must not grant write access")
+        XCTAssertTrue(app.staticTexts["Read Only"].waitForExistence(timeout: 5), "Back must not grant write access")
         openAccess()
         XCTAssertTrue(app.segmentedControls[volumeName].buttons["Read"].isSelected)
-        save("Read/write", "Read and write")
+        save("Read and Write", "Read and write")
         app.terminate(); app.launch()
         XCTAssertTrue(row.waitForExistence(timeout: 30)); openDetails()
         XCTAssertTrue(app.staticTexts["Read and write"].waitForExistence(timeout: 5))
         openAccess()
         try app.performAccessibilityAudit()
-        save("Off", "Choose personal volumes…")
+        save("Off", "Choose Personal Volumes…")
         XCTAssertFalse(app.staticTexts[volumeName].exists)
         app.terminate(); app.launch()
         XCTAssertTrue(row.waitForExistence(timeout: 30)); openDetails()
-        XCTAssertTrue(app.staticTexts["Choose personal volumes…"].exists)
+        XCTAssertTrue(app.staticTexts["Choose Personal Volumes…"].exists)
         XCTAssertEqual(app.cells["session-detail-0-0"].value as? String, session)
         openAccess()
         XCTAssertTrue(app.segmentedControls[volumeName].buttons["Off"].isSelected)
@@ -2777,7 +2777,7 @@ final class Phase1Tests: XCTestCase {
         access.buttons["Read"].tap(); app.navigationBars.buttons["Save"].tap()
         let saving = app.navigationBars.buttons["Saving…"]
         XCTAssertTrue(saving.exists); XCTAssertFalse(saving.isEnabled)
-        XCTAssertFalse(access.buttons["Read/write"].isEnabled)
+        XCTAssertFalse(access.buttons["Read and Write"].isEnabled)
         let busy = XCTAttachment(screenshot: app.screenshot())
         busy.name = "Pending consent disables editing and repeated save"; busy.lifetime = .keepAlways; add(busy)
         // Back is navigation, not a claim to cancel the dispatched durable write.
@@ -3056,7 +3056,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(waiting.firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(waiting.count, 1)
         XCTAssertTrue(app.staticTexts["Task added locally."].exists)
-        XCTAssertTrue(app.staticTexts["Task completion changed locally."].exists)
+        XCTAssertTrue(app.staticTexts["Task completion updated on this device."].exists)
         let logs = XCTAttachment(screenshot: app.screenshot())
         logs.name = "Offline list developer logs"; logs.lifetime = .keepAlways; add(logs)
         app.terminate(); app.launch()
@@ -3146,7 +3146,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 40)); row.tap()
         let canvas = app.otherElements["guest-canvas"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 40))
-        XCTAssertTrue(app.staticTexts["The app scene is invalid. The previous view is retained."].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Playbit couldn’t display the app’s new view. You can still see the previous view."].waitForExistence(timeout: 10))
         XCTAssertTrue(canvas.exists)
         XCTAssertTrue(app.staticTexts["Speed 0 · Distance 0"].exists)
         let retained = XCTAttachment(screenshot: app.screenshot())
@@ -3158,7 +3158,7 @@ final class Phase1Tests: XCTestCase {
         let restored = sessionRows(app).firstMatch
         XCTAssertTrue(restored.waitForExistence(timeout: 40)); restored.tap()
         XCTAssertTrue(canvas.waitForExistence(timeout: 40))
-        XCTAssertFalse(app.staticTexts["The app scene is invalid. The previous view is retained."].exists)
+        XCTAssertFalse(app.staticTexts["Playbit couldn’t display the app’s new view. You can still see the previous view."].exists)
         let start = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.8))
         let end = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.8))
         start.press(forDuration: 1.5, thenDragTo: end)

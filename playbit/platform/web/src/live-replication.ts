@@ -199,7 +199,7 @@ export class LiveReplication<Ticket = unknown> {
         this.run = null; run.stopped = true;
         this.local.retired?.();
         for (const stream of run.streams) {
-            stream.checkpoint?.reject(new Error('Replica subscription retired'));
+            stream.checkpoint?.reject(new Error('The replica subscription has ended.'));
             if (stream.handle) void this.ap('streamClose', stream.handle).catch(() => {});
         }
         // Retire the old publisher before a new bootstrap can rebase its feed.
@@ -329,17 +329,17 @@ export class LiveReplication<Ticket = unknown> {
             ...(!account ? { database_id: head.database } : {}) };
     }
     async checkpoint(run: LiveReplicationRun, stream: LiveReplicationStream): Promise<void> {
-        if (stream.checkpoint) throw new Error('Replica checkpoint already pending');
+        if (stream.checkpoint) throw new Error('A replica checkpoint is already pending.');
         // The executor below runs synchronously, so both are assigned before use.
         let resolve!: () => void, reject!: (error: unknown) => void;
         const promise = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
         // Start the deadline before the write. A held write or held receipt is
         // a protocol failure; an otherwise idle subscription has no timer.
-        const timer = setTimeout(() => reject(failure(stream.scope.kind === 'entry' ? 'replica-gap' : 'ap-transport', 'Replica checkpoint response deadline exceeded')), this.timeout);
+        const timer = setTimeout(() => reject(failure(stream.scope.kind === 'entry' ? 'replica-gap' : 'ap-transport', 'The replica checkpoint response timed out.')), this.timeout);
         stream.checkpoint = { resolve, reject };
         try {
             await Promise.all([promise, this.ap('checkpointReplica', stream.handle)]);
-            if (!this.streamCurrent(run, stream)) throw new Error('Replica subscription retired');
+            if (!this.streamCurrent(run, stream)) throw new Error('The replica subscription has ended.');
         } finally { clearTimeout(timer); stream.checkpoint = null; }
     }
     async read(run: LiveReplicationRun, stream: LiveReplicationStream): Promise<void> {
@@ -351,7 +351,7 @@ export class LiveReplication<Ticket = unknown> {
             const event = replicaEvent(bytes);
             if (!cursor.accept(event)) continue;
             if (event.kind === 3) {
-                const error: Error & { code?: string } = new Error('Replica subscription requires gap recovery'); error.code = 'replica-gap'; throw error;
+                const error: Error & { code?: string } = new Error('Playbit needs to recover missing changes for this replica subscription.'); error.code = 'replica-gap'; throw error;
             }
             if (event.kind === 4) {
                 if (stream.scope.kind === 'account' || !event.terminal || event.terminal.cause === 4 && stream.scope.kind !== 'entry'
@@ -359,7 +359,7 @@ export class LiveReplication<Ticket = unknown> {
                 await this.local.terminal(stream.source, event.terminal, () => this.streamCurrent(run, stream));
                 if (!this.streamCurrent(run, stream)) return;
                 throw event.terminal.cause === 2
-                    ? failure('access-revoked', 'Replica participant authority revoked')
+                    ? failure('access-revoked', 'The replica participant’s access was revoked.')
                     : event.terminal.cause === 1 && stream.scope.kind === 'entry'
                         ? failure('replica-authority', 'Volume authority requires authenticated catch-up')
                     : failure('replica-gap', 'Replica authority requires authenticated catch-up');

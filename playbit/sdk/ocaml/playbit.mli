@@ -101,7 +101,10 @@ module Input : sig
   val gestures : int
   val gamepads : int
 
+  (** Deprecated canvas pointer input. Use [window_pointer]. *)
   type pointer = { x : int; y : int; phase : int; buttons : int }
+
+  (** Deprecated canvas key input. Use [window_keyboard]. *)
   type key = { key : int; pressed : bool }
 
   type source = { timestamp_ns : int64; client_id : int32; device_id : int32; modifiers : int }
@@ -135,7 +138,9 @@ module Input : sig
   }
 
   val pointer : bytes -> pointer
+  [@@ocaml.deprecated "use window input: declare `ui.input.v1`, call `View.window_input` and read `Input.window_pointer`"]
   val key : bytes -> key
+  [@@ocaml.deprecated "use window input: declare `ui.input.v1`, call `View.window_input` and read `Input.window_keyboard`"]
   val window_pointer : bytes -> window_pointer
   val window_keyboard : bytes -> window_keyboard
   val scroll : bytes -> scroll

@@ -80,7 +80,7 @@ fn main() {
                         let mut groups = Vec::new();
                         for row in 0..4 {
                             let labels = if row == 2 {
-                                vec!["Turtoise", "Slow", "Medium", "Fast", "Rabbit"]
+                                vec!["Tortoise", "Slow", "Medium", "Fast", "Rabbit"]
                             } else if row == 3 {
                                 vec!["Freddie", "Air", "Deep Purple"]
                             } else {

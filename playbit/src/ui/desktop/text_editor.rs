@@ -564,12 +564,21 @@ fn caret_blink_state(elapsed: Duration) -> (bool, Duration) {
     (visible, until_transition)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayText {
+    Identifier,
+    Inline,
+    Wrapped,
+    Code,
+    Heading(Option<usize>),
+}
+
 pub struct TextEditor {
     buffer: Buffer,
     enabled: bool,
     read_only: bool,
     external_undo: bool,
-    selectable_id: bool,
+    display: Option<DisplayText>,
     message_scroll: Option<gpui::ScrollHandle>,
     max_bytes: Option<usize>,
     focus_handle: FocusHandle,
@@ -584,6 +593,8 @@ pub struct TextEditor {
     canonical_hex: bool,
     hex_input: hex::InputMode,
     validation_underline: Option<Range<usize>>,
+    accessibility_label: Option<&'static str>,
+    validation_error: Option<&'static str>,
     literal: bool,
     checking_inserted_range: Option<Range<usize>>,
     checking_cache: Option<text_checking::StateCache>,
@@ -633,7 +644,7 @@ impl TextEditor {
             enabled: true,
             read_only: false,
             external_undo: false,
-            selectable_id: false,
+            display: None,
             message_scroll: None,
             max_bytes: None,
             focus_handle: cx.focus_handle().tab_stop(true),
@@ -648,6 +659,8 @@ impl TextEditor {
             canonical_hex: false,
             hex_input: hex::InputMode::Overwrite,
             validation_underline: None,
+            accessibility_label: None,
+            validation_error: None,
             literal: false,
             checking_inserted_range: None,
             checking_cache: None,
@@ -717,6 +730,22 @@ impl TextEditor {
         }
     }
 
+    pub(crate) fn accessibility_label(mut self, label: &'static str) -> Self {
+        self.accessibility_label = Some(label);
+        self
+    }
+
+    pub(crate) fn set_validation_error(
+        &mut self,
+        error: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.validation_error != error {
+            self.validation_error = error;
+            cx.notify();
+        }
+    }
+
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = Some(placeholder.into());
         self
@@ -755,10 +784,14 @@ impl TextEditor {
         self
     }
     /// Opaque metadata stays plain text while retaining native selection and Copy.
-    pub fn selectable_id(mut self) -> Self {
+    pub fn selectable_id(self) -> Self {
+        self.display_text_field(DisplayText::Identifier)
+    }
+
+    pub(crate) fn display_text_field(mut self, display: DisplayText) -> Self {
         self.read_only = true;
         self.literal = true;
-        self.selectable_id = true;
+        self.display = Some(display);
         self.focus_handle = self.focus_handle.clone().tab_stop(false);
         self.base_style.background = gpui::transparent_black();
         self.base_style.border_width = px(0.);
@@ -863,7 +896,9 @@ impl TextEditor {
         }
     }
     fn text_font(&self) -> gpui::Font {
-        if self.selectable_id {
+        if self.display == Some(DisplayText::Code) {
+            font(super::controls::ID_FONT)
+        } else if self.display == Some(DisplayText::Identifier) {
             gpui::Font { features: typography::identifier_features(), ..control_font() }
         } else if self.hex.is_some() {
             font("Menlo")
@@ -1652,7 +1687,33 @@ fn surface_paint_radius(radius: Pixels) -> Pixels {
 impl Render for TextEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.style = self.base_style.scaled(window);
-        if self.selectable_id {
+        #[cfg(target_os = "macos")]
+        if !super::is_sign_in_window(window)
+            && let Some(theme) = super::appearance::management_theme()
+        {
+            use playbit_api::ui::ThemeColor as Role;
+            let color = |role| Hsla::from(gpui::rgba(theme.color(role).0));
+            let style = &mut self.style;
+            // Repaint retained fields while preserving their metrics, transparency,
+            // current text, selection, and composition.
+            if style.background.a > 0. {
+                style.background = color(if self.read_only && !self.text_area {
+                    Role::PanelBackground
+                } else {
+                    Role::ControlBackground
+                });
+            }
+            style.border = color(Role::Border);
+            style.border_focused = color(Role::FocusRing);
+            style.border_error = color(Role::DestructiveBackground);
+            style.text = color(Role::Text);
+            style.placeholder = color(Role::TextSecondary);
+            style.selection = color(Role::TextSelection);
+            style.caret = color(Role::Text);
+            style.marked_text = color(Role::Text);
+            style.inner_shadow = style.inner_shadow.map(|_| color(Role::Shadow));
+        }
+        if self.display.is_some() {
             let text = window.text_style();
             self.style.font_size = text.font_size.to_pixels(window.rem_size());
             self.style.line_height = text.line_height_in_pixels(window.rem_size());
@@ -1717,7 +1778,7 @@ impl Render for TextEditor {
         }
         let outlined = focused || keyboard_focus || flash_outline;
         let outline_width = outline_width(&self.style, outlined);
-        let outline_color = if flash_outline {
+        let outline_color = if flash_outline || self.validation_error.is_some() {
             self.style.border_error
         } else if outlined {
             self.style.border_focused
@@ -2073,6 +2134,10 @@ fn paint_hex_offsets(
     if gutter.size.width <= Pixels::ZERO {
         return;
     }
+    let color = gpui::black().alpha(0.4);
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    let color = super::appearance::management_color(playbit_api::ui::ThemeColor::TextSecondary)
+        .map_or(color, |value| gpui::rgba(value.0).into());
     window.with_content_mask(Some(gpui::ContentMask { bounds: gutter }), |window| {
         let mut y = viewport.top() - layout.scroll_y;
         for line in &layout.lines {
@@ -2090,7 +2155,7 @@ fn paint_hex_offsets(
                     &[TextRun {
                         len: text.len(),
                         font: font("Menlo"),
-                        color: gpui::black().alpha(0.4),
+                        color,
                         letter_spacing: px(0.),
                         background_color: None,
                         underline: None,
@@ -2134,18 +2199,29 @@ impl Element for TextEditorElement {
             style.flex_grow = 1.;
             return (window.request_layout(style, [], cx), ());
         }
-        if editor.message_scroll.is_some() {
+        if editor.message_scroll.is_some()
+            || matches!(
+                editor.display,
+                Some(DisplayText::Wrapped | DisplayText::Code | DisplayText::Heading(_))
+            )
+        {
             let text: SharedString = editor.display_text().into();
             let font_size = editor.style.font_size;
             let line_height = editor.style.line_height;
             let run = TextRun {
                 len: text.len(),
-                font: control_font(),
+                font: editor.text_font(),
                 color: editor.style.text,
                 letter_spacing: editor.style.letter_spacing,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
+            };
+            let runs = match editor.display {
+                Some(DisplayText::Heading(start)) => {
+                    super::controls::IdLabel::runs(&window.text_style(), text.len(), start)
+                }
+                _ => vec![run],
             };
             return (
                 window.request_measured_layout(style, move |known, available, window, _| {
@@ -2155,13 +2231,7 @@ impl Element for TextEditorElement {
                     });
                     let lines = window
                         .text_system()
-                        .shape_text(
-                            text.clone(),
-                            font_size,
-                            std::slice::from_ref(&run),
-                            width,
-                            None,
-                        )
+                        .shape_text(text.clone(), font_size, &runs, width, None)
                         .unwrap_or_default();
                     size(
                         width.unwrap_or_else(|| {
@@ -2208,7 +2278,12 @@ impl Element for TextEditorElement {
             strikethrough: None,
         };
         // An older malformed draft may contain a line wider than a complete hex row.
-        let wraps = editor.message_scroll.is_some() || (editor.text_area && !editor.canonical_hex);
+        let wraps = editor.message_scroll.is_some()
+            || matches!(
+                editor.display,
+                Some(DisplayText::Wrapped | DisplayText::Code | DisplayText::Heading(_))
+            )
+            || (editor.text_area && !editor.canonical_hex);
         let wrap_width = Some(if wraps { bounds.size.width } else { Pixels::MAX });
         let placeholder = if text.is_empty() && !editor.email_code {
             editor.placeholder.clone().map(|placeholder| {
@@ -2231,9 +2306,16 @@ impl Element for TextEditorElement {
         } else {
             None
         };
+        let heading_runs;
+        let runs = if let Some(DisplayText::Heading(start)) = editor.display {
+            heading_runs = super::controls::IdLabel::runs(&window.text_style(), text.len(), start);
+            heading_runs.as_slice()
+        } else {
+            std::slice::from_ref(&text_run)
+        };
         let shaped = window
             .text_system()
-            .shape_text(text, editor.style.font_size, &[text_run], wrap_width, None)
+            .shape_text(text, editor.style.font_size, runs, wrap_width, None)
             .unwrap_or_default();
         let text_len = editor.buffer.as_str().len();
         let mut lines = Vec::with_capacity(shaped.len());
@@ -2356,7 +2438,13 @@ impl Element for TextEditorElement {
             if let Some(placeholder) = &editor.placeholder {
                 node.set_placeholder(placeholder.to_string());
             }
-            if editor.selectable_id {
+            if let Some(error) = editor.validation_error {
+                node.set_invalid(gpui::accesskit::Invalid::True);
+                node.set_description(error);
+            }
+            if let Some(label) = editor.accessibility_label {
+                node.set_label(label);
+            } else if editor.display == Some(DisplayText::Identifier) {
                 node.set_label("ID");
             }
             if !editor.enabled {
@@ -2371,7 +2459,7 @@ impl Element for TextEditorElement {
             if editor.message_scroll.is_some() {
                 node.set_live(gpui::accesskit::Live::Polite);
             }
-            if editor.message_scroll.is_some() || editor.text_area || editor.selectable_id {
+            if editor.message_scroll.is_some() || editor.text_area || editor.display.is_some() {
                 node.set_value(text);
             }
             node.add_action(Action::SetTextSelection);
@@ -2648,7 +2736,7 @@ impl Element for TextEditorElement {
             if phase != DispatchPhase::Bubble
                 || !hitbox.is_hovered(window)
                 || editor.read(cx).message_scroll.is_some()
-                || editor.read(cx).selectable_id
+                || editor.read(cx).display.is_some()
             {
                 return;
             }

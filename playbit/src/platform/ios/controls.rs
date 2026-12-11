@@ -3,7 +3,7 @@ use super::{IosEngine, IosReply, LocalRequest, Request, owner_response, submit, 
 
 unsafe fn text(bytes: *const u8, len: usize) -> Result<String, String> {
     if len > 4 * 1024 * 1024 || (len != 0 && bytes.is_null()) {
-        return Err("invalid control text span".into());
+        return Err("Invalid control text span".into());
     }
     let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(bytes, len) } };
     Ok(std::str::from_utf8(bytes).map_err(|_| "invalid control UTF-8")?.into())
@@ -11,7 +11,7 @@ unsafe fn text(bytes: *const u8, len: usize) -> Result<String, String> {
 
 unsafe fn identifier(bytes: *const u8, len: usize) -> Result<crate::store::Id, String> {
     if !(16..=22).contains(&len) {
-        return Err("invalid identifier length".into());
+        return Err("Invalid identifier length".into());
     }
     crate::store::Id::parse(&unsafe { text(bytes, len)? }).map_err(|error| error.to_string())
 }
@@ -25,7 +25,7 @@ pub unsafe extern "C" fn pb_ios_prepare_session(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::PrepareSession { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -35,7 +35,7 @@ pub unsafe extern "C" fn pb_ios_prepare_session(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_status(handle: *mut IosEngine, id: u64) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::Status)
     })
 }
@@ -45,7 +45,7 @@ pub unsafe extern "C" fn pb_ios_status(handle: *mut IosEngine, id: u64) -> *mut 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_prepare_sign_in(handle: *mut IosEngine, id: u64) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::PrepareSignIn)
     })
 }
@@ -60,7 +60,7 @@ pub unsafe extern "C" fn pb_ios_accept_agreement(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(
             handle,
             id,
@@ -90,7 +90,7 @@ pub extern "C" fn pb_ios_saved_account_available() -> u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_saved_account(handle: *mut IosEngine, id: u64) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::SavedAccount)
     })
 }
@@ -103,7 +103,7 @@ pub unsafe extern "C" fn pb_ios_retry_account_key_backup(
     id: u64,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::RetryAccountKeyBackup)
     })
 }
@@ -113,7 +113,7 @@ pub unsafe extern "C" fn pb_ios_retry_account_key_backup(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_transfer_status(handle: *mut IosEngine, id: u64) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::TransferStatus)
     })
 }
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn pb_ios_transfer_status(handle: *mut IosEngine, id: u64)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_cancel_transfer(handle: *mut IosEngine, id: u64) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::CancelTransfer)
     })
 }
@@ -133,7 +133,7 @@ pub unsafe extern "C" fn pb_ios_cancel_transfer(handle: *mut IosEngine, id: u64)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_recovery_status(handle: *mut IosEngine, id: u64) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::RecoveryStatus)
     })
 }
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn pb_ios_recovery_status(handle: *mut IosEngine, id: u64)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_prepare_recovery(handle: *mut IosEngine, id: u64) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::PrepareRecovery)
     })
 }
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn pb_ios_prepare_recovery(handle: *mut IosEngine, id: u64
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pb_ios_save_recovery(handle: *mut IosEngine, id: u64) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::SaveRecovery)
     })
 }
@@ -169,7 +169,7 @@ pub unsafe extern "C" fn pb_ios_app_frame(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit_local(
             handle,
             id,
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn pb_ios_open_app(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit_local(handle, id, LocalRequest::Open { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -205,7 +205,7 @@ pub unsafe extern "C" fn pb_ios_quit_app(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit_local(
             handle,
             id,
@@ -225,7 +225,7 @@ pub unsafe extern "C" fn pb_ios_check_updates(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::CheckUpdates { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -241,7 +241,7 @@ pub unsafe extern "C" fn pb_ios_personal_volumes(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::PersonalVolumes { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -257,7 +257,7 @@ pub unsafe extern "C" fn pb_ios_invitation(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::Invitation { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -273,7 +273,7 @@ pub unsafe extern "C" fn pb_ios_forget_session(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::ForgetSession { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -289,7 +289,7 @@ pub unsafe extern "C" fn pb_ios_watch_invitation(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::WatchInvitation { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -305,7 +305,7 @@ pub unsafe extern "C" fn pb_ios_resume_invitation(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::ResumeInvitation { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn pb_ios_pause_invitation(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::PauseInvitation { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn pb_ios_start_join(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::StartJoin { session: unsafe { text(bytes, len)? } })
     })
 }
@@ -353,7 +353,7 @@ pub unsafe extern "C" fn pb_ios_preview_invitation(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::PreviewInvitation { invitation: unsafe { text(bytes, len)? } })
     })
 }
@@ -369,7 +369,7 @@ pub unsafe extern "C" fn pb_ios_set_display_name(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::SetDisplayName { name: unsafe { text(bytes, len)? } })
     })
 }
@@ -385,7 +385,7 @@ pub unsafe extern "C" fn pb_ios_sign_in(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::SignIn { code: unsafe { text(bytes, len)? } })
     })
 }
@@ -401,7 +401,7 @@ pub unsafe extern "C" fn pb_ios_request_code(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::RequestCode { email: unsafe { text(bytes, len)? } })
     })
 }
@@ -417,7 +417,7 @@ pub unsafe extern "C" fn pb_ios_recover_credentials(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit(handle, id, Request::RecoverCredentials { secret: unsafe { text(bytes, len)? } })
     })
 }
@@ -433,7 +433,7 @@ pub unsafe extern "C" fn pb_ios_app_logs(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         submit_local(
             handle,
             id,
@@ -452,16 +452,16 @@ pub unsafe extern "C" fn pb_ios_list_apps(
     len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         if len > crate::package::MAX_APP_ID_BYTES {
-            return Err("app cursor exceeds its limit".into());
+            return Err("App cursor exceeds its limit".into());
         }
         let after = if len == 0 {
             None
         } else {
             let value = unsafe { text(bytes, len)? };
             if !crate::package::valid_app_id(&value) {
-                return Err("invalid app cursor".into());
+                return Err("Invalid app cursor".into());
             }
             Some(value)
         };
@@ -478,7 +478,7 @@ unsafe fn app_identity(
     if !(16..=22).contains(&publisher_len)
         || !(1..=crate::package::MAX_APP_ID_BYTES).contains(&app_id_len)
     {
-        return Err("invalid published app identity span".into());
+        return Err("Invalid published app identity span".into());
     }
     let identity = crate::package::AppIdentity {
         publisher: crate::store::Id::parse(&unsafe { text(publisher, publisher_len)? })
@@ -501,7 +501,7 @@ pub unsafe extern "C" fn pb_ios_create_app_session(
     app_id_len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let app = unsafe { app_identity(publisher, publisher_len, app_id, app_id_len)? };
         submit(handle, id, Request::CreateAppSession { app, root: None, user: None })
     })
@@ -525,14 +525,14 @@ pub unsafe extern "C" fn pb_ios_get_app_display(
     build_len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         if build_len > 44 {
-            return Err("published build identity exceeds its limit".into());
+            return Err("Published build identity exceeds its limit".into());
         }
         let app = unsafe { app_identity(publisher, publisher_len, app_id, app_id_len)? };
         let build = unsafe { text(build, build_len)? };
         if !crate::identifier::valid(&build, 32) {
-            return Err("invalid published build identity".into());
+            return Err("Invalid published build identity".into());
         }
         submit(handle, id, Request::GetAppDisplay { app, build })
     })
@@ -551,9 +551,9 @@ pub unsafe extern "C" fn pb_ios_sign_in_with_key(
     second_len: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         if first_len.checked_add(second_len).is_none_or(|n| n > 4 * 1024 * 1024) {
-            return Err("control text exceeds 4 MiB".into());
+            return Err("Control text exceeds 4 MiB".into());
         }
         let first = unsafe { text(first, first_len)? };
         let second = unsafe { text(second, second_len)? };
@@ -572,9 +572,9 @@ pub unsafe extern "C" fn pb_ios_order_sessions(
     count: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         if count > 256 || (count != 0 && sessions.is_null()) {
-            return Err("invalid session order span".into());
+            return Err("Invalid session order span".into());
         }
         let bytes = if count == 0 {
             &[][..]
@@ -604,12 +604,12 @@ pub unsafe extern "C" fn pb_ios_select_personal_volumes(
     count: usize,
 ) -> *mut IosReply {
     owner_response(|| {
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         if session_len > crate::identifier::MAX_TEXT
             || count > 128
             || (count != 0 && (volumes.is_null() || writes.is_null()))
         {
-            return Err("invalid personal-volume spans".into());
+            return Err("Invalid personal-volume spans".into());
         }
         let session = unsafe { text(session, session_len)? };
         let (volumes, writes) = if count == 0 {
@@ -628,7 +628,7 @@ pub unsafe extern "C" fn pb_ios_select_personal_volumes(
             let write = match write {
                 0 => false,
                 1 => true,
-                _ => return Err("invalid write flag".into()),
+                _ => return Err("Invalid write flag".into()),
             };
             grants.push(crate::store::PersonalVolumeGrant { volume, write });
         }

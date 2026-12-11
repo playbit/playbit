@@ -83,7 +83,7 @@ final class LogsController: UITableViewController {
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { snapshot?.lines.count ?? 0 }
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
         let dropped = snapshot?.dropped ?? 0
-        let retained = dropped == 0 ? nil : "\(dropped) earlier log lines are no longer retained."
+        let retained = dropped == 0 ? nil : "\(dropped) earlier log lines are no longer available."
         return [status, retained].compactMap { $0 }.joined(separator: "\n")
     }
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {

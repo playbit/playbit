@@ -122,7 +122,7 @@ export class OpfsStore {
         try {
             for (const _ of store.recover()) {
                 await yieldReady();
-                if (store.closed) throw new Error('Database recovery retired');
+                if (store.closed) throw new Error('Database recovery ended.');
             }
             return store;
         } catch (error) { store.close(); throw error; }
@@ -135,7 +135,7 @@ export class OpfsStore {
         const countBytes = this.readAt(offset, 4);
         let count = new DataView(countBytes.buffer).getUint32(0, true), position = 4;
         // Even a deletion has an 8-byte header and a nonempty key.
-        if (count > Math.floor((length - 4) / 9)) throw new Error("Corrupt database entry count");
+        if (count > Math.floor((length - 4) / 9)) throw new Error("The database entry count is damaged.");
         const header = new Uint8Array(8), key = new Uint8Array(KEY_MAX);
         while (count--) {
             if (position + 8 > length) throw new Error("Corrupt database batch");
@@ -283,7 +283,7 @@ class OpfsTransaction {
     }
     startPut(key: Uint8Array, length: number): void {
         if (!this.write || this.ended || this.pending) throw new Error("Invalid database write state");
-        if (!Number.isInteger(length) || length < 0 || length > MAX_VALUE || this.spoolEnd + length > MAX_BATCH) throw new Error("Database value exceeds limit");
+        if (!Number.isInteger(length) || length < 0 || length > MAX_VALUE || this.spoolEnd + length > MAX_BATCH) throw new Error("This database value is too large.");
         const hex = keyHex(key), fresh = !this.changes.has(hex);
         if (fresh) this.store.resources.reserve(ENTRY_CREDIT);
         this.pending = { key: hex, length, offset: this.spoolEnd, written: 0, fresh };

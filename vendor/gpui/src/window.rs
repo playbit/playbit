@@ -3686,6 +3686,22 @@ impl Window {
         self.layout_engine = Some(layout_engine);
     }
 
+    /// Reflow a scroll container's children inside the bounds assigned by its parent.
+    pub(crate) fn layout_scrollbar_gutters(
+        &mut self,
+        id: LayoutId,
+        mut bounds: Bounds<Pixels>,
+        axes: Point<bool>,
+        width: crate::AbsoluteLength,
+        cx: &mut App,
+    ) {
+        bounds.origin -= self.element_offset();
+        let width = width.to_pixels(self.rem_size());
+        let mut engine = self.layout_engine.take().unwrap();
+        engine.layout_scrollbar_gutters(id, bounds, axes, width, self, cx);
+        self.layout_engine = Some(engine);
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///

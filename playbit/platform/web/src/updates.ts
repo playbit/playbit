@@ -40,7 +40,7 @@ export async function prepareGuest(wasm: Uint8Array, operations: GuestOperations
     const candidate = await WebAssembly.instantiate(module, { playbit: bindOperations(module, operations, deadline) });
     validateEntryPoint(candidate.exports.pb_main);
     if (!(candidate.exports.memory instanceof WebAssembly.Memory) || typeof candidate.exports.pb_main !== "function"
-        || candidate.exports.pb_main.length !== 0 || candidate.exports.memory.buffer.byteLength > guestMemoryLimit(pixelCanvas)) throw new Error("This app cannot run on the web. Open it in Playbit");
+        || candidate.exports.pb_main.length !== 0 || candidate.exports.memory.buffer.byteLength > guestMemoryLimit(pixelCanvas)) throw new Error("Open this app in Playbit. It can’t run in a browser.");
     // The checks above establish exactly the shape GuestInstance names.
     const guest = candidate as GuestInstance;
     if (deadline) {

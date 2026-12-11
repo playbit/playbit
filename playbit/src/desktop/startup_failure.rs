@@ -42,7 +42,7 @@ fn startup_message(corrupt: bool, profile: &std::path::Path) -> String {
         )
     } else {
         format!(
-            "Playbit couldn’t open your local profile at {profile}.\n\nYour local data has not been reset. See the profile’s logs for details."
+            "Playbit couldn’t open your local profile at {profile}.\n\nYour data is still on this device. Check the profile’s logs for details."
         )
     }
 }
@@ -59,6 +59,6 @@ mod tests {
         assert!(message.contains("Your online account is unchanged."));
         let message = super::startup_message(false, profile);
         assert!(message.contains("at /tmp/example/Playbit Profile."));
-        assert!(message.contains("Your local data has not been reset."));
+        assert!(message.contains("Your data is still on this device."));
     }
 }

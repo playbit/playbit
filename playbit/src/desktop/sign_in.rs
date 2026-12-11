@@ -18,7 +18,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.crash_reports_pending {
-            let error = "Finish handling the crash report before changing accounts";
+            let error = "Finish reviewing the crash report before changing accounts.";
             if let Some(ticket) = ticket
                 && let Some(view) = &self.sign_in
             {
@@ -101,6 +101,7 @@ impl Shell {
                     Self::watch_responses(send.clone(), receive, cx);
                     let mut fresh = Self::with_editors(send, cx);
                     fresh.channel = host.channel;
+                    fresh.offline_mode = host.offline_mode;
                     fresh.sign_in = host.sign_in.take();
                     fresh.focus_window = host.focus_window;
                     fresh.sessions_window = host.sessions_window;
@@ -159,6 +160,10 @@ impl Shell {
     }
 
     pub(super) fn account_ready(&self) -> bool {
+        if self.offline_mode {
+            // Local-only use needs the engine's first status, never an account.
+            return self.enrolled.is_some();
+        }
         self.enrolled == Some(true)
             && self.account_profile.unlocked
             && !self.account_profile.agreement_required
@@ -186,15 +191,18 @@ impl Shell {
                     && self.last_transfer.session.is_none()
                 {
                     view.flow.initialization_failed(
-                        self.last_transfer
-                            .message
-                            .clone()
-                            .unwrap_or_else(|| "Account information unavailable. Retry.".into()),
+                        self.last_transfer.message.clone().unwrap_or_else(|| {
+                            "Playbit couldn’t load your account information. Try again.".into()
+                        }),
                     );
                     cx.notify();
                 }
             });
             return;
+        }
+        if self.account_ready() {
+            // Launch settings only set up a profile that needed it at launch.
+            self.sign_in_automation = Default::default();
         }
         if self.account_ready() || self.enrolled.is_none() || self.sign_in_opening {
             return;
@@ -203,6 +211,7 @@ impl Shell {
         let host = cx.weak_entity();
         let enrolled = self.enrolled == Some(true);
         let channel = self.channel;
+        let automation = std::mem::take(&mut self.sign_in_automation);
         cx.defer(move |cx| {
             let complete = host.clone();
             let dispatch = host.clone();
@@ -248,7 +257,10 @@ impl Shell {
                 host.sign_in_opening = false;
                 match result {
                     Ok((_, view)) => {
-                        view.update(cx, |view, cx| view.profile(&host.account_profile, cx));
+                        view.update(cx, |view, cx| {
+                            view.profile(&host.account_profile, cx);
+                            view.automate(automation, cx);
+                        });
                         host.sign_in = Some(view);
                         maybe_send_crash_reports(cx, host);
                     }
@@ -318,12 +330,15 @@ impl Shell {
                     Ok(SignInResult::NameSaved)
                 }
                 _ if response.transfer_status.is_some() => Ok(SignInResult::Initialized),
-                _ => match (&response.status_account_profile, response.account_identity.take()) {
-                    (Some(profile), Some((account, email))) => {
-                        Ok(SignInResult::Profile { account, email, profile: profile.clone() })
+                _ => {
+                    match (&response.status_account_profile, response.account_identity.take()) {
+                        (Some(profile), Some((account, email))) => {
+                            Ok(SignInResult::Profile { account, email, profile: profile.clone() })
+                        }
+                        _ => Err("Playbit received an unexpected response to the account request."
+                            .into()),
                     }
-                    _ => Err("Account operation returned an unexpected response".into()),
-                },
+                }
             },
         };
         if let Some(view) = self.sign_in.clone() {

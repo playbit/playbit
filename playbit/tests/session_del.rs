@@ -127,6 +127,25 @@ fn command_forgets_only_one_session_and_notifies_observers() {
     assert_eq!(status["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(status["sessions"][0]["id"], b_code);
     assert_eq!(status["volumes"], volumes);
+    // The same state explains itself: no account, and the one retained session.
+    let doctor = success(pb(profile, &["doctor"]));
+    assert_eq!(doctor["account"]["signed_in"], false);
+    assert_eq!(doctor["sync"], json!({"status": "skipped", "reason": "not signed in"}));
+    assert_eq!(doctor["earlier_failure"], json!(null));
+    assert_eq!(doctor["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(doctor["sessions"][0]["session"], b_code);
+    assert_eq!(doctor["sessions"][0]["state"], "signed_out");
+    assert_eq!(
+        doctor["sessions"][0]["detail"],
+        "Not synchronizing from this device: not signed in."
+    );
+    let problems = doctor["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].as_str().unwrap().starts_with("Not signed in"));
+    // A session this profile no longer lists is refused, not reported on.
+    let unknown = pb(profile, &["doctor", &a_code]);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("no such session"));
     let prepared = ipc::call_archive(profile, &Request::PrepareSession { session: b.id.clone() })
         .unwrap()
         .into_owned()

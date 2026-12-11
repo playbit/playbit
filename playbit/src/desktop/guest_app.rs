@@ -62,14 +62,14 @@ fn open(args: &[std::ffi::OsString], focus_window: bool) -> Result<bool> {
         native_launch::intent(args, focus_window)?;
     let installation = read_installation(&executable)?;
     if incognito != installation.incognito.is_some() {
-        return Err("The launch intent does not match this app wrapper".into());
+        return Err("This request was meant for a different app wrapper.".into());
     }
     let profile = PathBuf::from(&installation.profile);
     // A temporary wrapper can only open its exact live reservation. Finder
     // relaunches and delayed LaunchServices callbacks cannot select another app.
     let private = if let Some(id) = installation.incognito {
         if instance != Some(id) {
-            return Err("This incognito app must be opened by its owning pb run".into());
+            return Err("Open this incognito app from the pb run command that started it.".into());
         }
         let Reply::IncognitoReady { session, instance: binding, path, .. } =
             reply(&profile, &Request::IncognitoInstance { instance: id })?
@@ -100,16 +100,16 @@ fn open(args: &[std::ffi::OsString], focus_window: bool) -> Result<bool> {
         || super::guest_runtime::runtime_for_engine(&engine)? != Path::new(&installation.runtime)
         || super::guest_runtime::loaded_cdhash()? != installation.runtime_hash
     {
-        return Err("The guest runtime and engine installation differ. \
-            Reopen this app from Playbit to refresh its wrapper"
+        return Err("This app and the engine use different runtime installations. Reopen the app from Playbit \
+            to update its wrapper."
             .into());
     }
     let profile_lock = profile_gate(&profile)?;
     profile_lock.lock_shared()?;
     let binding = RuntimeBinding::read(&profile)?.ok_or("Missing profile runtime binding")?;
     if binding != RuntimeBinding::from(&installation) {
-        return Err("This wrapper belongs to another runtime installation. \
-            Reopen it from Playbit to refresh it"
+        return Err("This app wrapper belongs to a different runtime installation. Reopen the app from Playbit \
+            to update it."
             .into());
     }
     crate::ui::desktop::native::run_guest(
@@ -149,7 +149,7 @@ fn select_session(
     instance: Option<Id>,
 ) -> Result<(Session, Option<SessionInstance>)> {
     let Reply::Status(status) = reply(profile, &Request::Status)? else {
-        return Err("Unexpected application session catalog".into());
+        return Err("Playbit received an unexpected list of app sessions.".into());
     };
     let mut candidates: Vec<_> =
         status.sessions.into_iter().filter(|session| &session.app == app).collect();
@@ -161,7 +161,7 @@ fn select_session(
         let Reply::InstanceOwners(owners) =
             reply(profile, &Request::InstanceList { session: session.id.clone() })?
         else {
-            return Err("Unexpected application instance catalog".into());
+            return Err("Playbit received an unexpected list of app instances.".into());
         };
         if let Some(id) = instance {
             if let Some(owner) = owners.into_iter().find(|owner| owner.instance.id == id) {
@@ -180,7 +180,7 @@ fn select_session(
         return Err("The requested instance does not belong to this application".into());
     }
     fallback.map(|session| (session, None)).ok_or_else(|| {
-        "This app has no retained sessions. Open or join a session in Playbit first".into()
+        "This app has no saved sessions. Open or join a session in Playbit first.".into()
     })
 }
 
@@ -205,13 +205,15 @@ fn reply(profile: &Path, request: &Request) -> Result<Reply> {
 
 fn session(profile: &Path, id: &str) -> Result<Session> {
     let Reply::Status(status) = reply(profile, &Request::Status)? else {
-        return Err("Unexpected retained-session reply".into());
+        return Err(
+            "Playbit received an unexpected response while checking the saved session.".into()
+        );
     };
     status
         .sessions
         .into_iter()
         .find(|session| session.id == id)
-        .ok_or_else(|| "The session is not retained on this device".into())
+        .ok_or_else(|| "This session isn’t saved on this device.".into())
 }
 
 /// Ordinary opens select a verified live owner. Reservations and unknown
@@ -260,13 +262,18 @@ fn reserve(
     let Reply::InstanceStatus { incarnation, .. } =
         reply(profile, &Request::InstanceInspect { request: None })?
     else {
-        return Err("Unexpected engine launch-incarnation reply".into());
+        return Err(
+            "The engine returned an unexpected response while identifying this launch.".into()
+        );
     };
     if !fresh {
         let Reply::InstanceOwners(mut owners) =
             reply(profile, &Request::InstanceList { session: session.id.clone() })?
         else {
-            return Err("Unexpected session-instance routing reply".into());
+            return Err(
+                "Playbit received an unexpected response while locating the session instance."
+                    .into(),
+            );
         };
         if let Some(owner) = owners.iter_mut().rev().find(|owner| {
             matches!(owner.instance.state, State::Owned | State::Unknown) && owner.process.is_some()
@@ -307,7 +314,10 @@ fn reserve(
         let Reply::PersonalVolumes { grants, .. } =
             reply(profile, &Request::PersonalVolumes { session: retained.id })?
         else {
-            return Err("Unexpected selected-volume reply".into());
+            return Err(
+                "Playbit received an unexpected response while checking the selected volume."
+                    .into(),
+            );
         };
         grants.unwrap_or_default()
     };
@@ -321,7 +331,9 @@ fn reserve(
         let Reply::InstanceConfigurations(configurations) =
             reply(profile, &Request::InstanceConfigurations { session: session.id.clone() })?
         else {
-            return Err("Unexpected saved-instance reply".into());
+            return Err(
+                "Playbit received an unexpected response while checking the saved instance.".into(),
+            );
         };
         configurations.last().copied()
     } else {
@@ -343,7 +355,11 @@ fn reserve(
     // Only inspect a lost reserve reply. No process dispatch has happened yet.
     let instance = match response {
         Ok(Reply::Instance(instance)) => instance,
-        Ok(_) => return Err("Unexpected launch-reservation reply".into()),
+        Ok(_) => {
+            return Err(
+                "Playbit received an unexpected response while reserving the app launch.".into()
+            );
+        }
         Err(error) => {
             let inspected = reply(profile, &Request::InstanceInspect { request: Some(request) });
             match inspected {
@@ -392,7 +408,9 @@ fn prepare_launch(
     let Reply::InstanceStatus { .. } =
         reply(&profile, &Request::InstanceInspect { request: None })?
     else {
-        return Err("Unexpected engine launch-incarnation reply".into());
+        return Err(
+            "The engine returned an unexpected response while identifying this launch.".into()
+        );
     };
     let (bundle, _profile_lock) = prepare_bundle(&profile, session, None)?;
     let Reservation { instance, incarnation } = match reserve(
@@ -443,7 +461,8 @@ fn submit_reserved(
     incognito: bool,
 ) -> Result<PendingLaunch> {
     let Reservation { instance, incarnation } = reservation;
-    match native_launch::submit(bundle, instance.id, focus_window, fuel_limit, incognito) {
+    match native_launch::submit(&profile, bundle, instance.id, focus_window, fuel_limit, incognito)
+    {
         Ok(completion) => Ok(PendingLaunch {
             receipt: LaunchReceipt {
                 presentation: 0,
@@ -493,7 +512,7 @@ impl PendingLaunch {
         match outcome {
             native_launch::Outcome::Delivered => Ok(self.receipt),
             native_launch::Outcome::Unconfirmed => Err(format!(
-                "Launch Services did not confirm instance {}; inspect it before another launch",
+                "Launch Services couldn’t confirm that instance {} started. Check it before starting another instance.",
                 self.receipt.instance
             )
             .into()),
@@ -647,8 +666,8 @@ pub(super) fn launch_async(
         })
         .map_err(|error| {
             format!(
-                "Launch was submitted but its completion could not be observed: {error}; \
-                 inspect instance {} before another launch",
+                "Playbit couldn’t confirm that the app opened: {error}. Check instance {} before \
+                 opening it again.",
                 receipt.instance
             )
         })?;
@@ -719,8 +738,8 @@ fn prepare_bundle(
         let retained =
             read_installation(&previous.join("Contents/MacOS/Playbit")).map_err(|error| {
                 format!(
-                    "{error}; preserve and move the generated app bundle aside, \
-                     then reopen this app from Playbit. Your saved data is retained: {}",
+                    "{error}. Keep the generated app bundle and move it aside, then reopen the app \
+                     from Playbit. Your saved data is still available: {}",
                     previous.display()
                 )
             })?;
@@ -733,7 +752,7 @@ fn prepare_bundle(
             let Reply::InstanceOwners(owners) =
                 reply(profile, &Request::InstanceList { session: session.id.clone() })?
             else {
-                return Err("Cannot inspect running app instances".into());
+                return Err("Playbit couldn’t check which app instances are running.".into());
             };
             if owners.iter().any(|owner| owner.process.is_some()) {
                 return Err("Quit this app before changing its runtime installation".into());
@@ -916,13 +935,13 @@ fn bind_profile(profile: &Path, installation: &Installation) -> Result<fs::File>
         let _clients = drained_clients(profile)?;
         if previous.is_some() {
             let Reply::Status(status) = reply(profile, &Request::Status)? else {
-                return Err("Cannot inspect the profile's runtime clients".into());
+                return Err("Playbit couldn’t check the profile's runtime clients.".into());
             };
             for session in status.sessions {
                 let Reply::InstanceOwners(owners) =
                     reply(profile, &Request::InstanceList { session: session.id })?
                 else {
-                    return Err("Cannot inspect runtime owners".into());
+                    return Err("Playbit couldn’t check runtime owners.".into());
                 };
                 if owners.iter().any(|owner| {
                     matches!(
@@ -957,7 +976,7 @@ fn bind_profile(profile: &Path, installation: &Installation) -> Result<fs::File>
     lock.lock_shared()?;
     if RuntimeBinding::read(profile)?.as_ref() != Some(&binding) {
         return Err(
-            "Runtime installation changed during app preparation; reopen the app from Playbit"
+            "The runtime installation changed while Playbit was preparing the app. Reopen the app from Playbit."
                 .into(),
         );
     }
@@ -1116,7 +1135,7 @@ pub(super) fn refresh_wrappers(profile: &Path) -> Result<()> {
     let executable = std::env::current_exe()?;
     let _installation = crate::engine::installation::client_lease(&executable)?;
     let Reply::Status(status) = reply(profile, &Request::Status)? else {
-        return Err("Cannot refresh app wrappers".into());
+        return Err("Playbit couldn’t refresh the app wrappers.".into());
     };
     let mut sessions = status.sessions;
     sessions.sort_by_key(|session| {
@@ -1330,7 +1349,10 @@ pub(super) fn activate(
                 },
             )?
             else {
-                return Err("Unexpected app presentation reply".into());
+                return Err(
+                    "Playbit received an unexpected response while preparing to display the app."
+                        .into(),
+                );
             };
             Exchange::connect(profile, owner, Operation::Show { presentation })
                 .and_then(Exchange::receive)
@@ -1363,13 +1385,15 @@ pub(super) fn activate(
             result
         };
         let _: () = msg_send![pool, drain];
-        owner?.ok_or("The recorded app owner exited before activation; it was not relaunched")?;
+        owner?.ok_or(
+            "The process that owns the app quit before activation. Playbit didn’t reopen it.",
+        )?;
         // Even a failed owner can have a recovery/quit dialog. Bring its verified
         // process forward before reporting a missing control endpoint.
         let presentation = shown.map_err(activation_error)?;
         if !active {
             return Err(
-                "The verified app owner could not be activated; its instance was not relaunched"
+                "Playbit couldn’t activate the process that owns the app. It didn’t reopen the instance."
                     .into(),
             );
         }
@@ -1385,8 +1409,8 @@ fn missing_endpoint(error: &(dyn std::error::Error + Send + Sync + 'static)) -> 
 
 fn activation_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
     if missing_endpoint(error.as_ref()) {
-        "This session’s app is still open, but it is no longer responding to Playbit. \
-         Quit that app, then start the session again. Your saved data is retained."
+        "This session’s app is open but isn’t responding to Playbit. Quit the app, then start the \
+         session again. Your saved data is still available."
             .into()
     } else {
         format!("Couldn’t contact this session’s existing app: {error}")
@@ -1594,7 +1618,7 @@ mod tests {
                         .wait()
                         .unwrap_err()
                         .to_string()
-                        .contains("inspect it before another launch")
+                        .contains("Check it before starting another instance")
                 );
             }
             server.join().unwrap();
@@ -1606,8 +1630,8 @@ mod tests {
     fn missing_owner_endpoint_explains_recovery_without_claiming_missing_app_data() {
         for kind in [std::io::ErrorKind::NotFound, std::io::ErrorKind::ConnectionRefused] {
             let message = activation_error(std::io::Error::from(kind).into());
-            assert!(message.contains("Quit that app"));
-            assert!(message.contains("saved data is retained"));
+            assert!(message.contains("Quit the app"));
+            assert!(message.contains("saved data is still available"));
         }
         let message =
             activation_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());

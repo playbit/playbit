@@ -24,7 +24,7 @@ struct RecoverySetup {
     mutating func prepared(_ value: String?) {
         guard phase == .preparing else { return }
         guard let value, !value.isEmpty, value.utf8.prefix(1025).count <= 1024 else {
-            preparationFailed("The runtime did not return a valid account key. Try again.")
+            preparationFailed("Playbit couldn’t read the account key. Try again.")
             return
         }
         secret = value

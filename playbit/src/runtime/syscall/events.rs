@@ -27,6 +27,7 @@ pub(crate) fn menu_contains(items: &[MenuEntry], id: u32) -> bool {
         MenuEntry::Separator => false,
     })
 }
+#[allow(deprecated, reason = "The host keeps serving released canvas input.")]
 fn contains(view: &ViewNode, event: &Event) -> bool {
     match view {
         ViewNode::Theme { child, .. } | ViewNode::Scroll { child, .. } => contains(child, event),
@@ -88,6 +89,7 @@ fn canvas_dimensions(view: &ViewNode, id: u32) -> Option<(u32, u32)> {
 /// The original named-canvas record selects the released canvas payloads.
 /// Convert at admission so the current SDK and host input collectors share one path.
 #[cfg(any(all(feature = "native-runtime", feature = "local-store"), feature = "app-host", test))]
+#[allow(deprecated, reason = "The host keeps serving released canvas input.")]
 pub(crate) fn route_input(view: &ViewNode, mut event: Event) -> HostResult<Option<Event>> {
     let canvas = view.legacy_canvas();
     if canvas != 0 && abi_input::Input::family(event.kind) != 0 {
@@ -154,6 +156,7 @@ pub(crate) fn route_input(view: &ViewNode, mut event: Event) -> HostResult<Optio
 
 /// Host-originated UI input must address an enabled control in the current
 /// semantic scene. System events use their dedicated host lifecycle methods.
+#[allow(deprecated, reason = "The host keeps serving released canvas input.")]
 pub fn validate_input(view: &crate::runtime::ViewNode, event: &Event) -> HostResult<()> {
     if event.data.len() > abi::MAX_EVENT_BYTES
         || (event.kind == EventKind::Submit

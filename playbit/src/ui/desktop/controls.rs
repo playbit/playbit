@@ -23,6 +23,40 @@ pub(crate) use virtual_list::virtual_rows;
 
 pub const MAX_CONTROLS: usize = 256;
 pub const MAX_LABEL_BYTES: usize = 1024 * 1024;
+pub(crate) const ID_FONT: &str = "JetBrains Mono NL";
+
+/// A single wrapping label with an optional identifier at the end.
+#[derive(gpui::IntoElement)]
+pub(crate) struct IdLabel {
+    pub text: SharedString,
+    pub id_start: Option<usize>,
+}
+
+impl gpui::RenderOnce for IdLabel {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        let Some(start) = self.id_start else { return self.text.into_any_element() };
+        let runs = Self::runs(&window.text_style(), self.text.len(), Some(start));
+        gpui::StyledText::new(self.text).with_runs(runs).into_any_element()
+    }
+}
+
+impl IdLabel {
+    pub(crate) fn runs(
+        style: &gpui::TextStyle,
+        len: usize,
+        start: Option<usize>,
+    ) -> Vec<gpui::TextRun> {
+        let Some(start) = start else { return vec![style.to_run(len)] };
+        let mut id = style.to_run(len - start);
+        id.font.family = ID_FONT.into();
+        if start == 0 {
+            return vec![id];
+        }
+        id.color = style.color.opacity(0.62);
+        vec![style.to_run(start), id]
+    }
+}
+
 const STANDARD_HEIGHT: f32 = 24.;
 pub(super) const UPDATE_GREEN: u32 = 0x15bd55;
 pub type Activate = Rc<dyn Fn(u32, &mut gpui::App)>;
@@ -82,6 +116,12 @@ pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(match path {
+            "breadcrumb-overflow" => {
+                Some(Cow::Borrowed(include_bytes!("../../../assets/breadcrumb-overflow.svg")))
+            }
+            "playbit-mark" => Some(Cow::Borrowed(include_bytes!(
+                "../../../platform/macos/icon.icon/Assets/playbit.svg"
+            ))),
             "sign-in-back" => {
                 Some(Cow::Borrowed(include_bytes!("../../../assets/sign-in-back.svg")))
             }
@@ -128,6 +168,8 @@ impl AssetSource for Assets {
             }
             "app-default" => Some(Cow::Borrowed(include_bytes!("../../../assets/app-default.svg"))),
             "upgrade" => Some(Cow::Borrowed(include_bytes!("../../../assets/upgrade.svg"))),
+            "give" => Some(Cow::Borrowed(include_bytes!("../../../assets/give.svg"))),
+            "cross" => Some(Cow::Borrowed(include_bytes!("../../../assets/cross.svg"))),
 
             "session-log-clear" => {
                 Some(Cow::Borrowed(include_bytes!("../../../assets/session-log-clear.svg")))
@@ -198,6 +240,19 @@ impl AssetSource for Assets {
             "menu-finder" => Some(Cow::Borrowed(include_bytes!("../../../assets/menu-finder.svg"))),
             "menu-open" => Some(Cow::Borrowed(include_bytes!("../../../assets/menu-open.svg"))),
             "entry-child" => Some(Cow::Borrowed(include_bytes!("../../../assets/entry-child.svg"))),
+            "docdb-links" => Some(Cow::Borrowed(include_bytes!("../../../assets/docdb-links.svg"))),
+            "docdb-root" => Some(Cow::Borrowed(include_bytes!("../../../assets/docdb-root.svg"))),
+            "move-up" => Some(Cow::Borrowed(include_bytes!("../../../assets/move-up.svg"))),
+            "move-down" => Some(Cow::Borrowed(include_bytes!("../../../assets/move-down.svg"))),
+            "column-filter" => {
+                Some(Cow::Borrowed(include_bytes!("../../../assets/column-filter.svg")))
+            }
+            "history-back" => {
+                Some(Cow::Borrowed(include_bytes!("../../../assets/history-back.svg")))
+            }
+            "history-forward" => {
+                Some(Cow::Borrowed(include_bytes!("../../../assets/history-forward.svg")))
+            }
             "draft-changes" => {
                 Some(Cow::Borrowed(include_bytes!("../../../assets/draft-changes.svg")))
             }
@@ -250,6 +305,8 @@ impl AssetSource for Assets {
             "app-placeholder".into(),
             "app-default".into(),
             "upgrade".into(),
+            "give".into(),
+            "cross".into(),
             "session-log-clear".into(),
             "session-start".into(),
             "session-share".into(),
@@ -272,6 +329,13 @@ impl AssetSource for Assets {
             "menu-finder".into(),
             "menu-open".into(),
             "entry-child".into(),
+            "docdb-links".into(),
+            "docdb-root".into(),
+            "move-up".into(),
+            "move-down".into(),
+            "column-filter".into(),
+            "history-back".into(),
+            "history-forward".into(),
             "draft-changes".into(),
             "menu-duplicate".into(),
             "menu-exit-right".into(),
@@ -297,6 +361,8 @@ pub enum Kind {
     Checkbox(CheckState),
     Button(ButtonStyle),
     Link(&'static str),
+    NavigationLink,
+    TableHeader,
     Popup,
 }
 
@@ -308,6 +374,13 @@ pub enum SessionStyle {
     Template,
     AppTile { bundled_icon: Option<&'static str> },
     Share,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateBannerButton {
+    Open,
+    Dismiss,
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +461,8 @@ pub struct Control {
     button_size: Option<(f32, f32)>,
     switch: bool,
     session_style: Option<SessionStyle>,
+    #[cfg(feature = "desktop")]
+    update_banner_button: Option<(UpdateBannerButton, bool)>,
     toolbar_icon: Option<&'static str>,
     native_tooltip_visible: bool,
     inspector_icon: Option<&'static str>,
@@ -407,7 +482,7 @@ pub struct Control {
     name_loading_since: Option<std::time::Instant>,
     navigation: Option<bool>,
     navigation_selection_active: bool,
-    table_cells: Option<TableCells>,
+    table_cells: Option<super::table::Cells>,
     copy_value: Option<CopyValue>,
     kind: Kind,
     popup_items: Vec<MenuEntry>,
@@ -420,6 +495,7 @@ pub struct Control {
     bounds: Option<Bounds<Pixels>>,
     label: SharedString,
     accessibility_label: Option<SharedString>,
+    label_id_start: Option<usize>,
     disabled: bool,
     theme: Theme,
     focus: FocusHandle,
@@ -440,16 +516,25 @@ struct CopyValue {
     value: SharedString,
     copied: bool,
 }
-struct TableCells {
-    values: [SharedString; 2],
-    binary_value: bool,
-}
 struct PopupContext {
     icon: Option<&'static str>,
     detail: SharedString,
     abbreviate: bool,
 }
 impl Control {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_update_banner_button(
+        &mut self,
+        button: UpdateBannerButton,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_banner_button != Some((button, dark)) {
+            self.update_banner_button = Some((button, dark));
+            cx.notify();
+        }
+    }
+
     /// Inspector popups retain the ordinary menu activation and accessible identity.
     pub fn set_popup_context(
         &mut self,
@@ -527,7 +612,7 @@ impl Control {
                 || cells.values[1].as_ref() != value
                 || cells.binary_value != binary_value
         }) {
-            self.table_cells = Some(TableCells {
+            self.table_cells = Some(super::table::Cells {
                 values: [key.to_owned().into(), value.to_owned().into()],
                 binary_value,
             });
@@ -578,6 +663,8 @@ impl Control {
             button_size: None,
             switch: false,
             session_style: None,
+            #[cfg(feature = "desktop")]
+            update_banner_button: None,
             toolbar_icon: None,
             native_tooltip_visible: false,
             inspector_icon: None,
@@ -610,6 +697,7 @@ impl Control {
             bounds: None,
             label: label.to_owned().into(),
             accessibility_label: None,
+            label_id_start: None,
             disabled,
             theme: theme.clone(),
             focus: cx.focus_handle().tab_stop(!disabled),
@@ -649,8 +737,8 @@ impl Control {
         if self.session_style != Some(style) {
             self.session_style = Some(style);
             self.button_size = match style {
-                SessionStyle::Template => Some((200., 146.)),
-                SessionStyle::AppTile { .. } => Some((96., 80.)),
+                SessionStyle::Template => Some((184., 44.)),
+                SessionStyle::AppTile { .. } => Some((124., 100.)),
                 _ => None,
             };
             cx.notify();
@@ -677,6 +765,13 @@ impl Control {
     pub fn accessibility_label(mut self, label: String) -> Self {
         self.accessibility_label = Some(label.into());
         self
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_label_id_start(&mut self, value: Option<usize>, cx: &mut Context<Self>) {
+        if self.label_id_start != value {
+            self.label_id_start = value;
+            cx.notify();
+        }
     }
     pub fn set_context_menu(&mut self, menu: ContextMenu) {
         self.context_menu = Some(menu);
@@ -857,6 +952,14 @@ impl Control {
         cx.notify();
         true
     }
+    /// Refresh an existing control’s colors while retaining its presentation state.
+    pub(crate) fn set_theme(&mut self, theme: &Theme, cx: &mut Context<Self>) {
+        if &self.theme != theme {
+            self.theme = theme.clone();
+            cx.notify();
+        }
+    }
+
     /// Apply a received presentation before the next frame starts.
     pub fn set(&mut self, properties: Properties<'_>, cx: &mut Context<Self>) {
         let Properties { kind, label, disabled, theme } = properties;
@@ -874,6 +977,7 @@ impl Control {
         }
         if self.label.as_ref() != label {
             self.label = label.to_owned().into();
+            self.label_id_start = None;
         }
         if self.disabled != disabled {
             self.focus = self.focus.clone().tab_stop(!disabled);
@@ -899,6 +1003,12 @@ impl Control {
         self.press.cancel();
         self.cancel_delayed_rename();
         self.focus_intent = FocusIntent::None;
+    }
+    /// Drop pointer feedback and geometry when retaining a control offscreen.
+    pub(crate) fn unmount(&mut self, window: &Window) {
+        self.bounds = None;
+        self.press.cancel();
+        self.clear_native_tooltip(window);
     }
     pub(crate) fn clear_native_tooltip(&mut self, window: &Window) {
         if std::mem::take(&mut self.native_tooltip_visible) {
@@ -1125,7 +1235,7 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         let position = gpui::point(px(12.), px(12.));
         visual.simulate_mouse_down(position, gpui::MouseButton::Left, Default::default());
-        assert_eq!((selected.get(), opened.get()), (1, 0), "selection happens before release");
+        assert_eq!((selected.get(), opened.get()), (0, 0));
         visual.simulate_mouse_up(position, gpui::MouseButton::Left, Default::default());
         assert_eq!((selected.get(), opened.get()), (1, 0));
         visual.simulate_event(gpui::MouseDownEvent {

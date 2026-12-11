@@ -34,11 +34,10 @@ pub fn playbit_app() -> playbit_api::App {
 fn describe_read(error: Error) -> String {
     match error {
         Error::AccessDenied => {
-            "Couldn't read your list: This list can't be read right now. Check access and synchronization, \
-             then reopen it if needed."
+            "Couldn’t read your list. Check access and sync status, then reopen the list if needed."
                 .into()
         }
-        _ => format!("Couldn't read your list: {error:?}"),
+        _ => format!("Couldn’t read your list: {error:?}"),
     }
 }
 
@@ -63,7 +62,7 @@ impl App {
             for event in field.events() {
                 if let TextEvent::Submitted(text) = event {
                     // Leave room for the task link and DocDB transaction metadata.
-                    if text.len() > playbit_api::abi::bloblog::MAX_BLOB_BYTES - 1024 {
+                    if text.len() > 31 * 1024 {
                         self.edit_error = Some("A task can contain up to 31 KiB of text.".into());
                         continue;
                     }
@@ -107,7 +106,7 @@ impl App {
                     })
                     .err();
                 if self.edit_error.is_none() {
-                    context.log("Task completion changed locally.");
+                    context.log("Task completion updated on this device.");
                 }
             }
         }
@@ -118,9 +117,9 @@ impl App {
             view.text(TextStyle::Body, &format!("Offline copy unavailable: {error}"));
         }
         if let Some(error) = &self.edit_error {
-            view.text(TextStyle::Body, &format!("Couldn't update the app: {error}"));
+            view.text(TextStyle::Body, &format!("Couldn’t update the app: {error}"));
         } else if let Some(error) = self.list.append_error().filter(|e| *e != Error::Unavailable) {
-            view.text(TextStyle::Body, &format!("Couldn't update the app: {error:?}"));
+            view.text(TextStyle::Body, &format!("Couldn’t update the app: {error:?}"));
         }
         if let Some(error) = self.list.read_error().filter(|e| *e != Error::Unavailable) {
             view.text(TextStyle::Body, &describe_read(error));
@@ -131,7 +130,7 @@ impl App {
 
 fn turn(app: &mut App, context: &mut Context<'_>, view: &mut ViewEncoder<'_>) {
     if context.raw_events().any(|event| event.kind == EventKind::Started) {
-        context.log("Opening the local list snapshot and shared log.");
+        context.log("Opening the saved list and its shared log…");
     }
     let editable = app.list.can_edit();
     let read = app.list.read_error();
@@ -169,7 +168,7 @@ fn turn(app: &mut App, context: &mut Context<'_>, view: &mut ViewEncoder<'_>) {
             "Local snapshot",
             snapshot.as_deref(),
             app.list.snapshot_error(),
-            "Retrying local snapshot save.",
+            "Trying to save the local snapshot again…",
         ),
         ("Local edit", edit.as_deref(), app.edit_error.as_deref(), "Local edit succeeded."),
     ] {

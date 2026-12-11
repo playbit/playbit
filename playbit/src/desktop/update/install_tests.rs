@@ -54,6 +54,7 @@ fn install_and_reopen_preserves_the_requesting_gui_profile_and_mode() {
             key == CREDENTIALS_ENV && value == file.as_deref().map(Path::as_os_str)
         }));
         assert!(cutover(&installation, &mut state).unwrap().is_none());
+        assert_launch_settings_removed(&command);
         let mut args = command.get_args();
         assert_eq!(args.next().unwrap(), "-n");
         assert_eq!(args.next().unwrap(), "--env");
@@ -78,11 +79,20 @@ fn install_and_reopen_preserves_the_requesting_gui_profile_and_mode() {
     }
 }
 
+/// The reopened version must not sign in or set up again from the
+/// launch sign-in settings of the client that requested the update.
+fn assert_launch_settings_removed(command: &Command) {
+    for name in crate::ui::desktop::sign_in::automation::ENVIRONMENT {
+        assert!(command.get_envs().any(|(key, value)| key == name && value.is_none()), "{name}");
+    }
+}
+
 #[test]
 fn released_empty_reopen_flag_keeps_its_launch_services_behavior() {
     let app = Path::new("/Applications/Playbit.app");
     let command = reopen_command(app, None).unwrap();
     assert!(command.get_args().eq([app.as_os_str()]));
+    assert_launch_settings_removed(&command);
     assert!(reopen(app, b"{}").is_err());
 }
 
@@ -196,7 +206,7 @@ fn installed_update_reports_the_failed_wrapper_or_reopen_operation() {
     assert!(!installation.state.join("reopen").exists());
     fs::remove_file(installation.state.join("journal.json")).unwrap();
     assert_eq!(reserve_reopen(&installation, &request, || Ok(())).unwrap(), Handoff::Accepted);
-    assert!(finish(&installation).unwrap_err().to_string().starts_with("Playbit could not reopen"));
+    assert!(finish(&installation).unwrap_err().to_string().starts_with("Playbit couldn’t reopen"));
 
     // A wrapper subprocess can fail after the update has installed, even
     // when no GUI requested a reopen.

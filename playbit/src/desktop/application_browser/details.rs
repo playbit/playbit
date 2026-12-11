@@ -142,7 +142,7 @@ impl PageError {
         // ListAppBuilds checks visibility on every AP page. The engine forwards this
         // rejection verbatim when the publication is deleted or no longer visible.
         if error.is::<ipc::RejectedReply>() && message == "app is unavailable" {
-            Self::RecheckVisibility(message)
+            Self::RecheckVisibility("App unavailable".into())
         } else {
             Self::Retry(message)
         }
@@ -497,7 +497,10 @@ fn read_history_page(
     let response = ipc::call_stream_archive(&mut socket, &request);
     read.lock().expect("release history socket mutex is not poisoned").socket = None;
     let Reply::Developer(DeveloperReply::AppBuilds(page)) = response?.into_owned()? else {
-        return Err("Unexpected app release history reply".into());
+        return Err(
+            "Playbit received an unexpected response while loading the app’s release history."
+                .into(),
+        );
     };
     Ok(page)
 }
@@ -609,6 +612,7 @@ mod tests {
                 name: "Sketch".into(),
             }]);
             host.sessions.push(SessionRow {
+                app: app.clone(),
                 id: crate::identifier::encode(&[9; 32]),
                 reference: String::new(),
                 resolved_build_id: build.clone(),
@@ -693,7 +697,7 @@ mod tests {
         details.select(publisher, Some((&identity, &build)));
         details.active = Some(read.clone());
         let first =
-            History::from_builds(&build, (0..32).map(|i| row(i, i as u64, "First page")).collect());
+            History::from_builds(&build, (0..32).map(|i| row(i, i as u64, "First Page")).collect());
         details.finish(&read, Ok((first, Some(row(31, 31, "").build_id))));
         assert!(details.needs_history_page());
         assert_eq!(details.history.as_ref().expect("page received").notes.len(), MAX_NOTES);

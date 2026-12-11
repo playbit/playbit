@@ -39,10 +39,16 @@ app="target/$pb_build_profile/Playbit.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp "target/$pb_build_profile/libplaybit_runtime.dylib" "$app/Contents/Frameworks/"
+# A positive release sequence identifies a distributed build. Only its main
+# launcher checks the installation before loading the runtime.
+set --
+if [ "$pb_release_sequence" != 0 ]; then
+    set -- -DPLAYBIT_DISTRIBUTION -fobjc-arc playbit/platform/macos/install-location.m -framework AppKit
+fi
 xcrun clang -std=c17 -Oz -Wall -Wextra -Werror -fno-unwind-tables -fno-asynchronous-unwind-tables \
     -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
     '-DPLAYBIT_RUNTIME_PATH="@executable_path/../Frameworks/libplaybit_runtime.dylib"' \
-    playbit/platform/macos/launcher.c -o "$app/Contents/MacOS/Playbit"
+    playbit/platform/macos/launcher.c "$@" -o "$app/Contents/MacOS/Playbit"
 xcrun clang -std=c17 -Oz -Wall -Wextra -Werror -fno-unwind-tables -fno-asynchronous-unwind-tables \
     -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
     playbit/platform/macos/launcher.c -o "$app/Contents/Resources/guest-launcher"
@@ -99,17 +105,20 @@ if [ -z "${PB_PROVISIONING_PROFILE:-}" ]; then
     pb_engine_entitlements=$pb_entitlements
 fi
 pb_engine="$app/Contents/Helpers/playbit-engine.app"
+sign_with_timestamp() {
+    python3 playbit/platform/macos/codesign_timestamp.py "$pb_sign_identity" "$@"
+}
 if [ "$pb_sign_identity" = - ]; then
     codesign --force --sign - "$pb_engine"
 else
-    codesign --force --sign "$pb_sign_identity" --timestamp --options runtime \
+    sign_with_timestamp --options runtime \
         --entitlements "$pb_engine_entitlements" "$pb_engine"
 fi
 for executable in pb playbit-mcp; do
     if [ "$pb_sign_identity" = - ]; then
         codesign --force --sign - "$app/Contents/MacOS/$executable"
     else
-        codesign --force --sign "$pb_sign_identity" --timestamp --options runtime \
+        sign_with_timestamp --options runtime \
             --entitlements "$pb_entitlements" "$app/Contents/MacOS/$executable"
     fi
 done
@@ -144,7 +153,7 @@ install_channel_examples() {
 }
 install_channel_examples little-list PlaybitLittleListTemplateSHA256 guests/little-list/icon.png
 (
-    pb_apps_commit=fbf5fabbc96f1d28a243be21495b8147cc023730
+    pb_apps_commit=6940a3e2b1c7c54a7ebfd675758c006289004478
     pb_apps_cache="$PWD/target/$pb_build_profile/example-apps.git"
     git init --quiet --bare "$pb_apps_cache"
     if ! git --git-dir="$pb_apps_cache" cat-file -e "$pb_apps_commit^{commit}" 2>/dev/null; then
@@ -163,13 +172,13 @@ if [ "$pb_sign_identity" = - ]; then
     codesign --force --sign - "$app/Contents/Frameworks/libplaybit_runtime.dylib"
     codesign --force --sign - "$app/Contents/Resources/guest-launcher"
 else
-    codesign --force --sign "$pb_sign_identity" --timestamp "$app/Contents/Frameworks/libplaybit_runtime.dylib"
-    codesign --force --sign "$pb_sign_identity" --timestamp --options runtime "$app/Contents/Resources/guest-launcher"
+    sign_with_timestamp "$app/Contents/Frameworks/libplaybit_runtime.dylib"
+    sign_with_timestamp --options runtime "$app/Contents/Resources/guest-launcher"
 fi
 if [ "$pb_sign_identity" = - ]; then
     codesign --force --sign - --entitlements "target/$pb_build_profile/provider-signing/provider-host.plist" "$app"
 else
-    codesign --force --sign "$pb_sign_identity" --timestamp --options runtime \
+    sign_with_timestamp --options runtime \
         --entitlements "target/$pb_build_profile/provider-signing/provider-host.plist" "$app"
 fi
 codesign --verify --deep --strict "$app"

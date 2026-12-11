@@ -72,6 +72,7 @@ pub unsafe extern "C" fn pb_engine_app_detach(engine: *mut Engine, generation: u
 /// # Safety
 /// Live engine and stable event/payload obey playbit/native.h.
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-shared-runtime")), unsafe(no_mangle))]
+#[allow(deprecated, reason = "The host keeps serving released canvas input.")]
 pub unsafe extern "C" fn pb_engine_app_input(
     engine: *mut Engine,
     event: *const abi::Event,

@@ -166,7 +166,7 @@ impl Worker {
                     if obsolete
                         || (automatic_generation.is_some()
                             && result.as_ref().err().is_some_and(|error| {
-                                error == "Work Offline is enabled. Turn it off to connect."
+                                error == "Work Offline is on. Turn it off to connect."
                             }))
                     {
                         continue;
@@ -274,13 +274,13 @@ impl Worker {
             _ => return Err("This operation does not use the account worker"),
         };
         if length + std::mem::size_of::<Work>() > 1024 {
-            return Err("Account request is too long; this action did not start");
+            return Err("The account request is too long. The action didn’t start.");
         }
         self.send
             .as_ref()
             .ok_or("Recovery worker stopped")?
             .try_send(Work { queued, automatic_generation })
-            .map_err(|_| "Account operation is busy; this action did not start")
+            .map_err(|_| "Another account request is in progress. This action didn’t start.")
     }
 }
 
@@ -386,9 +386,8 @@ mod tests {
                 assert!(matches!(read_request(&mut automatic), Request::RecoveryStatus));
                 started.send(()).unwrap();
                 released.recv_timeout(Duration::from_secs(2)).unwrap();
-                let refusal = Reply::Error {
-                    error: "Work Offline is enabled. Turn it off to connect.".into(),
-                };
+                let refusal =
+                    Reply::Error { error: "Work Offline is on. Turn it off to connect.".into() };
                 write_reply(&mut automatic, &refusal);
                 let (mut explicit, _) = listener.accept().unwrap();
                 assert!(matches!(read_request(&mut explicit), Request::RecoveryStatus));
@@ -412,10 +411,7 @@ mod tests {
             let response = receive.recv_blocking().unwrap();
             assert_eq!(response.sign_in, Some(ticket));
             assert!(response.recovery_action == Some(Action::Status));
-            assert_eq!(
-                response.result.unwrap_err(),
-                "Work Offline is enabled. Turn it off to connect."
-            );
+            assert_eq!(response.result.unwrap_err(), "Work Offline is on. Turn it off to connect.");
             assert!(receive.try_recv().is_err());
             drop(worker);
             server.join().unwrap();

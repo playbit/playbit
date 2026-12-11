@@ -28,7 +28,9 @@ export function disjoint(regions: readonly Region[]): void {
     }
 }
 export function record(memory: WebAssembly.Memory, pointer: number, layout: RecordLayout, input = false): Region {
-    const capacity = view(memory, admit(memory, pointer, 1, 4, layout.alignment, 1)).getUint32(0, true);
+    const width = layout.fields[0]![1];
+    const header = view(memory, admit(memory, pointer, 1, width, layout.alignment, 1));
+    const capacity = width === 8 ? Number(header.getBigUint64(0, true)) : header.getUint32(0, true);
     if (capacity > 4096) throw new AbiError(-9);
     if (capacity < layout.minimum) throw new AbiError(input ? -3 : -11);
     if (layout.fields.some(([offset, width]) => offset < capacity && offset + width > capacity && (input || offset !== layout.optionalOutputField))) throw new AbiError(-3);
@@ -69,24 +71,33 @@ export class Input {
     private length = 8;
     private readonly memory: WebAssembly.Memory;
     private readonly outputs: readonly Region[];
-    constructor(memory: WebAssembly.Memory, outputs: readonly Region[] = []) { this.memory = memory; this.outputs = outputs; }
+    private readonly limit: number;
+    constructor(memory: WebAssembly.Memory, outputs: readonly Region[] = [], limit = 1048576) {
+        this.memory = memory; this.outputs = outputs; this.limit = limit;
+    }
     private append(data: Uint8Array<ArrayBuffer>, alignment: number) {
         const offset = Math.ceil(this.length / alignment) * alignment;
-        if (offset + data.length > 1048576) throw new AbiError(-9);
+        if (offset + data.length > this.limit) throw new AbiError(-9);
         const part = { offset: data.length ? offset : 0, bytes: data };
         this.length = offset + data.length; this.parts.push(part); return part;
     }
     private source(region: Region) { for (const output of this.outputs) disjoint([region, output]); }
     private copy(pointer: number, count: number, stride: number, alignment: number, limit: number) {
         const region = admit(this.memory, pointer, count, stride, alignment, limit); this.source(region);
-        return this.append(bytes(this.memory, region).slice(), alignment);
+        if (region.length > this.limit - this.length) throw new AbiError(-9);
+        return this.append(bytes(this.memory, region), alignment);
     }
     private records(pointer: number, count: number, stride: number, layout: RecordLayout, limit: number) {
         const region = recordArray(this.memory, pointer, count, stride, layout, true, limit); this.source(region);
+        if (count * layout.size > this.limit - this.length) throw new AbiError(-9);
         const normalized = new Uint8Array(count * layout.size), data = new DataView(normalized.buffer);
         for (let i = 0; i < count; i++) {
             normalized.set(bytes(this.memory, record(this.memory, pointer + i * stride, layout, true)).subarray(0, layout.size), i * layout.size);
-            data.setUint32(i * layout.size, layout.size, true); data.setUint32(i * layout.size + 4, 0, true);
+            if (layout.fields[0]![1] === 8) {
+                data.setBigUint64(i * layout.size, BigInt(layout.size), true); data.setBigUint64(i * layout.size + 8, 0n, true);
+            } else {
+                data.setUint32(i * layout.size, layout.size, true); data.setUint32(i * layout.size + 4, 0, true);
+            }
         }
         return this.append(normalized, layout.alignment);
     }
@@ -116,16 +127,14 @@ export class Input {
     blobs(pointer: number, count: number, stride: number): number {
         count >>>= 0;
         if (!count) throw new AbiError(-3);
-        const records = this.records(pointer, count, stride, ABI.bloblogBlob, 128), data = new DataView(records.bytes.buffer);
-        let total = 4;
+        const records = this.records(pointer, count, stride, ABI.bloblogBlob, 0xffff), data = new DataView(records.bytes.buffer);
         for (let index = 0; index < count; index++) {
-            const length = data.getUint32(index * 16 + 12, true);
-            total += 59 + length;
-            if (length > 32768 || total > 65536) throw new AbiError(-9);
-        }
-        for (let index = 0; index < count; index++) {
-            const payload = this.copy(data.getUint32(index * 16 + 8, true), data.getUint32(index * 16 + 12, true), 1, 1, 32768);
-            data.setUint32(index * 16 + 8, payload.offset, true);
+            const offset = index * ABI.bloblogBlob.size;
+            const length = data.getBigUint64(offset + ABI.bloblogBlob.offsets.length, true);
+            if (length > 0xffffffffn) throw new AbiError(-9);
+            const pointer = offset + ABI.bloblogBlob.offsets.data;
+            const payload = this.copy(data.getUint32(pointer, true), Number(length), 1, 1, 0xffffffff);
+            data.setUint32(pointer, payload.offset, true);
         }
         return records.offset;
     }

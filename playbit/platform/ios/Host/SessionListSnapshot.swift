@@ -21,7 +21,7 @@ struct SessionListSnapshot {
 
     enum Failure: LocalizedError {
         case invalid
-        var errorDescription: String? { "The saved session list is invalid or too large. Previous sessions are retained." }
+        var errorDescription: String? { "Playbit couldn’t display the saved session list. It’s invalid or too large. Your previous sessions are still available." }
     }
 
     init(_ value: [String: Any]) throws {

@@ -75,18 +75,25 @@ pub fn extent<T: Record>(size: u32) -> u32 {
 
 /// Admit only the size header before inspecting the claimed allocation.
 /// # Safety
-/// The aligned pointer lends four readable bytes and, after structural admission,
+/// The aligned pointer lends a readable size field and, after structural admission,
 /// its entire declared allocation. Native allocation validity belongs to the caller.
 pub unsafe fn native_region<T: Record>(
     pointer: *const T,
     output: bool,
 ) -> Result<Range<usize>, Error> {
     let start = pointer as usize;
-    if start == 0 || !start.is_multiple_of(align_of::<T>()) || start.checked_add(4).is_none() {
+    let width = T::FIELDS[0].width as usize;
+    if start == 0 || !start.is_multiple_of(align_of::<T>()) || start.checked_add(width).is_none() {
         return Err(Error::InvalidArgument);
     }
-    // SAFETY: only the caller's four-byte header is read before allocation admission.
-    let size = unsafe { pointer.cast::<u32>().read() };
+    // SAFETY: the caller lends the aligned size field declared by this record.
+    let size = unsafe {
+        if width == 8 {
+            u32::try_from(pointer.cast::<u64>().read()).map_err(|_| Error::LimitExceeded)?
+        } else {
+            pointer.cast::<u32>().read()
+        }
+    };
     admit::<T>(size, output)?;
     Ok(start..start.checked_add(size as usize).ok_or(Error::InvalidArgument)?)
 }
@@ -138,7 +145,11 @@ pub unsafe fn clear_native<T: Record>(pointer: *mut T) -> Result<(), Error> {
     }
     // SAFETY: all output records include the size/written prefix.
     unsafe {
-        pointer.cast::<u32>().add(1).write(0);
+        if T::FIELDS[1].width == 8 {
+            pointer.cast::<u64>().add(1).write(0);
+        } else {
+            pointer.cast::<u32>().add(1).write(0);
+        }
     }
     Ok(())
 }
@@ -165,13 +176,20 @@ pub unsafe fn write_native<T: Record>(pointer: *mut T, value: T) -> Result<(), E
     }
     // SAFETY: the prefix fits, and publication occurs only after all data fields.
     unsafe {
-        pointer.cast::<u32>().add(1).write(extent::<T>(capacity));
+        if T::FIELDS[1].width == 8 {
+            pointer.cast::<u64>().add(1).write(u64::from(extent::<T>(capacity)));
+        } else {
+            pointer.cast::<u32>().add(1).write(extent::<T>(capacity));
+        }
     }
     Ok(())
 }
 
 macro_rules! record {
     ($ty:ty, $minimum:expr, {$($name:ident: $kind:ty),* $(,)?} $(, optional_output: $optional:ident)?) => {
+        $crate::abi::record::record!($ty, $minimum, u32, {$($name: $kind),*} $(, optional_output: $optional)?);
+    };
+    ($ty:ty, $minimum:expr, $header:ty, {$($name:ident: $kind:ty),* $(,)?} $(, optional_output: $optional:ident)?) => {
         const _: fn(&$ty) = |record| {
             $(let _: &$kind = &record.$name;)*
         };
@@ -179,8 +197,8 @@ macro_rules! record {
             const MIN_SIZE: u32 = $minimum;
             $(const OPTIONAL_OUTPUT_FIELD: Option<u32> = Some(core::mem::offset_of!($ty, $optional) as u32);)?
             const FIELDS: &'static [$crate::abi::record::Field] = &[
-                $crate::abi::record::Field { name: "size", kind: "u32", offset: 0, width: 4 },
-                $crate::abi::record::Field { name: "written", kind: "u32", offset: 4, width: 4 },
+                $crate::abi::record::Field { name: "size", kind: stringify!($header), offset: 0, width: core::mem::size_of::<$header>() as u32 },
+                $crate::abi::record::Field { name: "written", kind: stringify!($header), offset: core::mem::size_of::<$header>() as u32, width: core::mem::size_of::<$header>() as u32 },
                 $($crate::abi::record::Field {
                     name: stringify!($name), kind: stringify!($kind),
                     offset: core::mem::offset_of!($ty, $name) as u32,
@@ -195,7 +213,7 @@ macro_rules! record {
             const FIELDS: &'static [$crate::abi::record::Field] =
                 <$ty as $crate::abi::record::Record>::FIELDS;
             fn initialize(&mut self) {
-                self.size = core::mem::size_of::<Self>() as u32;
+                self.size = core::mem::size_of::<Self>() as $header;
                 self.written = 0;
             }
         }

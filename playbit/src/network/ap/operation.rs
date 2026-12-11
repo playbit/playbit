@@ -571,6 +571,8 @@ pub enum ServiceRequest {
         volume_id: String,
         log_id: crate::store::EntryId,
         cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary: bool,
     },
     /// An authenticated, invitation-holding runtime offers private peer replication.
     PeerListen {
@@ -953,7 +955,7 @@ impl ServiceRequest {
     fn validate_app(&self) -> Result<(), &'static str> {
         let app = match self {
             Self::GetBuildIdentity { build_id, .. } => {
-                return validate_id32(build_id, "invalid build identity");
+                return validate_id32(build_id, "Invalid build identity");
             }
             Self::GetApp { app, .. }
             | Self::GetAppDisplay { app, .. }
@@ -968,7 +970,7 @@ impl ServiceRequest {
         if let Self::GetAppDisplay { build_id, .. } = self
             && !crate::identifier::valid(build_id, 32)
         {
-            return Err("invalid display build ID");
+            return Err("Invalid display build ID");
         }
         if matches!(
             self,
@@ -997,7 +999,7 @@ impl ServiceRequest {
         if let Self::ListApps { after: Some(after), .. } = self
             && !crate::package::valid_app_id(after)
         {
-            return Err("invalid app cursor");
+            return Err("Invalid app cursor");
         }
         Ok(())
     }

@@ -1,6 +1,11 @@
 //! The app's inspector and publication history share the upper columns with session navigation.
-use super::{details::LocalAction, inspector::initial, scrolling::vertical_viewport, *};
+use super::{
+    details::LocalAction, inspector::initial, scrolling::vertical_viewport, view::inspector_column,
+    *,
+};
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::zoom::{factor, length as ui};
+use playbit_api::ui::ThemeColor;
 
 const ARTWORK_POINTS: f32 = 64.;
 
@@ -95,10 +100,9 @@ impl Shell {
                     .flex()
                     .gap(ui(16.))
                     .child(
-                        self.application_text(label, label, cx)
-                            .w(ui(51.))
-                            .flex_none()
-                            .text_color(rgba(0x00000080)),
+                        self.application_text(label, label, cx).w(ui(51.)).flex_none().text_color(
+                            theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000080)),
+                        ),
                     )
                     .child(value.flex_1().min_w_0()),
             );
@@ -122,15 +126,11 @@ impl Shell {
             );
             body = body.child(div().flex().child(button));
         }
-        div()
-            .flex_1()
-            .min_w(ui(260.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0xececec))
-            .child(heading)
-            .child(vertical_viewport(body, &mut self.applications.inspector_scrolling, cx))
+        inspector_column().child(heading).child(vertical_viewport(
+            body,
+            &mut self.applications.inspector_scrolling,
+            cx,
+        ))
     }
 
     pub(super) fn app_release_notes(
@@ -163,7 +163,7 @@ impl Shell {
                 Some(format!("Release notes unavailable. {error}"))
             }
         } else if let Some(error) = &details.watch_error {
-            Some(format!("Live release note updates unavailable. {error}"))
+            Some(format!("Live updates to release notes are unavailable. {error}"))
         } else if details.needs_history_page() {
             Some("Loading release notes…".to_owned())
         } else if details.history.as_ref().is_some_and(|history| history.notes.is_empty()) {
@@ -208,7 +208,7 @@ impl Shell {
         if let Some(status) = status {
             notes = notes.child(
                 self.application_text("application-history-status", status, cx)
-                    .text_color(rgba(0x00000080)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000080))),
             );
         }
         if self.applications.details.history_error.is_some()
@@ -228,7 +228,7 @@ impl Shell {
             None => gpui::svg()
                 .path("app-default")
                 .size(ui(ARTWORK_POINTS))
-                .text_color(rgba(0x00000080))
+                .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000080)))
                 .into_any_element(),
         };
         let body =
@@ -249,7 +249,7 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(0xf6f6f6))
+            .bg(theme_color_or(ThemeColor::PanelBackground, gpui::rgb(0xf6f6f6)))
             .border_t_1()
             .border_color(theme::column_divider_color())
             .child(vertical_viewport(body, &mut self.applications.notes_scrolling, cx))
@@ -262,9 +262,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<controls::Control> {
         let (label, target) = if next {
-            ("Next page", (note.page + 1).min(note.page_count() - 1))
+            ("Next Page", (note.page + 1).min(note.page_count() - 1))
         } else {
-            ("Previous page", note.page.saturating_sub(1))
+            ("Previous Page", note.page.saturating_sub(1))
         };
         let key = format!("application-note-{}-{label}", note.build_id);
         self.applications.controls.insert(key.clone());

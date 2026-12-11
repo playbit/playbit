@@ -30,6 +30,7 @@ fn selected_invitation_index<T>(
 /// A session summary used by the sidebar and recent-app view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionRow {
+    pub(super) app: crate::package::AppIdentity,
     pub(super) reference: String,
     pub(super) id: String,
     pub(super) resolved_build_id: String,
@@ -120,7 +121,7 @@ impl WorkerResponse {
                 R::Volume(volume) if volume.name.len() <= VOLUME_NAME_BYTES_MAX => {
                     Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string())))
                 }
-                R::Volume(_) => Err("Volume name exceeds its 256-byte limit".into()),
+                R::Volume(_) => Err("The volume name exceeds 256 bytes.".into()),
                 R::Diagnostic(reply)
                     if matches!(
                         reply.as_ref(),
@@ -136,7 +137,7 @@ impl WorkerResponse {
                         crate::engine::reply::ArchivedDiagnosticReply::VolumeDuplicated { .. }
                     ) =>
                 {
-                    Err("Volume name exceeds its 256-byte limit".into())
+                    Err("The volume name exceeds 256 bytes.".into())
                 }
                 R::Status(status) => Self::from_status_archive(status).map_err(|e| e.to_string()),
                 R::SessionPrepared(_)
@@ -176,7 +177,7 @@ impl WorkerResponse {
                         }
                     };
                     if !valid {
-                        return Err("Directory page exceeds its metadata credit".into());
+                        return Err("This directory page contains more metadata than Playbit can display.".into());
                     }
                     Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string())))
                 }
@@ -185,7 +186,7 @@ impl WorkerResponse {
                         || details.permissions.grants.len() > crate::store::catalog::record::MAX_ITEMS
                         || details.permissions.grants.iter().any(|grant| grant.permissions.len() > PERMISSION_KINDS_MAX)
                     {
-                        return Err("Volume details exceed their policy metadata credit".into());
+                        return Err("The permissions information for this volume is too large to display.".into());
                     }
                     Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string())))
                 }
@@ -199,7 +200,7 @@ impl WorkerResponse {
                     Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string())))
                 }
                 R::EntryRevisions { .. } => {
-                    Err("History page exceeds its 64-revision limit".into())
+                    Err("This history page has more than 64 revisions.".into())
                 }
                 R::Diagnostic(reply)
                     if matches!(
@@ -214,7 +215,7 @@ impl WorkerResponse {
                 {
                     Ok(Self::from_reply(archive.into_owned().map_err(|e| e.to_string())))
                 }
-                R::Entries { .. } => Err("Entry page exceeds its 64-entry limit".into()),
+                R::Entries { .. } => Err("This page has more than 64 entries.".into()),
                 // These replies acknowledge an action. Their operation match
                 // was checked by call_archive; none of their data is retained.
                 _ => Ok(Self::new(Ok(()))),
@@ -253,7 +254,7 @@ impl WorkerResponse {
             || status.imported_apps.len() > 256
             || status.session_references.len() > 256
         {
-            return Err("Session list exceeds its 256-session display limit".into());
+            return Err("Playbit can display up to 256 sessions.".into());
         }
         if status.session_activity.len() > 256
             || status.session_activity.iter().any(|(id, row)| {
@@ -283,7 +284,7 @@ impl WorkerResponse {
                 > crate::engine::reply::ApConnectionStatus::HOSTNAME_BYTES_MAX
             || status.ap_connection.hostname.as_str().contains('\0')
         {
-            return Err("Invalid AP hostname in engine status".into());
+            return Err("The engine returned an invalid sync server hostname.".into());
         }
         if status.volume_invitations.len() > status.volumes.len()
             || status.volume_invitation_owners.len() > status.volumes.len()
@@ -292,7 +293,7 @@ impl WorkerResponse {
                 .iter()
                 .any(|(_, name)| name.len() > crate::session_channel::DISPLAY_NAME_BYTES)
         {
-            return Err("Invalid volume invitation metadata in engine status.".into());
+            return Err("The engine returned invalid information about a volume invitation.".into());
         }
         let mut response = Self::new(Ok(()));
         if status.startup.len() > crate::engine::session_instance::MAX_STARTUP_PROGRESS {
@@ -355,6 +356,7 @@ impl WorkerResponse {
                 .iter()
                 .map(|session| {
                     Ok(SessionRow {
+                        app: deserialize::<_, Error>(&session.app)?,
                         reference: status
                             .session_references
                             .get(session.id.as_str())
@@ -389,7 +391,7 @@ impl WorkerResponse {
         match reply {
             Reply::Volume(volume) => response.volume_created = Some(volume),
             Reply::VolumeTrashed { .. } => {
-                response.volume_feedback = Some(("Volume moved to trash", "volume-trash"));
+                response.volume_feedback = Some(("Volume moved to Trash", "volume-trash"));
             }
             Reply::Diagnostic(crate::engine::reply::DiagnosticReply::VolumeRestored { .. }) => {
                 response.volume_feedback = Some(("Volume restored", "menu-check"));
@@ -471,7 +473,7 @@ impl WorkerResponse {
             .as_ref()
             .is_some_and(|volume| volume.name.len() > VOLUME_NAME_BYTES_MAX)
         {
-            return Self::new(Err("Volume name exceeds its 256-byte limit".into()));
+            return Self::new(Err("The volume name exceeds 256 bytes.".into()));
         }
         match response.browser_reply.as_ref() {
             Some(Reply::DirectoryEntries { listing, .. }) => {
@@ -486,7 +488,10 @@ impl WorkerResponse {
                             .iter()
                             .any(|entry| entry.name.len() > namespace::MAX_COMPONENT_BYTES))
                 {
-                    return Self::new(Err("Directory page exceeds its metadata credit".into()));
+                    return Self::new(Err(
+                        "This directory page contains more metadata than Playbit can display."
+                            .into(),
+                    ));
                 }
             }
             Some(Reply::VolumeDetails { details })
@@ -500,7 +505,9 @@ impl WorkerResponse {
                         .any(|grant| grant.permissions.len() > PERMISSION_KINDS_MAX)
                     || details.permissions.validate().is_err() =>
             {
-                return Self::new(Err("Volume details exceed their policy metadata credit".into()));
+                return Self::new(Err(
+                    "The permissions information for this volume is too large to display.".into(),
+                ));
             }
             _ => {}
         }
@@ -516,7 +523,7 @@ impl WorkerResponse {
                     || crate::store::parse_session_code(code).is_err()
             })
         {
-            self.result = Err("Invalid or oversized session catalog in engine status".into());
+            self.result = Err("The engine returned an invalid or oversized session list.".into());
             return;
         }
         if status.ap_connection.hostname.is_empty()
@@ -524,7 +531,7 @@ impl WorkerResponse {
                 > crate::engine::reply::ApConnectionStatus::HOSTNAME_BYTES_MAX
             || status.ap_connection.hostname.contains('\0')
         {
-            self.result = Err("Invalid AP hostname in engine status".into());
+            self.result = Err("The engine returned an invalid sync server hostname.".into());
             return;
         }
         if status.volume_invitations.len() > status.volumes.len()
@@ -534,7 +541,8 @@ impl WorkerResponse {
                 .values()
                 .any(|name| name.len() > crate::session_channel::DISPLAY_NAME_BYTES)
         {
-            self.result = Err("Invalid volume invitation metadata in engine status.".into());
+            self.result =
+                Err("The engine returned invalid information about a volume invitation.".into());
             return;
         }
         self.startup = Some(status.startup);
@@ -574,6 +582,7 @@ impl WorkerResponse {
                 .sessions
                 .into_iter()
                 .map(|session| SessionRow {
+                    app: session.app,
                     reference: status
                         .session_references
                         .get(&session.id)
@@ -841,7 +850,7 @@ mod tests {
             let archived = WorkerResponse::from_archive(Ok(archive));
             let owned = WorkerResponse::from_reply(Ok(reply));
             for response in [archived, owned] {
-                assert!(response.result.unwrap_err().contains("256-byte"));
+                assert!(response.result.unwrap_err().contains("256 bytes"));
                 assert!(response.volume_created.is_none());
                 assert!(response.browser_reply.is_none());
             }
@@ -882,6 +891,7 @@ mod tests {
             creator: Id::from_bytes([3; 16]),
             update_authority: UpdateAuthority::Creator,
         };
+        let app = session.app.clone();
         status.sessions = vec![session.clone()];
         status.session_references.insert(session.id.clone(), reference.code());
         status.app_names.insert(session.id.clone(), "Notes λ".into());
@@ -947,6 +957,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![SessionRow {
+                app,
                 reference: reference.code(),
                 id: reference.internal_id().into(),
                 resolved_build_id: crate::identifier::encode(&[0xcd; 32]),
@@ -1042,7 +1053,7 @@ mod tests {
             257
         ];
         let response = WorkerResponse::from_archive(Ok(status_archive(status)));
-        assert!(response.result.unwrap_err().contains("256-session"));
+        assert!(response.result.unwrap_err().contains("256 sessions"));
         assert!(response.session_rows.is_none());
         assert!(response.status_account_profile.is_none());
     }
@@ -1057,7 +1068,7 @@ mod tests {
             };
             status.ap_connection.hostname = hostname;
             let response = WorkerResponse::from_archive(Ok(status_archive(status)));
-            assert!(response.result.unwrap_err().contains("Invalid AP hostname"));
+            assert!(response.result.unwrap_err().contains("invalid sync server hostname"));
             assert!(response.status_ap_connection.is_none());
         }
     }

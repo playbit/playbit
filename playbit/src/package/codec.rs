@@ -451,11 +451,29 @@ fn display_manifest(bytes: &[u8]) -> Result<DisplayManifest> {
     Ok(value)
 }
 pub(super) fn validate_required_features(features: &[String]) -> Result<()> {
-    if features.len() > MAX_REQUIRED_HOST_FEATURES
-        || features.iter().any(|name| !playbit_api::abi::syscall::valid_capability_name(name))
-        || features.windows(2).any(|pair| pair[0] >= pair[1])
+    if features.len() > MAX_REQUIRED_HOST_FEATURES {
+        return Err(format!(
+            "required host features exceed {MAX_REQUIRED_HOST_FEATURES} names ({} given)",
+            features.len()
+        )
+        .into());
+    }
+    if let Some(name) =
+        features.iter().find(|name| !playbit_api::abi::syscall::valid_capability_name(name))
     {
-        return Err("required host features must be bounded, sorted and distinct".into());
+        return Err(format!(
+            "invalid required host feature {name:?}: use 1 to {} bytes of lowercase ASCII \
+             letters, digits, dots, underscores or hyphens",
+            playbit_api::abi::syscall::MAX_STARTUP_ARGUMENT_NAME_BYTES
+        )
+        .into());
+    }
+    if let Some(pair) = features.windows(2).find(|pair| pair[0] >= pair[1]) {
+        return Err(format!(
+            "required host features must be sorted and distinct: {:?} cannot follow {:?}",
+            pair[1], pair[0]
+        )
+        .into());
     }
     Ok(())
 }
@@ -771,6 +789,11 @@ fn source_index(sources: &BTreeMap<String, Source>) -> Result<Index> {
         let length = source.length()?;
         if !valid_path(path) || length > payload_limit(path) as u64 {
             return Err("invalid bundle file".into());
+        }
+        if let Some(schema) = super::docdb_schema_path(path)
+            && length > super::DOCDB_SCHEMA_MAX_BYTES as u64
+        {
+            return Err(format!("DocDB schema exceeds 1 MiB: {schema}").into());
         }
         offset = align(offset)?;
         entries.push(Entry { path: path.clone(), offset, length });

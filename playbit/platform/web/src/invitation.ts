@@ -115,9 +115,18 @@ export async function deriveSessionKeys(seed: Uint8Array<ArrayBuffer>): Promise<
 function keysAre(value: unknown, sorted: string): boolean {
     return value !== null && typeof value === 'object' && Object.keys(value).sort().join() === sorted;
 }
+function validAppId(value: unknown): boolean {
+    if (typeof value !== 'string' || value.length > 64) return false;
+    const symbolic = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
+    const dot = value.indexOf('.');
+    if (dot >= 0 && !symbolic.test(value.slice(dot + 1))) return false;
+    const base = dot < 0 ? value : value.slice(0, dot);
+    return symbolic.test(base) || validId(base, 16);
+}
+
 export function validAppIdentity(app: InvitationSession["app"] | undefined): boolean {
     return Boolean(app && keysAre(app, 'app_id,publisher') && validId(app.publisher, 16) && app.publisher !== '1'.repeat(16)
-        && typeof app.app_id === 'string' && app.app_id.length <= 64 && /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/.test(app.app_id));
+        && validAppId(app.app_id));
 }
 export function validVolumeCapability(capability: VolumeCapability): boolean {
     const { volume, credentials } = capability;
@@ -156,7 +165,7 @@ export async function verifyScopeBinding(invitation: Invitation): Promise<void> 
     if (!invitation.shared) return;
     const { session } = invitation;
     const addresses = await scopeAddresses({ app: session.app, session: session.id });
-    if (session.root_volume !== addresses.world || session.shared_volume !== addresses.shared) throw new Error("The Shared invitation does not match its app and session");
+    if (session.root_volume !== addresses.world || session.shared_volume !== addresses.shared) throw new Error("The Shared invitation doesn’t match its app and session.");
 }
 
 // A link's keys with no envelope yet; `invitation` is filled by openEnvelope or retainedInvitation.

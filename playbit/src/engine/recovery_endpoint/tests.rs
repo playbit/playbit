@@ -202,7 +202,7 @@ fn recovery_rejects_non_engine_peer_without_removing_its_endpoint() {
     let mut endpoint = Endpoint::reserve(&profile).unwrap();
     endpoint.listen().unwrap();
     let error = retire_if_stale(&profile, ReleaseChannel::Testing).unwrap_err();
-    assert!(error.to_string().contains("not a separate Playbit engine"), "{error}");
+    assert!(error.to_string().contains("isn’t a separate Playbit engine"), "{error}");
     assert!(UnixStream::connect(&endpoint.path).is_ok());
     let lock = endpoint.path.with_extension("lock");
     drop(endpoint);

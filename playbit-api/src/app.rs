@@ -416,6 +416,7 @@ mod tests {
         }
     }
 
+    #[allow(deprecated, reason = "Tests cover released canvas input.")]
     fn snapshot_host() -> ViewHost {
         use crate::abi::syscall::{EventKind, FrameInput, KeyInput, PointerInput};
         let pointer = PointerInput { x: 10, y: 20, phase: 1, buttons: 1 };
@@ -674,6 +675,7 @@ mod tests {
         view.context_menu_end();
     }
 
+    #[allow(deprecated, reason = "Tests cover released canvas input.")]
     fn assert_canvas_snapshot(view: &mut ViewEncoder) {
         use crate::abi::syscall::{FrameInput, KeyInput, PointerInput};
         use crate::ui::CanvasEvent;

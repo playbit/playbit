@@ -22,7 +22,7 @@ function page() {
         textElement: (_tag, text) => ({ ...element(), textContent: text }),
         action: (text, onclick) => ({ ...element(), textContent: text, onclick }),
         beginWebReset: client => client.resetWebAccount(), webTab: 'tab', SIGN_IN_HANDOFF: 'handoff', sessionStorage: { setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
-        apClient: { close: () => request.reject(new Error("AP tab closed")), resetWebAccount: () => new Promise((resolve, reject) => { request = { resolve, reject }; }),
+        apClient: { close: () => request.reject(new Error("The tab connected to the sync service closed.")), resetWebAccount: () => new Promise((resolve, reject) => { request = { resolve, reject }; }),
             requestCode: () => new Promise((resolve, reject) => { request = { resolve, reject }; }),
             finishCode: () => new Promise((resolve, reject) => { request = { resolve, reject }; }) },
         afterAuthentication: () => new Promise(resolve => { authentication = resolve; }),
@@ -45,12 +45,12 @@ test("reconnect keeps the profile and expired saved credentials require explicit
     ui.context.apClient.status = async () => ({ account });
     ui.context.window.confirm = () => { confirmations++; return false; };
     await ui.context.useWeb();
-    assert.equal(ui.onboarding.children[0].textContent, "Try again");
+    assert.equal(ui.onboarding.children[0].textContent, "Try Again");
     failure.code = 'authentication-required';
     await ui.onboarding.children[0].onclick();
     assert.equal(attempts, 2);
     const clear = ui.onboarding.children.at(-1);
-    assert.equal(clear.textContent, "Clear local account data and sign in");
+    assert.equal(clear.textContent, "Clear Local Account Data and Sign In");
     await clear.onclick();
     assert.equal(confirmations, 1);
     assert.equal(ui.request(), undefined);
@@ -63,7 +63,7 @@ test("reconnect keeps the profile and expired saved credentials require explicit
 test("sending a code immediately clears the prior error and retains invitation through retry", async () => {
     const ui = page(); ui.context.emailForm();
     const form = ui.onboarding.children[0], button = form.children.find(child => child.type === "submit");
-    const privacy = form.children.flatMap(child => child.children).find(child => child.textContent === "Privacy policy");
+    const privacy = form.children.flatMap(child => child.children).find(child => child.textContent === "Privacy Policy");
     assert.equal(privacy.href, "https://playbit.app/help/privacy");
     form.children[0].children[0].value = "bob@example.test";
     const failed = form.onsubmit(event);
@@ -120,7 +120,7 @@ test("an incompatible recovery database after agreement acceptance offers local 
     assert.equal(await ui.context.afterAuthentication(), false);
     await ui.onboarding.children.at(-1).onclick();
     assert.deepEqual(removed, ["invited"]);
-    assert.equal(ui.onboarding.children.at(-1).textContent, "Clear local account data and sign in");
+    assert.equal(ui.onboarding.children.at(-1).textContent, "Clear Local Account Data and Sign In");
     assert.match(ui.onboarding.children[0].textContent, /edits saved only in this browser will be lost/);
     assert.equal(ui.error.textContent, "");
 });
@@ -130,9 +130,9 @@ test("a blocked cleanup reports clearing, not sending, as what failed", async ()
     const form = ui.onboarding.children[0], button = form.children.find(child => child.type === "submit");
     form.children[0].children[0].value = "bob@example.test";
     const pending = form.onsubmit(event);
-    ui.request().reject(new Error("Close other Playbit tabs, then try clearing web browser data again")); await pending;
-    assert.equal(ui.status(), "Sign-in could not start. Try again");
-    assert.equal(ui.error.textContent, "Close other Playbit tabs, then try clearing web browser data again");
+    ui.request().reject(new Error("Close the other Playbit tabs, then try clearing Playbit’s data from this browser again.")); await pending;
+    assert.equal(ui.status(), "Playbit couldn’t start sign-in. Try again.");
+    assert.equal(ui.error.textContent, "Close the other Playbit tabs, then try clearing Playbit’s data from this browser again.");
     assert.equal(button.disabled, false);
     assert.equal(ui.stored.has("handoff"), false, "a genuine reset failure discards sign-in secrets");
 });

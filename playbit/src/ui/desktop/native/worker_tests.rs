@@ -232,6 +232,143 @@ fn service_guest_owner_delivers_completions_and_drains_without_an_engine_scene_e
     engine.join().unwrap();
 }
 
+/// The button fixture, requiring a host feature no Playbit provides.
+#[cfg(feature = "process")]
+fn refused_package() -> crate::package::Package {
+    use crate::package::codec::{self, Source};
+    let original = crate::engine::tests::button_package();
+    let mut sources = BTreeMap::new();
+    for entry in &original.index().entries {
+        let bytes = original.read(&entry.path, 0, entry.length as usize).unwrap();
+        sources.insert(entry.path.clone(), Source::Bytes(bytes));
+    }
+    let manifest = serde_json::json!({
+        "app_id": original.app_id(), "name": original.name(),
+        "required_host_features": ["future.operation"],
+    });
+    sources.insert(codec::MANIFEST.into(), Source::Bytes(serde_json::to_vec(&manifest).unwrap()));
+    let mut bytes = Vec::new();
+    codec::write(&sources, &mut bytes).unwrap();
+    crate::package::Package::from_bytes(&bytes).unwrap()
+}
+
+#[test]
+#[cfg(feature = "process")]
+fn admitted_app_that_cannot_open_reports_why_and_quits_through_its_controls() {
+    // Launch a package this runtime refuses through the real guest worker and
+    // engine admission. The owner must fail visibly, then keep serving its log
+    // and Quit, and refuse to wait for or show an interface it cannot have.
+    use crate::engine::{Engine, Request, admission::AdmissionQueue, ipc, reply::Reply};
+    use crate::ui::app_control;
+    use std::os::unix::net::UnixStream;
+
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().to_owned();
+    let owner_profile = profile.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let engine_stop = stop.clone();
+    let (prepared, ready) = mpsc::sync_channel(1);
+    let engine = std::thread::spawn(move || {
+        let mut engine = Engine::open(&owner_profile).unwrap();
+        let root =
+            crate::engine::tests::kv_volume(&engine.services.store, "Unopened fixture", false);
+        let session = engine.create_session(refused_package(), root.id).unwrap();
+        let listener = UnixListener::bind(owner_profile.join(crate::paths::ENGINE_SOCKET)).unwrap();
+        let mut queue = AdmissionQueue::new(listener, &engine).unwrap();
+        prepared.send(session.id).unwrap();
+        while !engine_stop.load(Ordering::Acquire) {
+            // A bounded test observation deadline permits the fixture to retire.
+            queue.run_until(&mut engine, Some(Instant::now() + Duration::from_millis(50))).unwrap();
+        }
+    });
+    let session = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let Reply::InstanceStatus { incarnation, .. } =
+        ipc::call_archive(&profile, &Request::InstanceInspect { request: None })
+            .unwrap()
+            .into_owned()
+            .unwrap()
+    else {
+        panic!()
+    };
+    let Reply::Instance(instance) = ipc::call_archive(
+        &profile,
+        &Request::InstanceReserve {
+            restore_host_mounts: false,
+            request: Id::generate().unwrap(),
+            incarnation,
+            session,
+            extra_volumes: Box::default(),
+            host_mounts: Box::default(),
+        },
+    )
+    .unwrap()
+    .into_owned()
+    .unwrap() else {
+        panic!()
+    };
+    let id = instance.id;
+    let mut worker = Worker::start_guest(
+        profile.clone(),
+        PathBuf::from("/nonexistent"),
+        None,
+        None,
+        move || Ok(Some(instance)),
+    )
+    .unwrap();
+    let output = worker.output();
+    let completion = worker.completion();
+    let Output::Failed(failure) = receive(&output) else { panic!("the app cannot open") };
+    assert!(
+        failure.details.starts_with(crate::runtime::UNSUPPORTED_HOST_FEATURE),
+        "{}",
+        failure.details
+    );
+    // The tool that launched the instance addresses the owner the engine
+    // admitted: the first claim of a reserved instance is generation 1.
+    let call_as = |generation, operation| {
+        let request = app_control::Request { instance: id, generation, operation };
+        let mut stream =
+            UnixStream::connect(app_control::socket_path(&profile, id).unwrap()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let bytes = ipc::codec::encode(&request, app_control::REQUEST_LIMIT).unwrap();
+        ipc::codec::write(&mut stream, &bytes).unwrap();
+        let bytes = ipc::codec::read(&mut stream, app_control::REPLY_LIMIT).unwrap();
+        rkyv::api::low::from_bytes::<app_control::Reply, rkyv::rancor::Error>(&bytes).unwrap()
+    };
+    let call = |operation| call_as(1, operation);
+    let app_control::Reply::Logs(batch) = call(app_control::Operation::Logs { after: None }) else {
+        panic!("the unopened owner serves its log")
+    };
+    assert_eq!(batch.lines.len(), 1);
+    assert_eq!(batch.lines[0].message, failure.details);
+    assert_eq!(batch.lines[0].severity, app_control::LogSeverity::Error);
+    // Reopening the session reaches this owner. It must answer at once, for
+    // its own generation and for the one a corrected build would be given.
+    let build = crate::identifier::encode(&[0xcd; 32]);
+    for (generation, operation) in [
+        (1, app_control::Operation::WaitForBuild { build: build.clone() }),
+        (2, app_control::Operation::WaitForBuild { build }),
+        (1, app_control::Operation::Show { presentation: 0 }),
+    ] {
+        let app_control::Reply::Error { error: message } = call_as(generation, operation) else {
+            panic!("an unopened owner has no interface to wait for or show")
+        };
+        assert!(message.starts_with("This app instance could not open."), "{message}");
+        assert!(message.ends_with(&failure.details), "{message}");
+    }
+    assert!(matches!(
+        call(app_control::Operation::Quit),
+        app_control::Reply::Accepted { generation: 1, .. }
+    ));
+    assert!(matches!(receive(&output), Output::QuitRequested));
+    assert!(completion.is_empty(), "the owner holds its controls until the app quits");
+    worker.request_stop();
+    completion.recv_blocking().unwrap().unwrap();
+    worker.shutdown();
+    stop.store(true, Ordering::Release);
+    engine.join().unwrap();
+}
+
 #[cfg(feature = "process")]
 fn opened_guest(generation: u64, replaces: Option<u64>) -> Output {
     let (handle, _inputs) = Handle::fixture(generation);
@@ -377,6 +514,10 @@ fn missing_engine_endpoint_preserves_the_classified_event_stream_end() {
 #[test]
 #[cfg(feature = "process")]
 fn private_worker_reclassifies_a_stale_syscall_and_retires_after_lease_loss() {
+    // Drive a private run's recovery owner against real engine admission:
+    // a stale syscall adopts the newly selected build with the run's data, a
+    // selected build this runtime refuses ends recovery with the owner that
+    // tools address, and the lease's end retires the run.
     use crate::engine::{
         Engine, Request, admission::AdmissionQueue, incognito::Selection, ipc, reply::Reply,
         service_events::StopReason, session_instance::Context,
@@ -396,10 +537,14 @@ fn private_worker_reclassifies_a_stale_syscall_and_retires_after_lease_loss() {
     let initial = sign(crate::engine::tests::button_package());
     let replacement = sign(crate::engine::tests::counted_button_package(false));
     let selected = replacement.id().unwrap();
+    let refused = sign(refused_package());
+    let refused_build = refused.id().unwrap();
     let bundle = directory.path().join("original.pbapp");
     let updated = directory.path().join("changed.pbapp");
+    let unsupported = directory.path().join("refused.pbapp");
     std::fs::write(&bundle, initial.to_bytes().unwrap()).unwrap();
     std::fs::write(&updated, replacement.to_bytes().unwrap()).unwrap();
+    std::fs::write(&unsupported, refused.to_bytes().unwrap()).unwrap();
     let volume = store.create_volume("Personal", false).unwrap().id;
     let owner = Access::owner(store.account().id);
     let entry = store.create_database(&owner, volume, "notes", EntryKind::KvDb {}).unwrap().id;
@@ -470,6 +615,7 @@ fn private_worker_reclassifies_a_stale_syscall_and_retires_after_lease_loss() {
         let mut recovery = GuestRecovery {
             profile: &profile,
             private_path: Some(&path),
+            unopened: None,
             engine: std::path::Path::new("/nonexistent"),
             child: None,
             wake: &wake,
@@ -490,6 +636,23 @@ fn private_worker_reclassifies_a_stale_syscall_and_retires_after_lease_loss() {
         );
         assert!(matches!(output.try_recv(), Ok(Output::Recovering { .. })));
         drop(guest);
+        // A selected build this runtime refuses is admitted without opening.
+        assert!(matches!(
+            call(Request::UpdateIncognito { instance: id, bundle: unsupported }),
+            Reply::Developer(_)
+        ));
+        // The stale-syscall ordering reports ContextUnavailable. Recovery must
+        // end with the refusal, where retrying from the superseded context
+        // would be refused by the engine without end.
+        let failure = recovery.reconstruct(&fresh, "stale syscall".into(), 2, stale).err().unwrap();
+        assert!(
+            failure.details.starts_with(crate::runtime::UNSUPPORTED_HOST_FEATURE),
+            "{}",
+            failure.details
+        );
+        let unopened = recovery.unopened.clone().unwrap();
+        assert!(unopened.0 > fresh.context.owner_generation);
+        assert_eq!(unopened.1, refused_build);
         drop(lease);
         while !matches!(call(Request::IncognitoInstance { instance: id }), Reply::IncognitoEnded) {
             std::thread::yield_now();
@@ -533,6 +696,7 @@ fn quit_after_guest_reconstruction_checks_the_new_event_stream() {
         let quit = AtomicBool::new(false);
         let mut recovery = GuestRecovery {
             private_path: None,
+            unopened: None,
             profile: directory.path(),
             engine: std::path::Path::new("/nonexistent"),
             child: None,
@@ -763,7 +927,7 @@ fn established_engine_disconnect_closes_the_guest_and_revocation_retires_its_con
             let diagnostics = std::fs::read_to_string(log).unwrap();
             assert!(
                 diagnostics.contains(&format!(
-                    "local engine connection closed for instance {instance_id}"
+                    "The connection to the local engine closed for instance {instance_id}"
                 )),
                 "{scenario:?}: {diagnostics}"
             );
@@ -1208,7 +1372,7 @@ fn connected_owner_preserves_local_input_and_shutdown_when_ap_is_unavailable() {
         match receive(&output) {
             Output::Connection(status) => {
                 if status.message != "Connecting…" {
-                    assert!(status.message.contains("Sync unavailable"));
+                    assert!(status.message.contains("Playbit couldn’t sync"));
                     assert!(status.retry.is_none(), "unenrolled fixture cannot retry sign-in");
                     saw_error = true;
                 }
@@ -1238,7 +1402,7 @@ fn setup_close_and_quit_release_waiting_preparation() {
             Worker::start_with_setup(directory.path().into(), |_, _, ui| {
                 ui.ask(setup::Prompt {
                     id: 100,
-                    title: "Sign in",
+                    title: "Sign In",
                     explanation: "Fixture",
                     field: Some(("", "Email")),
                     action: "Continue",
@@ -1348,6 +1512,7 @@ fn setup_acknowledges_drafts_and_rejects_stale_actions() {
 mod frame_input_tests;
 #[cfg(feature = "process")]
 #[test]
+#[allow(deprecated, reason = "Tests cover released canvas input.")]
 fn tool_pointer_uses_window_layout_and_releases_removed_canvas() {
     use playbit_api::abi::input::Input as RawInput;
     use playbit_api::abi::input::{self, Pointer, Source};
@@ -1484,6 +1649,7 @@ fn tool_pointer_uses_window_layout_and_releases_removed_canvas() {
 
 #[cfg(feature = "process")]
 #[test]
+#[allow(deprecated, reason = "Tests cover released canvas input.")]
 fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
     use super::super::control::Server;
     use crate::{
@@ -1727,6 +1893,29 @@ fn gui_owner_controls_bound_identity_logs_input_and_quit_without_replay() {
         let input = message.input;
         assert_eq!((input.kind as u32, input.target, input.data), (kind, target, expected));
     }
+    // A sequence opens one exchange per step and encodes each key when it is
+    // sent, so the guest sees the planned wait between the two timestamps.
+    let mut sequence = app_control::sequence::Sequence::default();
+    for (origin, pressed) in [(1, true), (3, false)] {
+        let key = app_control::sequence::Input::Key { target: None, key: "space".into(), pressed };
+        sequence.input(origin, key).unwrap();
+        sequence.wait(Duration::from_millis(20)).unwrap();
+    }
+    let before = playbit_trace::clock_ns();
+    sequence.execute("step", |operation| call(&owner, operation), |_, _| Ok(())).unwrap();
+    awakened.recv_timeout(Duration::from_secs(5)).unwrap();
+    let [down, up] = [true, false].map(|pressed| {
+        use playbit_api::abi::input::Input as RawInput;
+        let input = admitted.try_recv().unwrap().input;
+        let (source, RawInput::Keyboard(key)) = RawInput::decode(input.kind, &input.data).unwrap()
+        else {
+            panic!("expected window keyboard input")
+        };
+        assert_eq!((key.key, key.pressed), (playbit_api::abi::input::Key::Space, pressed));
+        source.timestamp_ns
+    });
+    // Both bounds are measured from one reading taken before the sequence began.
+    assert!(down >= before && up >= before + 20_000_000, "the release is encoded after the wait");
     for kind in [EventKind::WindowKeyboard, EventKind::WindowPointer] {
         assert!(
             call(&owner, Operation::Input { kind: kind as u32, target: 7, data: vec![] }).is_err()
@@ -2370,7 +2559,7 @@ fn owner_teardown_drains_data_through_a_late_context_stop_and_uncertain_reply() 
             if uncertain { None } else { Some(StopReason::ContextUnavailable) }
         );
         if uncertain {
-            assert!(inbox.failure().unwrap().contains("Accepted changes may have persisted"));
+            assert!(inbox.failure().unwrap().contains("Earlier changes may have been saved"));
         }
         listener.set_nonblocking(true).unwrap();
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);

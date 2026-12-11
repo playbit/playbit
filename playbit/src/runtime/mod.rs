@@ -94,6 +94,11 @@ impl Frame {
     }
 }
 
+/// Leads the refusal of an app whose `required_host_features` names one this
+/// runtime lacks. The GUI matches it to explain that the app needs a rebuild.
+pub const UNSUPPORTED_HOST_FEATURE: &str =
+    "Playbit on this device does not support the host feature";
+
 #[derive(Debug)]
 pub enum RuntimeError {
     Engine(String),
@@ -101,6 +106,8 @@ pub enum RuntimeError {
     UnsupportedStartFunction,
     Linker(String),
     Instantiation(String),
+    /// The supported set depends on the platform as well as the version.
+    UnsupportedHostFeature(String),
     MissingMemory,
     InvalidMemoryExport,
     MissingMain,
@@ -123,6 +130,9 @@ impl fmt::Display for RuntimeError {
             ),
             Self::Linker(message) => write!(f, "failed to configure host imports: {message}"),
             Self::Instantiation(message) => write!(f, "failed to instantiate guest: {message}"),
+            Self::UnsupportedHostFeature(name) => {
+                write!(f, "{UNSUPPORTED_HOST_FEATURE} `{name}` that the app requires")
+            }
             Self::MissingMemory => write!(f, "guest does not export memory as `{MEMORY_EXPORT}`"),
             Self::InvalidMemoryExport => {
                 write!(f, "guest export `{MEMORY_EXPORT}` is not a WebAssembly memory")

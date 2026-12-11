@@ -1,6 +1,7 @@
 //! Shared macOS account window. The two hosts supply bounded background adapters;
 //! no authentication, storage, or network operation runs in an input callback.
 mod agreement;
+pub mod automation;
 pub mod flow;
 mod progress;
 pub mod validation;
@@ -37,6 +38,7 @@ pub struct SignIn {
     agreement_decline: Entity<controls::Control>,
     agreement: agreement::Agreement,
     account_id: Entity<controls::Control>,
+    automation: automation::Automation,
     dispatch: Dispatch,
     complete: Complete,
     window: Option<WindowHandle<Self>>,
@@ -191,7 +193,7 @@ impl SignIn {
                 editor
             })
         };
-        let email = editor("E-mail address", 254, false, false, Step::Entry, cx);
+        let email = editor("Email address", 254, false, false, Step::Entry, cx);
         let key = editor("Account key", 128, true, false, Step::Entry, cx);
         let code = editor("Six-digit email code", 6, false, true, Step::Code, cx);
         let name = editor("Display name", 256, false, false, Step::Name, cx);
@@ -242,7 +244,7 @@ impl SignIn {
                 if id == 2 { control.circle_icon("sign-in-back") } else { control }
             })
         };
-        let primary = control(1, "Sign up...", ButtonStyle::Primary, cx);
+        let primary = control(1, "Sign Up…", ButtonStyle::Primary, cx);
         let sign_out = control(5, "Sign Out", ButtonStyle::Default, cx);
         let back = control(2, "Back", ButtonStyle::Default, cx);
         let help = control(3, "Help", ButtonStyle::Default, cx);
@@ -259,8 +261,8 @@ impl SignIn {
                 cx,
             )
         });
-        let agreement_save = control(6, "Save as…", ButtonStyle::Default, cx);
-        let agreement_decline = control(7, "Decline & Quit", ButtonStyle::Default, cx);
+        let agreement_save = control(6, "Save As…", ButtonStyle::Default, cx);
+        let agreement_decline = control(7, "Decline and Quit", ButtonStyle::Default, cx);
         let account_id = cx.new(|cx| {
             controls::Control::new(
                 4,
@@ -273,7 +275,7 @@ impl SignIn {
                 Rc::new(|_, _| {}),
                 cx,
             )
-            .accessibility_label("Copy account ID".into())
+            .accessibility_label("Copy Account ID".into())
         });
         Self {
             flow: Flow::new(enrolled),
@@ -295,6 +297,7 @@ impl SignIn {
             agreement_decline,
             agreement: agreement::Agreement::new(cx),
             account_id,
+            automation: automation::Automation::default(),
             dispatch,
             complete,
             window: None,
@@ -375,7 +378,16 @@ impl SignIn {
         cx: &mut Context<Self>,
     ) {
         let enrolled = self.flow.enrolled;
+        let signed_out = matches!(
+            result,
+            Ok(Reply::SignedOut | Reply::Reset | Reply::ReplacementResolved(false))
+        );
         let work = self.flow.receive(ticket, result);
+        if signed_out && self.flow.step == Step::Entry {
+            // Launch settings never apply to an account the person signs in
+            // to after leaving the launch state.
+            self.automation = automation::Automation::default();
+        }
         if enrolled && !self.flow.enrolled && self.flow.step == Step::Entry {
             for field in [&self.key, &self.code] {
                 field.update(cx, |field, cx| field.clear(cx));
@@ -398,6 +410,7 @@ impl SignIn {
         self.saved.update(cx, |editor, cx| editor.acknowledge(None, &self.flow.saved_key, cx));
         self.send(work, cx);
         self.finish(cx);
+        self.automate_step(cx);
     }
     pub fn profile(
         &mut self,
@@ -406,7 +419,46 @@ impl SignIn {
     ) {
         self.flow.profile(profile);
         self.finish(cx);
+        self.automate_step(cx);
         cx.notify();
+    }
+    /// Complete the form from launch settings. The host supplies them once,
+    /// to the form it opens for the profile's state at launch.
+    pub fn automate(&mut self, mut automation: automation::Automation, cx: &mut Context<Self>) {
+        if self.flow.step != Step::Entry || self.flow.enrolled {
+            // Only a signed-out form signs in. A signed-in profile keeps its
+            // account, and a replacement decision belongs to the person.
+            automation.account = None;
+        }
+        self.automation = automation;
+        self.automate_step(cx);
+    }
+    /// Fill and submit the current screen from its launch setting, as a person
+    /// would. Each setting is used once: after a failure the person continues.
+    fn automate_step(&mut self, cx: &mut Context<Self>) {
+        if self.flow.busy() || !self.flow.message().is_empty() {
+            return;
+        }
+        match self.flow.step {
+            Step::Entry if !self.flow.enrolled => {
+                let Some(account) = self.automation.account.take() else { return };
+                self.flow.skip_prefill();
+                self.email.update(cx, |editor, cx| editor.acknowledge(None, &account.email, cx));
+                self.key.update(cx, |editor, cx| {
+                    editor.acknowledge(None, &account.account_key, cx);
+                });
+            }
+            Step::Agreement if self.automation.accept_agreement => {
+                self.automation.accept_agreement = false;
+                self.flow.agreement_read = true;
+            }
+            Step::Name => {
+                let Some(name) = self.automation.display_name.take() else { return };
+                self.name.update(cx, |editor, cx| editor.acknowledge(None, &name, cx));
+            }
+            _ => return,
+        }
+        self.submit(cx);
     }
     fn finish(&mut self, cx: &mut Context<Self>) {
         if self.flow.step != Step::Complete || self.finished {
@@ -470,7 +522,7 @@ impl Render for SignIn {
         let can_sign_up = step == Step::Entry && !self.flow.enrolled;
         self.key.update(cx, |key, _| {
             key.set_placeholder(if can_sign_up {
-                "Account key (leave empty to sign up)"
+                "Account key (leave blank to sign up)"
             } else {
                 "Account key"
             });
@@ -505,12 +557,12 @@ impl Render for SignIn {
             }
         }
         let title = if failure {
-            "An error occurred"
+            "The account request failed."
         } else {
             match step {
                 Step::SaveKey | Step::Name => "Welcome to Playbit",
-                Step::RestoreKey => "Provide account key",
-                Step::Replace => "Replace Existing Data?",
+                Step::RestoreKey => "Enter your account key",
+                Step::Replace => "Replace the existing data?",
                 _ => "Sign in to Playbit",
             }
         };
@@ -521,7 +573,7 @@ impl Render for SignIn {
         } else {
             let key = self.key.read(cx).text().trim();
             match step {
-                Step::Entry if can_sign_up && key.is_empty() => "Sign up...",
+                Step::Entry if can_sign_up && key.is_empty() => "Sign Up…",
                 Step::Entry
                     if !key.is_empty()
                         && crate::store::account_key::parse(key).is_err()
@@ -530,9 +582,9 @@ impl Render for SignIn {
                     validation::account_key_error(key)
                 }
                 Step::Replace => "Replace",
-                Step::Entry | Step::Code => "Sign in",
+                Step::Entry | Step::Code => "Sign In",
                 Step::SaveKey if self.flow.saved_key.is_empty() => "Retry",
-                Step::SaveKey => "I have saved my account key",
+                Step::SaveKey => "I’ve Saved My Account Key",
                 Step::RestoreKey => "Use Account Key",
                 Step::Name => "Done",
                 _ => "Retry",
@@ -605,8 +657,7 @@ impl Render for SignIn {
             form = div().flex().flex_col().flex_shrink_0().gap(sp(24.)).child(
                 self.text(
                     3,
-                    "This computer contains existing data for a different account. \
-                     Continuing with signing in will replace that information.",
+                    "Signing in will replace this Mac’s saved data for the other account.",
                 )
                 .text_size(sp(14.))
                 .line_height(sp(16.))
@@ -627,8 +678,7 @@ impl Render for SignIn {
                 }
                 Step::Name => form.child(self.name.clone()).child(self.text(
                     3,
-                    "Please tell us what we should call you. \
-                     You can change this later in settings.",
+                    "Enter the name you’d like to use. You can change it later from the account menu.",
                 )),
                 _ => form,
             };
@@ -679,7 +729,7 @@ impl Render for SignIn {
                         .child(self.help.clone())
                         .child(div().flex_1().child(self.primary.clone())),
                 )
-                .child(self.text(3, "Your account key is required to access your data."))
+                .child(self.text(3, "Enter your account key to access your data."))
                 .child(div().ml(sp(-8.)).w(sp(224.)).child(self.account_id.clone()));
         } else if !failure
             && !busy
@@ -692,10 +742,10 @@ impl Render for SignIn {
             form = form.child(self.privacy.clone());
         }
         if step == Step::Code && !busy && !failure {
-            form = form.child(self.text(2, "Enter code sent via email")).child(
+            form = form.child(self.text(2, "Enter the code from your email.")).child(
                 div().opacity(0.5).child(self.text(
                     3,
-                    "If you haven’t received a code within 5 minutes, tap ← to try again",
+                    "If you don’t receive a code within 5 minutes, go back and try again.",
                 )),
             );
         }

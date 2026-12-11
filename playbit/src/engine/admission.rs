@@ -298,6 +298,7 @@ enum State {
     },
 }
 struct Pending {
+    attachment: Option<UnixStream>,
     token: usize,
     stream: UnixStream,
     state: State,
@@ -323,6 +324,7 @@ impl Pending {
             token,
             stream,
             accepted,
+            attachment: None,
             #[cfg(all(not(target_os = "ios"), feature = "process"))]
             incognito_observer: None,
             deadline: accepted + READ_TIMEOUT,
@@ -488,7 +490,17 @@ impl Pending {
                 break;
             }
             let length = target.len().min(remaining);
-            match self.stream.read(&mut target[..length]) {
+            let result = if *header_read == 0 {
+                ipc::bloblog::receive(&self.stream, &mut target[..length]).map(
+                    |(count, attachment)| {
+                        self.attachment = attachment;
+                        count
+                    },
+                )
+            } else {
+                self.stream.read(&mut target[..length])
+            };
+            match result {
                 Ok(0) => return Ok(false),
                 Ok(count) => {
                     remaining -= count;
@@ -522,6 +534,11 @@ impl Pending {
             if *header_read == codec::HEADER_LEN && *read == body.len() {
                 let _timing = crate::trace::Span::new("ipc.request_receive");
                 let request = codec::access::<ArchivedRequest>(body)?;
+                if self.attachment.is_some()
+                    && !matches!(request, ArchivedRequest::Syscall { call, .. } if matches!(&call.operation, crate::runtime::host::ArchivedDataOperation::BloblogAppend { blobs, .. } if blobs.is_empty()))
+                {
+                    return Err("unexpected IPC attachment".into());
+                }
                 let owned_bytes = request_memory::required(request)?;
                 let route = archived_route(request)?;
                 let retained = body.capacity().checked_add(owned_bytes);
@@ -537,6 +554,9 @@ impl Pending {
         Ok(true)
     }
     fn reply(&mut self, response: &Reply, credit: usize) -> Result<()> {
+        if !matches!(response, Reply::BloblogPageStream(_)) {
+            self.attachment.take();
+        }
         let timing = crate::trace::Interval::new("ipc.reply");
         let limit = credit.min(MAX_MESSAGE).saturating_sub(codec::PREFIX_LEN);
         let body = codec::encode(response, limit).or_else(|_| {
@@ -574,9 +594,16 @@ impl Pending {
             } else {
                 &body[*written - codec::HEADER_LEN..]
             };
-            match self.stream.write(&bytes[..bytes.len().min(remaining)]) {
+            let part = &bytes[..bytes.len().min(remaining)];
+            let result = if let Some(attachment) = &self.attachment {
+                ipc::bloblog::send(&self.stream, part, attachment)
+            } else {
+                self.stream.write(part)
+            };
+            match result {
                 Ok(0) => return Err("local reply closed before completion".into()),
                 Ok(count) => {
+                    self.attachment.take();
                     *written += count;
                     remaining -= count;
                     *budget -= count;
@@ -936,6 +963,7 @@ impl AdmissionQueue {
                     self.rearm(index)?;
                     continue;
                 }
+                let attachment = ticket.page_stream();
                 let mut response =
                     engine.service_executor.take(ticket).map(Reply::Syscall).unwrap_or_else(
                         |error| Reply::Error {
@@ -947,6 +975,13 @@ impl AdmissionQueue {
                     );
                 if let Reply::Syscall(outcome) = &mut response {
                     engine.fence_service(outcome);
+                }
+                if let (Some(stream), Reply::Syscall(outcome)) = (attachment, &response)
+                    && outcome.status == 0
+                {
+                    self.pending[index].attachment = Some(stream);
+                    let Reply::Syscall(outcome) = response else { unreachable!() };
+                    response = Reply::BloblogPageStream(outcome);
                 }
                 self.pending[index].reply(&response, credit)?;
                 self.rearm(index)?;
@@ -1489,11 +1524,12 @@ impl AdmissionQueue {
             if let Request::Syscall { context, operation, mutation, call } = request {
                 let kind = call.operation.kind() as u32;
                 let volume = crate::store::Id::from_bytes(call.volume);
+                let attachment = self.pending[index].attachment.take();
                 match engine.begin_service(
                     context,
                     operation,
                     mutation,
-                    *call,
+                    super::service_call::executor::Input::new(*call, attachment),
                     &self.pending[index].stream,
                 ) {
                     Ok(ticket) => self.pending[index].state = State::Service { ticket },
@@ -3211,7 +3247,7 @@ mod tests {
             fixture.turn();
         }
         let response: Value = decode_reply(&ipc::read(&mut sync_client).unwrap()).unwrap();
-        assert_eq!(response["error"], "Paused. Resume when you’re ready");
+        assert_eq!(response["error"], "Paused. Resume when you’re ready.");
         assert!(fixture.engine.network_request_ready());
         assert_eq!(owners.apps.logs(instance).unwrap().len(), 2);
         owners.quit(&mut fixture.engine, instance).unwrap();

@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize, de};
 use serde_json::value::RawValue;
 use std::{collections::BTreeMap, fmt, fs, io, io::Read, path::Path};
 
-pub const MAX_BYTES: usize = 1024 * 1024;
-pub const EXTENSION: &str = "pbdoc-schema";
+pub const MAX_BYTES: usize = crate::package::DOCDB_SCHEMA_MAX_BYTES;
+pub const EXTENSION: &str = crate::package::DOCDB_SCHEMA_EXTENSION;
 #[cfg(feature = "desktop")]
 pub(crate) const MAX_NAME_BYTES: usize = 255;
 
@@ -154,7 +154,7 @@ impl FieldKind {
 
 pub fn decode(bytes: &[u8]) -> io::Result<Schema> {
     if bytes.len() > MAX_BYTES {
-        return Err(io::Error::other("Schema exceeds 1 MiB."));
+        return Err(io::Error::other("The schema exceeds the 1 MiB limit."));
     }
     Ok(serde_json::from_slice(bytes)?)
 }
@@ -179,7 +179,7 @@ fn read_json(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES {
-        return Err(io::Error::other("Schema exceeds 1 MiB."));
+        return Err(io::Error::other("The schema exceeds the 1 MiB limit."));
     }
     Ok(bytes)
 }
@@ -191,7 +191,12 @@ pub(crate) fn read_for_inspection(path: &Path) -> io::Result<Schema> {
     }) {
         return Err(io::Error::other("Choose a .json or .pbdoc-schema file."));
     }
-    let schema = decode(&read_json(path)?)?;
+    decode_for_inspection(&read_json(path)?)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn decode_for_inspection(bytes: &[u8]) -> io::Result<Schema> {
+    let schema = decode(bytes)?;
     if schema.iter().any(|declaration| {
         declaration.name.len() > MAX_NAME_BYTES
             || declaration.fields.iter().any(|field| field.key.len() > MAX_NAME_BYTES)

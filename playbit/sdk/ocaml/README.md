@@ -124,7 +124,12 @@ with a list of action IDs and labels. macOS opens the menu by secondary click
 or accessibility activation. Choosing an item delivers `EventKind.click`
 with the action ID as its target. Pixel canvases use tightly packed sRGB RGBA8
 with nearest-neighbor presentation. Packed pixels require `ui.canvas.pixels.v1`
-and allow at most 32 MiB across a scene, within the 64 MiB view limit. Pointer/key/frame/surface decoders validate their exact payloads.
+and allow at most 32 MiB across a scene, within the 64 MiB view limit. Input decoders validate their exact payloads.
+Read keys and pointers as window input: declare `ui.input.v1`, call
+`View.window_input` before the root and decode `EventKind.window_keyboard` and
+`EventKind.window_pointer` events with `Input.window_keyboard` and
+`Input.window_pointer`. The canvas `Input.key` and `Input.pointer` decoders are
+deprecated.
 For a root canvas that redraws to the available surface, use
 `View.viewport_canvas` and declare `ui.canvas.viewport.v1`. This draws a
 transparent canvas in the padded viewport. The macOS host

@@ -91,6 +91,7 @@ fn enums(
     names: &[&str],
     ml: &mut String,
     values: &mut BTreeMap<String, i64>,
+    alerts: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     for item in &file.items {
         if let Item::Enum(e) = item {
@@ -113,6 +114,9 @@ fn enums(
                 if name == "Key" && field == "end" {
                     field.push('_');
                 }
+                if let Some(note) = deprecation(&v.attrs)? {
+                    alerts.insert(format!("{name}.{field}"), note);
+                }
                 if name == "EventKind" && n & (1 << 31) != 0 {
                     // Advisory event kinds exceed a wasm OCaml int's 31-bit range.
                     writeln!(ml, "    let {field} = 0x{n:08x}l")?;
@@ -128,6 +132,22 @@ fn enums(
         }
     }
     Ok(())
+}
+
+/// The note of a Rust `#[deprecated(note = "...")]`, which the OCaml interface repeats.
+fn deprecation(attributes: &[syn::Attribute]) -> Result<Option<String>> {
+    let Some(attribute) = attributes.iter().find(|a| a.path().is_ident("deprecated")) else {
+        return Ok(None);
+    };
+    let mut note = None;
+    attribute.parse_nested_meta(|meta| {
+        if !meta.path.is_ident("note") {
+            return Err(meta.error("unsupported deprecation field"));
+        }
+        note = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+        Ok(())
+    })?;
+    Ok(Some(note.ok_or("deprecation needs a note")?))
 }
 
 fn snake(s: &str) -> String {
@@ -310,10 +330,11 @@ fn run() -> Result<()> {
     let ui = parse("src/ui/mod.rs")?;
     let mut ml = String::from("(* Generated from playbit-api. Do not edit. *)\n");
     let mut values = BTreeMap::new();
-    enums(&syscall, &["Opcode", "Error", "EventKind"], &mut ml, &mut values)?;
-    enums(&input, &["Key", "GamepadButton", "GamepadAxis"], &mut ml, &mut values)?;
-    enums(&env, &["HostLimit", "HostPlatform"], &mut ml, &mut values)?;
-    enums(&ui, &["TextStyle", "ButtonStyle", "ThemeColor"], &mut ml, &mut values)?;
+    let mut alerts = BTreeMap::new();
+    enums(&syscall, &["Opcode", "Error", "EventKind"], &mut ml, &mut values, &mut alerts)?;
+    enums(&input, &["Key", "GamepadButton", "GamepadAxis"], &mut ml, &mut values, &mut alerts)?;
+    enums(&env, &["HostLimit", "HostPlatform"], &mut ml, &mut values, &mut alerts)?;
+    enums(&ui, &["TextStyle", "ButtonStyle", "ThemeColor"], &mut ml, &mut values, &mut alerts)?;
     window_style_flags(&ui, &mut ml, &mut values)?;
     for item in syscall.items.iter().chain(&ui.items) {
         if let Item::Const(c) = item {
@@ -436,16 +457,23 @@ fn run() -> Result<()> {
     fs::write(out.join("playbit_generated.ml"), &ml)?;
     // Classify the generated literals for the explicit interface.
     let mut interface = String::from("(* Generated from playbit-api. *)\n");
+    let mut module = "";
     for line in ml.lines() {
         if let Some(name) = line.strip_prefix("module ").and_then(|s| s.strip_suffix(" = struct")) {
+            module = name;
             writeln!(interface, "module {name} : sig")?
         } else if line == "end" {
+            module = "";
             interface.push_str("end\n")
         } else if let Some(rest) = line.trim().strip_prefix("let ") {
             let (name, value) = rest.split_once(" = ").ok_or("generated declaration")?;
+            let alert = alerts
+                .get(&format!("{module}.{name}"))
+                .map(|note| format!(" [@@ocaml.deprecated {note:?}]"))
+                .unwrap_or_default();
             writeln!(
                 interface,
-                "    val {name} : {}",
+                "    val {name} : {}{alert}",
                 if value.starts_with('"') {
                     "string"
                 } else if value.ends_with('l') {

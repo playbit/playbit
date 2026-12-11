@@ -17,7 +17,7 @@ fn hover_preserves_geometry_and_updates_status_at_every_scale(cx: &mut gpui::Tes
                 (ApConnectionState::Live, "Connected to configured.ap.test"),
                 (ApConnectionState::Connecting, "Connecting to configured.ap.test"),
                 (ApConnectionState::Offline, "Offline — can’t reach configured.ap.test"),
-                (ApConnectionState::OfflineMode, "Offline mode. Turn off Work Offline to connect."),
+                (ApConnectionState::OfflineMode, "Work Offline is on. Turn it off to connect."),
             ] {
                 let mut response = WorkerResponse::new(Ok(()));
                 response.status_ap_connection =

@@ -1,7 +1,9 @@
 //! One read-only selection across timestamps, wrapped messages and run markers.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::text::{Buffer, Movement, Selection};
 use gpui::{FocusHandle, HighlightStyle, MouseButton, Point, Stateful, StyledText, TextLayout};
+use playbit_api::ui::ThemeColor;
 
 pub(super) struct TextCell {
     start: usize,
@@ -163,7 +165,10 @@ impl LogView {
             StyledText::new(text.clone()).with_highlights((!range.is_empty()).then_some((
                 range,
                 HighlightStyle {
-                    background_color: Some(rgba(0xb3d7ffff).into()),
+                    background_color: Some(theme_color_or(
+                        ThemeColor::TextSelection,
+                        gpui::rgba(0xb3d7ffff),
+                    )),
                     ..Default::default()
                 },
             )));

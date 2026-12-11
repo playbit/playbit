@@ -53,7 +53,7 @@ fn check_error_scene(frame: &Frame, volume: &str) {
             ViewNode::Theme { child, .. } => nodes.push(child),
             ViewNode::Column(children) | ViewNode::Row(children) => nodes.extend(children),
             ViewNode::Button { id: RETRY, label, disabled: false, .. } => {
-                retry = label == "Retry audio"
+                retry = label == "Retry Audio"
             }
             ViewNode::Text { text, .. } => {
                 status |= text.contains("Unsupported");

@@ -180,7 +180,7 @@ test('stalled profile publication and discovery leave all 16 ordinary streams av
             await assert.rejects(connection.begin(op(advisory, 21)), { code: 'ap-capacity' });
         }
         const push = await connection.begin({ ...op('sync_database', 22), direction: 'push', database_id: 'index' });
-        await assert.rejects(connection.begin(op('get_blob', 23)), /too many concurrent/);
+        await assert.rejects(connection.begin(op('get_blob', 23)), /too many requests at once/);
         assert.equal((await connection.streamResponse(push)).ok, true);
     } finally { for (const handle of connection.streams.keys()) connection.streamClose(handle); }
     assert.equal(connection.active, 0);
@@ -362,11 +362,11 @@ test("download reads framed bytes, bounds length, and checks the final acknowled
     assert.deepEqual(await receive(connection), bytes);
     assert.equal(connection.active, 0);
     for (const [frames, expected] of [
-        [[answer({ content_length: MAX_PACKAGE_BYTES + 1 })], /limit/],
+        [[answer({ content_length: MAX_PACKAGE_BYTES + 1 })], /too large to download/],
         [[answer({ content_length: 3 }), dataFrame(bytes)], /byte count/],
         [[answer({ content_length: 4 }), dataFrame(bytes), { ...answer(null), body: utf8.encode(JSON.stringify({ timing: [], ok: false, code: "operation_failed", operation_id: operation.operation_id, error: "Upload not durable" })) }], /not durable/],
         [[{ ...answer({ content_length: 0 }), source: utf8.encode("other") }], /service data frame/],
-        [[{ ...answer({ content_length: 0 }), body: utf8.encode(JSON.stringify({ timing: [], ok: true, operation_id: encodeId(new Uint8Array(16).fill(0xff)) })) }], /identity differs/],
+        [[{ ...answer({ content_length: 0 }), body: utf8.encode(JSON.stringify({ timing: [], ok: true, operation_id: encodeId(new Uint8Array(16).fill(0xff)) })) }], /ID in the sync service response doesn’t match/],
     ]) {
         const { connection } = framedConnection(frames);
         await assert.rejects(receive(connection), expected);
@@ -380,7 +380,7 @@ test("service replies reject incompatible versions before decoding JSON and rele
             const { connection } = framedConnection([{ ...answer(null), flags, body }]);
             await assert.rejects(connection.request(operation), {
                 code: "ap-rejected",
-                message: "Playbit and its sync service need compatible updates before they can connect. Your saved data has been kept.",
+                message: "Playbit and its sync service need compatible updates to connect. Your saved data is still available.",
             });
             assert.equal(connection.active, 0);
             assert.equal(connection.streams.size, 0);
@@ -397,7 +397,7 @@ test("bulk data is opaque while service failures terminate the transfer", async 
     for (const [frame, expected] of [
         [{ ...answer(null), body: utf8.encode(JSON.stringify({ operation_id: operation.operation_id, timing: [], ok: false, code: "operation_failed", error: "Permission removed" })) }, /Permission removed/],
         [{ ...answer(null), flags: SERVICE_PROTOCOL + 1, body: utf8.encode("not JSON") }, /compatible updates/],
-        [answer(null), /Unexpected AP service reply/],
+        [answer(null), /unexpected response during transfer/],
     ]) {
         const { connection } = framedConnection([frame]);
         const handle = await connection.begin(operation);
@@ -457,7 +457,7 @@ test("namespace evidence rejects oversized frames from the header before reading
     const connection = connectedTo(state);
     connection.operationTimeout = 1000;
     const oversized = await connection.begin({ ...operation, op: "sync_database" });
-    await assert.rejects(connection.streamNamespaceEvidence(oversized), /body exceeds limit/);
+    await assert.rejects(connection.streamNamespaceEvidence(oversized), /body of the sync protocol frame is too large/);
     assert.equal(connection.active, 0);
     assert.equal(canceled, true);
 });
@@ -717,6 +717,79 @@ test("replica publication keeps exact clocks and releases admission on malformed
     await assert.rejects(connection.publishReplica({ ...operation, op: "publish_creation" }, new Uint8Array([9])), /Invalid replica publication/);
 });
 
+test("a large bloblog upload reaches AP on one stream", async () => {
+    const payload = new Uint8Array(1024 * 1024 + 1).fill(0x91);
+    let opens = 0, received = 0;
+    const connection = connectedTo({ transport: { async createBidirectionalStream() {
+        opens++;
+        let response, request, length;
+        return {
+            readable: new ReadableStream({ start(controller) { response = controller; } }),
+            writable: new WritableStream({
+                write(bytes) {
+                    if (!request) {
+                        request = JSON.parse(new TextDecoder().decode(decodeFrame(bytes).body));
+                        assert.deepEqual(request.required_features, ['bloblog-append-v1', 'bloblog-objects.v1']);
+                    } else if (length === undefined) {
+                        const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                        assert.equal(header.getUint32(0, true), 0);
+                        length = header.getBigUint64(4, true);
+                        assert.equal(length, BigInt(payload.length));
+                    } else {
+                        assert.deepEqual(bytes, payload.subarray(received, received + bytes.length));
+                        received += bytes.length;
+                    }
+                },
+                close() {
+                    assert.equal(received, Number(length));
+                    response.enqueue(encodeReply({ type: AP.DIRECT, flags: SERVICE_PROTOCOL,
+                        source: utf8.encode("service"), destination: new Uint8Array(16),
+                        body: utf8.encode(JSON.stringify({ operation_id: request.operation_id, ok: true, timing: [],
+                            data: { database_clock: 1, policy_revision: 1 } })) }));
+                },
+            }),
+        };
+    } } });
+    connection.description = Promise.resolve({ features: ['bloblog-append-v1', 'bloblog-objects.v1'] });
+    const operation = { op: 'publish_bloblog', volume_id: connection.account,
+        log_id: encodeId(new Uint8Array(15).fill(1)), append_id: encodeId(new Uint8Array(16).fill(2)),
+        operation_id: encodeId(new Uint8Array(16).fill(3)) };
+    await connection.publishBloblog(operation, payload, connection.connectionCount,
+        async () => assert.equal(received, payload.length - 1));
+    assert.equal(opens, 1);
+});
+
+test("a bloblog page keeps its read deadline while frames arrive", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let incoming;
+    const connection = connectedTo({ transport: { async createBidirectionalStream() {
+        return {
+            readable: new ReadableStream({ start(controller) { incoming = controller; } }),
+            writable: new WritableStream(),
+        };
+    } } });
+    connection.description = Promise.resolve({ features: ['bloblog-append-v1', 'bloblog-objects.v1'] });
+    const page = connection.request({ op: 'get_bloblog', operation_id: operation.operation_id,
+        volume_id: connection.account, log_id: encodeId(new Uint8Array(15).fill(1)) });
+    const turn = () => new Promise(resolve => setImmediate(resolve));
+    await turn();
+
+    const batch = new Uint8Array(4 + 59 + 2).fill(1);
+    const fields = new DataView(batch.buffer);
+    fields.setUint32(0, 1, true);
+    fields.setBigUint64(4 + 31, 7n);
+    fields.setUint32(4 + 39, 2, true);
+    for (const frame of [dataFrame(batch.subarray(0, 32)), dataFrame(batch.subarray(32)), answer({ page: { entries: [] } })]) {
+        t.mock.timers.tick(15);
+        incoming.enqueue(encodeReply(frame));
+        await turn();
+    }
+    const response = await page;
+    assert.deepEqual(response.bloblogBatch, batch);
+    assert.deepEqual(response.data.page.entries, []);
+    assert.equal(connection.active, 0);
+});
+
 test("same-log payloads overlap and each receipt waits for its own durable commit", async () => {
     const staged = [Promise.withResolvers(), Promise.withResolvers()];
     const complete = [Promise.withResolvers(), Promise.withResolvers()];
@@ -926,8 +999,8 @@ test("named channel receive credits span tabs and sessions until guest consumpti
     const frame = session => ({type: AP.PUBLISH, flags:0, destination:Uint8Array.from([...new Uint8Array(32).fill(session),1]), source:new Uint8Array(80), body:new Uint8Array(16000)});
     const held=[];
     for(let session=1;session<=4;session++)for(let message=0;message<4;message++)held.push(ap.retainChannel(frame(session)).receipt);
-    assert.throws(()=>ap.retainChannel(frame(1)), /overflow/);
-    assert.throws(()=>ap.retainChannel(frame(5)), /overflow/);
+    assert.throws(()=>ap.retainChannel(frame(1)), /Some were dropped/);
+    assert.throws(()=>ap.retainChannel(frame(5)), /Some were dropped/);
     ap.channelConsumed(held[0]);
     const next=ap.retainChannel(frame(5)).receipt;
     // Controls have an independent path even while every data scope is full.
@@ -1042,7 +1115,7 @@ test('only a correlated capacity refusal without denial evidence admits retry', 
     const check = overrides => connection.responseBody({ operation }, { flags: SERVICE_PROTOCOL,
         body: utf8.encode(JSON.stringify({ ...response, ...overrides })) });
     assert.throws(() => check({}), { code: 'ap-capacity', serviceCode: 'operation_failed' });
-    assert.throws(() => check({ operation_id: 'other' }), /identity differs/);
+    assert.throws(() => check({ operation_id: 'other' }), /ID in the sync service response doesn’t match/);
     assert.throws(() => check({ denial: { cause: 'participant_revoked' } }), { code: 'ap-rejected' });
     assert.throws(() => check({ code: 'unsupported_operation' }), { code: 'ap-rejected' });
     assert.throws(() => check({ error: 'Permission removed' }), { code: 'ap-rejected' });
@@ -1058,7 +1131,7 @@ test('only a World publish with the per-entry AP rejection identifies a refused 
     assert.throws(() => check(world), { code: 'world-entry-rejected' });
     assert.throws(() => check(operation), { code: 'ap-rejected' });
     assert.throws(() => check(world, { error: 'permission denied' }), { code: 'ap-rejected' });
-    assert.throws(() => check(world, { denial: {} }), /Invalid AP denial/);
+    assert.throws(() => check(world, { denial: {} }), /Invalid sync service denial/);
 });
 
 test('web client authenticates and performs baseline operations with the independent public peer', async () => {

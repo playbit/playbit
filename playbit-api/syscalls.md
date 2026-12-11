@@ -268,10 +268,11 @@ entry permissions in addition to volume rights.
 
 Event kind numbers are Started=1, Click=2, Submit=3, DataChanged=4,
 PresenceChanged=5, UpdateAvailable=6, FileCopyReady=8,
-FileSelectionReady=9, Wake=10, Pointer=11, Key=12, Frame=13, TextChanged=14,
-SurfaceChanged=15, DataReady=16, VolumesChanged=17, ChannelMessage=18,
-ChannelStatus=19, TraceConfig=20, WindowPointer=22, WindowKeyboard=23,
-WindowScroll=24, WindowGesture=25 and WindowGamepad=26. Packed event
+FileSelectionReady=9, Wake=10, Pointer=11 (deprecated), Key=12 (deprecated),
+Frame=13, TextChanged=14, SurfaceChanged=15, DataReady=16, VolumesChanged=17,
+ChannelMessage=18, ChannelStatus=19, TraceConfig=20, WindowPointer=22,
+WindowKeyboard=23, WindowScroll=24, WindowGesture=25 and WindowGamepad=26.
+Packed event
 payloads use little-endian integers and binary32 floats.
 
 `PBEvent.object_id` at offset 24 is the originating guest window. It is
@@ -332,20 +333,31 @@ the canvas or window content.
 Keyboard codes are consecutive from `None = 0` through `Fn = 128`.
 On keyboards that report a standalone Fn transition, the event identifies
 the Fn key on both press and release. The source modifier mask describes
-which modifiers are held at the time of the event.
+which modifiers are held at the time of the event. macOS cannot tell whether
+Fn is held during an arrow, navigation, forward Delete or function key event,
+so the mask omits Fn there.
 Use `Key::COUNT` or `PB_KEY_COUNT` when indexing a table. Use committed
 `TextChanged` for editor drafts. Platform and device capabilities determine
 which raw details can be observed. The SDK types define the flags and phases.
 [Rust payloads](src/abi/input.rs) · [C payloads](include/playbit/sys/abi.h)
 
-Existing apps using named canvas command 22 still receive Pointer (11) and
-Key (12) for their canvases. Pointer is four `u32` values for canvas x/y,
-phase (move=0, down=1, up=2, cancel=3) and primary button state. Key is two
-`u32` values for the physical key (left=1, right=2, up=3, down=4, space=5)
-and the pressed flag. Named canvases and display frames keep the released
-command 22 encoding. The first explicit window input mask switches that guest
-instance to window input. Later submissions that omit the mask disable raw
-input while allowing pending releases to finish.
+#### Deprecated canvas input
+
+Pointer (11) and Key (12) are deprecated. New apps use window input, which
+reports every key and pointer along with the held modifiers. The SDKs mark
+the old event kinds and payload types as deprecated.
+
+Hosts keep delivering both to an app that submits named canvas command 22
+and never sets a window input mask. Pointer is four `u32` values for canvas
+x/y, phase (move=0, down=1, up=2, cancel=3) and primary button state. Only the
+primary pointer is reported. Key is two `u32` values for the physical key
+(left=1, right=2, up=3, down=4, space=5) and the pressed flag. No other key
+and no modifier is reported.
+Named canvases and display frames keep the released command 22 encoding.
+
+The first explicit window input mask switches that guest instance to window
+input for the rest of its life. Later submissions that omit the mask disable
+raw input while allowing pending releases to finish.
 
 ## Asynchronous completion contract
 
@@ -550,30 +562,43 @@ no keys and no cursor. Chunk payload length is the frame length minus 49 bytes.
 
 | Opcode | Capability | C wrapper | Slots starting at a |
 | --- | --- | --- | --- |
-| `0x170` | `bloblog.append.begin` | `pb_bloblog_append_begin` | `volume:handle, u8* log[15], PBBloblogBlob* blobs, count:u32, stride:u32, u8* append_id[16]` |
-| `0x171` | `bloblog.append.take` | `pb_bloblog_append_take` | `operation:handle, u8* data, capacity:u32, u32* count` |
-| `0x172` | `bloblog.read.begin` | `pb_bloblog_read_begin` | `volume:handle, u8* log[15], u8* cursor, length:u32` |
-| `0x173` | `bloblog.read.take` | `pb_bloblog_read_take` | `operation:handle, u8* data, capacity:u32, u32* count` |
+| `0x178` | `bloblog.append.begin.v2` | `pb_bloblog_append_begin` | `volume:handle, u8* log[15], PBBloblogBlob* blobs, count:u64, stride:u64, u8* append_id[16]` |
+| `0x179` | `bloblog.append.take.v2` | `pb_bloblog_append_take` | `operation:handle, u8* data, capacity:u64, u64* count` |
+| `0x17a` | `bloblog.read.begin.v2` | `pb_bloblog_read_begin` | `volume:handle, u8* log[15], u8* cursor, length:u64, offset:u64` |
+| `0x17b` | `bloblog.read.take.v2` | `pb_bloblog_read_take` | `operation:handle, u8* data, capacity:u64, u64* count` |
 
 Resolve a provisioned bloblog entry by name with `entry.resolve`. Read requires
 Read permission and append requires Write, plus the corresponding volume rights.
 Append requires service database replication, as does existing bloblog storage;
 it does not grant access to private log internals or replication checkpoints.
-Native, hosted Wasm and browser guests use the same limits and completion model.
+Native, hosted Wasm and browser guests use the same record layout. The host
+must have room to retain the input or completed page. A Wasm guest must also
+fit its output buffer in linear memory.
 
-Append admits 1–128 blobs, including empty payloads. Each `PBBloblogBlob` is
-`size:u32, written:u32, data:u8*, length:u32`, with native C pointer alignment.
-Its baseline size is 24 bytes on native 64-bit targets and 16 bytes on wasm32.
+Append admits 1–65,535 blobs, including empty payloads. Each `PBBloblogBlob` is
+`size:u64, written:u64, data:u8*, length:u64`, with native C pointer alignment.
+Its size is 32 bytes on native 64-bit targets and wasm32.
+
+Guests that require the wide operations declare their `.v2` capability names in
+`required_host_features` so older hosts can reject the package before execution.
+
+Rebuild guests that used opcodes `0x170–0x173` with the current SDK and
+capabilities. The host implements the four operations listed above.
+
 Each caller supplies its accessible record size and array stride separately;
 stride padding is not a field. Unknown input tails must be zero. Input `written`
-has no semantic meaning; initialize it to zero. A payload is at most
-32 KiB, and `4 + sum(59 + payload_length)` must not exceed 64 KiB. All payloads
-and the caller's 16-byte append ID are validated and copied before begin returns
-its operation handle. Append take returns at most 104 UTF-8 cursor bytes without
-a terminator, after AP durably commits the complete batch.
+has no semantic meaning. Initialize it to zero. A payload is at most
+4,294,967,295 bytes. The count and individual payload lengths determine the encoded
+batch size. Begin validates the payloads and takes ownership of their bytes
+and the 16-byte append ID before returning a handle. Callers may release their
+input buffers immediately. Treat a batch as an ordered stream. Readers may
+observe a prefix. Append take returns up to 104 UTF-8 cursor bytes without
+a terminator once AP has durably accepted the submitted entries.
 The host queues the ID, ordered payloads and admitted authority in the client
 profile. Begin starts this local write asynchronously. Local storage
 errors and a full queue (1,024 pending batches per account) can fail admission.
+AP receives each append on one stream and verifies complete blobs before
+durable acceptance. Large payloads can span IPC messages inside the local host.
 Once saved, the account uploader continues after handle disposal or guest exit
 and resumes after the client restarts. Disconnects and lost AP receipts leave
 a live handle pending. The host retries with the original ID and bytes.
@@ -586,27 +611,39 @@ delivery. A handle that observed the refusal keeps its error. If AP already
 bound the ID to different bytes, the client keeps the submitted batch in the
 profile for recovery. Its handle returns `Conflict` and the next batch can
 proceed. Reusing a locally known ID with different bytes also returns `Conflict`.
-This release-candidate ABI uses the previously unused sixth scalar slot. The ID
-pointer must be nonzero; older five-slot calls fail rather than append locally.
+The append ID pointer must be nonzero.
 
-Read takes an opaque cursor from a prior page, or length zero to start at the
-beginning. Cursors belong to one volume and log. A cursor from a different
-replica incarnation replays from the beginning; use entry IDs to deduplicate.
+Begin a read at the start with cursor length and offset both zero. A returned
+cursor and offset zero read after that entry. A nonzero offset reads within the
+committed entry at that cursor. The offset must be smaller than its total payload
+length. Cursors belong to one volume and log. On a different replica incarnation,
+reading restarts at the beginning with offset zero. Discard a partial entry on
+replay and deduplicate complete entries by ID.
 The entry's origin clock is separate from its local arrival position. A cursor
 returned by append starts before that batch, so reading from it includes the
 new entries and any concurrent arrivals without a gap. A replayed append may
 return a replay-from-start cursor so it cannot skip the original batch.
 
-Read take writes a frame of at most 65,645 bytes. Integers are little-endian:
-`cursor_length:u32, cursor bytes, more:u8, count:u32`, followed by each
-`log[15], id[16], clock:u64, nonce[16], payload_length:u32, payload bytes`.
-The entry batch retains the 64-KiB/128-entry bounds. `more` is 0 or 1; a true
-value requires a nonempty page. Preserve the returned cursor even for an empty
-page. A nonempty cached page succeeds even offline. The next read past its tail
+Read take returns up to 128 complete entries with up to 64 KiB of payload per
+page. An entry larger than 64 KiB spans pages and occupies each page alone.
+The frame starts with `cursor_length:u64, cursor bytes, more:u8, count:u64`.
+Each record contains `log[15], id[16], clock:u64, nonce[16], total_length:u64,
+offset:u64, length:u64, data[length]`. Integers are little-endian. The maximum
+frame size is 75,769 bytes, including the cursor and record headers.
+
+For a partial entry, consume the chunk at its returned offset. If
+`offset + length < total_length`, `more` is true. Continue with the returned
+cursor and `offset + length`. On the final chunk use offset zero with that
+cursor to start the next entry. Persist both values to resume mid-entry, or
+persist the cursor only after consuming a complete entry. Preserve the returned
+cursor on an empty page.
+A nonempty cached page succeeds even offline. The next read past its tail
 returns `Unavailable` when AP is unreachable. Online tail reads fetch bounded AP
 pages to an observed remote boundary; empty success requires that observation.
 `more=false` means no further locally available page, not global finality.
-After reaching the end, read again on `DataChanged`; do not poll for freshness.
+After reaching the end, read again on `DataChanged`. If a concurrent change
+invalidates a read before delivery, retry from the last accepted cursor and
+offset when the change is observed.
 `BufferTooSmall` sets only the required `count` and retains the same completion.
 The output byte span and scalar count must be disjoint. Other errors leave both
 unchanged. The page is a fixed pointer-free byte encoding of these exact
@@ -614,9 +651,11 @@ operations, not an addressed ABI record. Different page semantics require a
 separate feature; they cannot be introduced by extending this frame implicitly.
 
 Rust exposes `Context::{begin_bloblog_append,take_bloblog_append,
-begin_bloblog_read,take_bloblog_read}`. Begin append accepts `&[u8; 16]` and `&[&[u8]]`;
-take methods reuse caller-owned byte slices. The [page codec](src/abi/bloblog.rs)
-returns borrowed entries, payloads and cursor without allocating.
+begin_bloblog_read,begin_bloblog_read_at,take_bloblog_read}`. Begin append accepts `&[u8; 16]` and `&[&[u8]]`;
+take methods reuse caller-owned byte slices. `take_bloblog_read_with_size` reports the
+required `u64` byte count on short output. `take_bloblog_read_growing` resizes a caller-owned
+vector to that count and retries the same handle. The [page codec](src/abi/bloblog.rs)
+returns borrowed entries, payloads, the cursor and the next byte offset.
 
 ## Trace events and monotonic time
 

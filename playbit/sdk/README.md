@@ -12,7 +12,9 @@ See [developer SDKs](../../docs/developer-sdks.md) for the installed workflow.
 
 Example applications live in `guests/`. The Mac resource staging step copies the
 maintained guest source and root initializer into each installed starter:
-`guests/counter-ocaml` for OCaml and `guests/little-list` for Rust. Keep application
+`guests/counter-ocaml` for OCaml and, for Rust, `guests/little-list`,
+`guests/canvas-starter` and `guests/multiplayer-starter`, which `pb init
+--template` selects as `list`, `canvas` and `multiplayer`. Keep application
 code there instead of maintaining another copy in a template.
 
 ```mermaid

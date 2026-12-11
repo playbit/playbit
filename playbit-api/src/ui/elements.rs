@@ -2,6 +2,7 @@
 use super::{MenuItem, Segment, ViewEncoder};
 use crate::abi::text::TextEdits;
 use crate::abi::text::TextInput;
+#[allow(deprecated, reason = "The SDK keeps decoding released canvas input.")]
 use crate::{
     abi::syscall::{EventKind, FrameInput, KeyInput, MAX_QUEUED_EVENTS, PointerInput},
     context::EventBuffer,
@@ -221,15 +222,24 @@ pub struct Canvas<'view, 'events> {
     pub(super) id: u32,
 }
 
+#[allow(deprecated, reason = "The SDK keeps decoding released canvas input.")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CanvasEvent {
+    #[deprecated(
+        note = "use window input: declare `ui.input.v1`, call `ViewEncoder::window_input` and read `EventKind::WindowPointer`"
+    )]
     Pointer(PointerInput),
+    #[deprecated(
+        note = "use window input: declare `ui.input.v1`, call `ViewEncoder::window_input` and read `EventKind::WindowKeyboard`"
+    )]
     Key(KeyInput),
     Frame(FrameInput),
 }
 
 impl Canvas<'_, '_> {
-    /// Pointer, key and frame input in delivery order, including repeated keys and frames.
+    /// Frame input in delivery order, including repeated frames. An app that never asks
+    /// for window input also finds the deprecated canvas pointer and key input here.
+    #[allow(deprecated, reason = "The SDK keeps decoding released canvas input.")]
     pub fn events(&self) -> impl DoubleEndedIterator<Item = CanvasEvent> + '_ {
         self.encoder.events.for_target(self.id).filter_map(|event| match event.kind {
             EventKind::Pointer => Some(CanvasEvent::Pointer(

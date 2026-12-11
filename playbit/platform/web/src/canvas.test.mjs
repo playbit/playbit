@@ -14,7 +14,7 @@ test("Canvas animation requires continuous frame mode", () => {
         assert.throws(() => validateInput(controls, 13, 18, words(16667)), /unavailable/);
         assert.throws(() => validateInput(controls, 13, 17, words(100001)), /Invalid input/);
     }
-    assert.throws(() => decodeScene(canvas(8)), /Truncated Canvas clear color/);
+    assert.throws(() => decodeScene(canvas(8)), /canvas clear color is incomplete/);
     assert.throws(() => decodeScene(canvas(0xffffffff)), /Canvas/);
     for (const mode of [2, 4]) assert.throws(() => decodeScene(canvas(mode)), /Extended canvas must be the root/);
     const missing = new Uint8Array([...new TextEncoder().encode("PBV1"), ...command(1, 0), ...command(22, 17, words(320, 240, 0)), ...command(4, 0)]);

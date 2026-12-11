@@ -67,7 +67,7 @@ function notify(scope: AppendScope, kind: 'queued' | 'receipt', sequence?: numbe
     try { channel.postMessage({ ...scope, kind, sequence }); } finally { channel.close(); }
 }
 export async function enqueueAppend(scope: AppendScope, intent: AppendIntent, bytes: Uint8Array<ArrayBuffer>): Promise<number> {
-    if (!validId(scope.account, 16) || !validIntent(intent) || !bytes.length || bytes.length > 65536) throw new AbiError(-3);
+    if (!validId(scope.account, 16) || !validIntent(intent) || !bytes.length) throw new AbiError(-3);
     const hash = await digest(bytes);
     const admission = `playbit-append-admission:${scope.deployment}:${scope.account}`;
     return navigator.locks.request(admission, async () => {
@@ -118,7 +118,7 @@ export async function queuedAppends(scope: AppendScope, eligible: (intent: Appen
         return Promise.all(rows.map(async ({ intent, sequence }) => {
             const bytes = await read(store.get(key(scope, 'bytes', sequence)));
             const receipt: Receipt | undefined = await read(store.get(identity(scope, intent)));
-            if (!(bytes instanceof Uint8Array) || !(bytes.buffer instanceof ArrayBuffer) || !bytes.length || bytes.length > 65536 || receipt?.sequence !== sequence) throw new AbiError(-12);
+            if (!(bytes instanceof Uint8Array) || !(bytes.buffer instanceof ArrayBuffer) || !bytes.length || receipt?.sequence !== sequence) throw new AbiError(-12);
             return { ...intent, sequence, bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), digest: receipt.digest };
         }));
     }));

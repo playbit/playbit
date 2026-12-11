@@ -1,7 +1,9 @@
 //! The session dialogs share window-relative placement and one modal input scope.
 use super::*;
+use crate::desktop::theme::{color as theme_color, color_or as theme_color_or};
 use crate::ui::desktop::zoom::{length as ui, scaled};
 use gpui::Focusable;
+use playbit_api::ui::ThemeColor;
 
 pub(super) fn panel(window: &Window) -> gpui::Div {
     div()
@@ -12,16 +14,19 @@ pub(super) fn panel(window: &Window) -> gpui::Div {
         .flex()
         .flex_col()
         .rounded(ui(16.))
-        .bg(rgb(0xececec))
+        .bg(theme_color_or(ThemeColor::WindowBackground, gpui::rgb(0xececec)))
+        .when(theme::has_custom_palette(), |v| {
+            v.border_1().border_color(theme_color(ThemeColor::Separator))
+        })
         .shadow(vec![
             gpui::BoxShadow {
-                color: rgba(0x000000cc).into(),
+                color: theme_color_or(ThemeColor::Shadow, gpui::rgba(0x000000cc)),
                 offset: Default::default(),
                 blur_radius: scaled(window, 0.417),
                 spread_radius: px(0.),
             },
             gpui::BoxShadow {
-                color: rgba(0x0000004d).into(),
+                color: theme_color_or(ThemeColor::Shadow, gpui::rgba(0x0000004d)),
                 offset: gpui::point(px(0.), scaled(window, 18.)),
                 blur_radius: scaled(window, 22.5),
                 spread_radius: px(0.),
@@ -39,7 +44,7 @@ pub(super) fn title(child: impl IntoElement) -> gpui::Div {
         .text_size(ui(14.))
         .line_height(ui(24.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(0x413e39))
+        .text_color(theme_color_or(ThemeColor::Text, gpui::rgb(0x413e39)))
         .child(child)
 }
 
@@ -96,7 +101,7 @@ impl Shell {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(rgba(0x48484833))
+                .bg(theme::scrim_color(rgba(0x48484833)))
                 .font_family(UI_FONT_FAMILY)
                 .flex()
                 .items_center()

@@ -10,6 +10,7 @@ pub const LOCAL_APP_SCOPES: &str = "local-app-scopes.v1";
 pub const HOSTED_APP_SCOPES: &str = "hosted-app-scopes.v1";
 pub const WORLD_PROJECTION: &str = "world-projection.v1";
 pub const WORLD_RECOVERY: &str = "world-credential-recovery.v1";
+pub const BLOBLOG_PARTS: &str = "bloblog-parts.v1";
 pub const BLOBLOG_OUTBOX: &str = "bloblog-outbox.v1";
 pub const APP_LOCAL_ERASURE: &str = "app-local-erasure.v1";
 pub const SHARED_SESSION: &str = "shared-session.v1";
@@ -71,6 +72,7 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
             WORLD_RECOVERY,
             APP_LOCAL_ERASURE,
             BLOBLOG_OUTBOX,
+            BLOBLOG_PARTS,
             VOLUME_INVITATIONS,
             VOLUME_TRASH,
         ],

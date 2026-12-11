@@ -131,7 +131,7 @@ impl Game {
         view.canvas(CANVAS, WIDTH, HEIGHT, playbit_api::ui::CanvasFrames::Continuous, &drawing);
         view.text(
             TextStyle::Muted,
-            "Hold and drag to drive. Keyboard: ↑ accelerate, ← → steer, ↓ brake.",
+            "Hold and drag to drive. Use the Up Arrow key to accelerate, the Left and Right Arrow keys to steer, and the Down Arrow key to brake.",
         );
         view.column_end();
         view.submit(context)

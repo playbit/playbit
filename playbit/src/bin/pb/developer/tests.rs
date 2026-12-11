@@ -577,6 +577,25 @@ fn init_creates_destination_directories() {
 }
 
 #[test]
+fn init_scaffolds_the_selected_starter() {
+    // The option reaches the scaffold; only the list starter has a data schema.
+    for (template, schema, room) in
+        [("list", true, false), ("canvas", false, false), ("multiplayer", false, true)]
+    {
+        let parent = tempfile::tempdir().unwrap();
+        let args = ["app".into(), format!("--template={template}")];
+        init(&args, parent.path(), &initialize_fixture).unwrap();
+        let source = parent.path().join("app");
+        assert!(source.join("src/app.rs").is_file());
+        assert_eq!(source.join("src/schema.pbdoc-schema").is_file(), schema, "{template}");
+        assert_eq!(source.join("src/room.rs").is_file(), room, "{template}");
+        assert!(!source.join(".pb-init.json").exists());
+        // A completed project has no starter left to choose.
+        assert!(init(&args, parent.path(), &|_| panic!("existing project reached IPC")).is_err());
+    }
+}
+
+#[test]
 fn init_preserves_preexisting_git_directory_on_retry() {
     let parent = tempfile::tempdir().unwrap();
     let source = parent.path().join("project");
@@ -632,50 +651,42 @@ fn init_defaults_to_the_resolved_directory_name() {
         let source = Path::new(result["source"].as_str().unwrap());
         let manifest = Manifest::read(source).unwrap();
         assert_eq!(manifest.name, expected);
-        assert_eq!(manifest.app_id, expected);
+        Id::parse(&manifest.app_id).expect("init generates a canonical 16-byte ID");
     }
 }
 
 #[test]
-fn init_app_id_uses_the_source_directory_independently_of_display_name() {
-    // Exercise defaults and exact overrides through real scaffolding;
-    // unsupported filename characters must be removed rather than replaced.
-    for (directory, explicit, expected) in [
-        ("My App_2.testing", None, "myapp2.testing"),
-        (".--APP..-v2---.", None, "app.v2"),
-        ("foo-bar.baz", None, "foo-bar.baz"),
-        ("你好", Some("custom.app-2"), "custom.app-2"),
-    ] {
-        let parent = tempfile::tempdir().unwrap();
-        let mut args = vec![directory.into(), "--name=Display 🎉".into()];
-        if let Some(app_id) = explicit {
-            args.extend(["--app-id".into(), app_id.into()]);
-        }
-        let result = init(&args, parent.path(), &initialize_fixture).unwrap();
-        let manifest = Manifest::read(Path::new(result["source"].as_str().unwrap())).unwrap();
-        assert_eq!(manifest.name, "Display 🎉");
-        assert_eq!(manifest.app_id, expected);
-    }
+fn same_named_projects_get_distinct_app_ids_and_worlds_for_one_publisher() {
+    let parent = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let engine = std::cell::RefCell::new(playbit::engine::Engine::open(profile.path()).unwrap());
+    let call = |request| engine.borrow_mut().dispatch_reply(request);
+    let create = |path: &str| {
+        let result = init(&[path.into()], parent.path(), &call).unwrap();
+        let manifest = Manifest::read(&parent.path().join(path)).unwrap();
+        assert_eq!(manifest.name, "你好!");
+        (Id::parse(&manifest.app_id).unwrap(), result["volume"].clone())
+    };
+
+    let (first_id, first_world) = create("one/你好!");
+    let (second_id, second_world) = create("two/你好!");
+    assert_ne!(first_id, second_id);
+    assert_ne!(first_world, second_world);
+    assert_eq!(create("one/你好!"), (first_id, first_world));
 }
 
 #[test]
-fn init_requires_an_explicit_app_id_when_the_directory_cannot_supply_one() {
-    // Empty and overlong derived IDs fail before intent publication or IPC;
-    // an explicit valid ID makes the same destination usable.
-    for directory in ["你好!".to_owned(), "a".repeat(65)] {
-        let parent = tempfile::tempdir().unwrap();
-        let error = init(std::slice::from_ref(&directory), parent.path(), &|_| {
-            panic!("invalid app_id reached IPC")
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("--app-id"));
-        assert_eq!(fs::read_dir(parent.path().join(&directory)).unwrap().count(), 0);
-        let result =
-            init(&[directory, "--app-id=custom".into()], parent.path(), &initialize_fixture)
-                .unwrap();
-        let manifest = Manifest::read(Path::new(result["source"].as_str().unwrap())).unwrap();
-        assert_eq!(manifest.app_id, "custom");
-    }
+fn init_honors_explicit_name_and_app_id() {
+    let parent = tempfile::tempdir().unwrap();
+    init(
+        &["app".into(), "--name=Display 🎉".into(), "--app-id=custom.app-2".into()],
+        parent.path(),
+        &initialize_fixture,
+    )
+    .unwrap();
+    let manifest = Manifest::read(&parent.path().join("app")).unwrap();
+    assert_eq!(manifest.name, "Display 🎉");
+    assert_eq!(manifest.app_id, "custom.app-2");
 }
 
 #[test]
@@ -758,12 +769,21 @@ fn init_rejects_conflicts_and_invalid_arguments_before_requesting_a_root() {
         vec!["new/path", "--app-id=a", "--app-id=b"],
         vec!["new/path", "--lang=rust", "--lang=ocaml"],
         vec!["new/path", "--lang=unknown"],
+        vec!["new/path", "--template"],
+        vec!["new/path", "--template=canvas", "--template=list"],
+        vec!["new/path", "--template=canvas", "--lang=ocaml"],
     ] {
         let args: Vec<String> = arguments.iter().map(|arg| (*arg).into()).collect();
         assert!(
             init(&args, parent.path(), &|_| panic!("invalid destination reached IPC")).is_err()
         );
     }
+    let unknown = init(&["new/path".into(), "--template=game".into()], parent.path(), &|_| {
+        panic!("unknown template reached IPC")
+    })
+    .unwrap_err();
+    assert!(unknown.is::<playbit::engine::failure::UsageError>());
+    assert!(unknown.to_string().contains("expected list, canvas or multiplayer"), "{unknown}");
     assert_eq!(fs::read_to_string(parent.path().join("file")).unwrap(), "user data");
     assert_eq!(fs::read_to_string(parent.path().join("occupied/notes")).unwrap(), "notes");
     assert!(!parent.path().join("new").exists());
@@ -1240,12 +1260,20 @@ fn artifact_selection_keeps_native_binary_names_and_rejects_ambiguity() {
 }
 
 #[test]
-fn starter_builds_after_meta_gen_without_checkout_access() {
+fn starters_build_after_meta_gen_without_checkout_access() {
+    use crate::project::Template;
+    for starter in [Template::List, Template::Canvas, Template::Multiplayer] {
+        starter_builds(starter);
+    }
+}
+
+fn starter_builds(starter: crate::project::Template) {
     // A short fixture-local socket isolates the sandboxed cache from later tests.
     let directory = tempfile::Builder::new().prefix("pb-sdk-").tempdir_in("/tmp").unwrap();
     let installation = crate::project::fixture();
     let executable = installation.path().join("Playbit.app/Contents/MacOS/pb");
-    crate::project::scaffold(directory.path(), "Independent SDK", &executable).unwrap();
+    crate::project::scaffold_starter(directory.path(), "Independent SDK", starter, &executable)
+        .unwrap();
     playbit::package::metadata::generate(
         directory.path(),
         &Manifest::read(directory.path()).unwrap(),

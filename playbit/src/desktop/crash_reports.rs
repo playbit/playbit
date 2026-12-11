@@ -28,7 +28,9 @@ pub(super) fn send(
         report.account_id = scope.account;
         let data = serde_json::to_vec(&report)?;
         if data.len() as u64 > reports::MAX_BYTES {
-            return Err("Crash report exceeds its byte limit; it has been retained".into());
+            return Err(
+                "The crash report is too large to send. It’s still saved on this device.".into()
+            );
         }
         let boundary = format!("playbit-{}", Id::generate()?);
         let response = ureq::post(endpoint)
@@ -40,7 +42,7 @@ pub(super) fn send(
             .send(multipart(&boundary, secret, &data))?;
         if response.status() != 200 {
             return Err(
-                "Crash collector did not acknowledge the report; it has been retained".into()
+                "Playbit kept the crash report because the server didn’t confirm delivery.".into(),
             );
         }
         reports::Queue::open(&scope.profile, scope.channel)?.remove(*id)?;
@@ -93,9 +95,9 @@ fn prompt(
     cx: &mut App,
 ) {
     let description = if scope.account.is_some() {
-        "Send this environment’s diagnostic report? It may contain local app data. “Send” associates it with your current Playbit account."
+        "Send a diagnostic report for this environment? It may contain local app data. Choose Send to associate the report with your Playbit account."
     } else {
-        "Send this environment’s diagnostic report? It may contain local app data."
+        "Send a diagnostic report for this environment? It may contain local app data."
     };
     let mut buttons = vec![PromptButton::Ok("Send".into())];
     if scope.account.is_some() {
@@ -161,7 +163,7 @@ fn finish(host: &WeakEntity<Shell>, result: crate::engine::Result<()>, cx: &mut 
         });
         if let Err(error) = result {
             host.error = format!(
-                "Could not handle every crash report. Unsent reports remain on this Mac. {error}"
+                "Playbit couldn’t finish processing the crash reports. Unsent reports are still on this Mac. {error}"
             );
             if let Some(view) = &host.sign_in {
                 view.update(cx, |view, cx| {

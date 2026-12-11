@@ -26,6 +26,9 @@ use keys::{logical, physical};
 
 type Motion = (Source, u32, Input);
 
+/// AppKit's NSUpArrowFunctionKey through NSModeSwitchFunctionKey.
+const FUNCTION_KEY_CHARS: std::ops::RangeInclusive<char> = '\u{f700}'..='\u{f747}';
+
 #[derive(Default)]
 pub(super) struct SurfaceInput {
     state: Rc<RefCell<State>>,
@@ -332,14 +335,8 @@ impl State {
     fn event(&mut self, event: *mut Object, view: *mut Object) {
         unsafe {
             let kind: usize = msg_send![event, type];
-            let flags: usize = msg_send![event, modifierFlags];
             let time: f64 = msg_send![event, timestamp];
-            let modifiers = ((flags >> 17) & 1) as u16
-                | (((flags >> 18) & 1) as u16 * abi::CTRL)
-                | (((flags >> 19) & 1) as u16 * abi::ALT)
-                | (((flags >> 20) & 1) as u16 * abi::META)
-                | (((flags >> 16) & 1) as u16 * abi::CAPS_LOCK)
-                | (((flags >> 23) & 1) as u16 * abi::FN);
+            let modifiers = modifiers(event, kind);
             let source =
                 Source { timestamp_ns: (time * 1e9) as u64, modifiers, device_id: 1, client_id: 0 };
             if matches!(kind, 10..=12) {
@@ -678,6 +675,27 @@ fn gesture_phase(phase: usize) -> u8 {
     }
 }
 
+/// The held modifiers an AppKit event of type `kind` reports.
+unsafe fn modifiers(event: *mut Object, kind: usize) -> u16 {
+    unsafe {
+        let flags: usize = msg_send![event, modifierFlags];
+        // AppKit sets the Function flag on every arrow, navigation and F-key event,
+        // so the flag says nothing about the Fn key there. Only key events have characters.
+        let function_key = matches!(kind, 10 | 11) && {
+            let base: *mut Object = msg_send![event, charactersIgnoringModifiers];
+            native_string(base)
+                .and_then(|s| s.chars().next())
+                .is_some_and(|c| FUNCTION_KEY_CHARS.contains(&c))
+        };
+        ((flags >> 17) & 1) as u16
+            | (((flags >> 18) & 1) as u16 * abi::CTRL)
+            | (((flags >> 19) & 1) as u16 * abi::ALT)
+            | (((flags >> 20) & 1) as u16 * abi::META)
+            | (((flags >> 16) & 1) as u16 * abi::CAPS_LOCK)
+            | (((flags >> 23) & 1) as u16 * u16::from(!function_key) * abi::FN)
+    }
+}
+
 // AppKit retains both strings through the monitor callback.
 unsafe fn native_string<'event>(value: *mut Object) -> Option<&'event str> {
     if value.is_null() {
@@ -754,6 +772,45 @@ mod tests {
         assert_eq!(take(), (Key::Fn, Key::Fn, true, abi::FN));
         assert_eq!(take(), (Key::LeftShift, Key::LeftShift, true, abi::FN | abi::SHIFT));
         assert_eq!(take(), (Key::Fn, Key::Fn, false, abi::SHIFT));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn arrow_keys_reach_a_focused_legacy_canvas() {
+        // AppKit flags every arrow key event as Function and NumericPad.
+        let (handle, events) = Handle::fixture(2);
+        handle.object_id.store(13, Ordering::Release);
+        let mut state = State {
+            handle: Some(handle),
+            mask: abi::KEYBOARD,
+            legacy_root_focus: Some(true),
+            ..State::default()
+        };
+        let send = |state: &mut State, kind: usize, code: u16, chars: &std::ffi::CStr| unsafe {
+            let chars: *mut Object =
+                msg_send![class!(NSString), stringWithUTF8String: chars.as_ptr()];
+            let event: *mut Object = msg_send![class!(NSEvent), keyEventWithType: kind
+                location: NSPoint::new(0., 0.) modifierFlags: (1usize << 23 | 1 << 21)
+                timestamp: 1f64 windowNumber: 0isize context: std::ptr::null_mut::<Object>()
+                characters: chars charactersIgnoringModifiers: chars isARepeat: false
+                keyCode: code];
+            assert!(!event.is_null());
+            state.event(event, std::ptr::null_mut());
+        };
+        let take = || {
+            let event = events.try_recv().unwrap().input;
+            let (source, Input::Keyboard(key)) = Input::decode(event.kind, &event.data).unwrap()
+            else {
+                panic!("expected a keyboard event")
+            };
+            (key.device_key, key.pressed, key.text_len, source.modifiers)
+        };
+        send(&mut state, 10, 123, c"\u{f702}");
+        assert_eq!(take(), (Key::Left, true, 0, 0));
+        send(&mut state, 11, 123, c"\u{f702}");
+        assert_eq!(take(), (Key::Left, false, 0, 0));
+        // A chord with Fn held is still not game input.
+        send(&mut state, 10, 49, c" ");
         assert!(events.try_recv().is_err());
     }
 

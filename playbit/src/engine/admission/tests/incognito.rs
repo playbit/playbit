@@ -72,9 +72,9 @@ fn owner_socket_isolates_writable_and_read_only_mounts_and_retires_the_context()
         call(&mut f, 6, 4, volume, append(b"other")),
         Err(playbit_api::abi::syscall::Error::Conflict)
     );
-    let page = DataOperation::BloblogRead { log: *log.as_bytes(), cursor: None };
+    let page = DataOperation::BloblogReadChunk { log: *log.as_bytes(), cursor: None, offset: 0 };
     assert!(
-        matches!(call(&mut f, 7, 0, volume, page), Ok(DataResult::BloblogPage(page)) if page.entries.len() == 1 && page.entries[0].data == b"test")
+        matches!(call(&mut f, 7, 0, volume, page), Ok(DataResult::BloblogFrame(frame)) if playbit_api::abi::bloblog::decode_page(&frame).unwrap().entries.next().unwrap().data == b"test")
     );
     assert!(store.bloblog_get(&owner, volume, log, None).unwrap().entries.is_empty());
     assert_eq!(

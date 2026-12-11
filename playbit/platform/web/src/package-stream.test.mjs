@@ -88,7 +88,7 @@ test('HTTP examples use a bounded BYOB reader and release the fetch on storage f
             if (++writes === 2) throw Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
             return bytes.length;
         }, flush() { assert.fail('failed transfer flushed'); } };
-        await assert.rejects(writePackage(file, fetchPackage('./fixture.pbapp'), async () => {}), /Not enough web browser storage/);
+        await assert.rejects(writePackage(file, fetchPackage('./fixture.pbapp'), async () => {}), /doesn’t have enough storage/);
         assert.equal(received, 2 * PACKAGE_CHUNK_BYTES); assert.equal(cancelled, 1); assert.equal(signal.aborted, true);
     } finally { globalThis.fetch = originalFetch; }
 });
@@ -100,8 +100,8 @@ test('streamed writes enforce the aggregate cap and reject short OPFS writes', a
     }
     let written = 0;
     const file = { truncate() {}, write(bytes) { written += bytes.length; return bytes.length; }, flush() { assert.fail('oversized transfer flushed'); } };
-    await assert.rejects(writePackage(file, tooLarge(), async () => {}), /exceeds download limit/);
+    await assert.rejects(writePackage(file, tooLarge(), async () => {}), /too large to download/);
     assert.equal(written, MAX_PACKAGE_BYTES);
     async function* one() { yield chunk; }
-    await assert.rejects(writePackage({ ...file, write() { return 1; } }, one(), async () => {}), /Incomplete app write/);
+    await assert.rejects(writePackage({ ...file, write() { return 1; } }, one(), async () => {}), /couldn’t finish saving the app/);
 });

@@ -126,10 +126,17 @@ impl Owner {
         }
         self.reap();
         self.work.admit_step()?;
-        if !browser_operation_fits(self.operations.len(), self.data_bytes, bytes) {
+        let bytes = usize::try_from(bytes).map_err(|_| Error::LimitExceeded)?;
+        let bytes = if kind == DataKind::BloblogRead {
+            bytes
+                .checked_add(playbit_api::abi::bloblog::MAX_PAGE_BYTES as usize)
+                .ok_or(Error::LimitExceeded)?
+        } else {
+            bytes
+        };
+        if !browser_operation_fits(self.operations.len(), self.data_bytes, bytes as u64) {
             return Err(Error::LimitExceeded);
         }
-        let bytes = usize::try_from(bytes).map_err(|_| Error::LimitExceeded)?;
         let handle = self.capabilities.reserve(capabilities::OPERATION, Rights::NONE)?;
         let operation = Operation { kind, bytes, phase: Rc::new(Cell::new(Phase::Pending)) };
         self.capabilities.insert_operation(handle, operation.clone())?;
@@ -228,12 +235,13 @@ impl Owner {
         if status != 0 && (Error::try_from(status).is_err() || matches!(status, -6 | -11)) {
             return Err(Error::InvalidArgument);
         }
-        let operation = self.operations.get(&handle).ok_or(Error::StaleHandle)?;
-        operation.phase.set(match operation.phase.get() {
+        let operation = self.operations.get_mut(&handle).ok_or(Error::StaleHandle)?;
+        let phase = match operation.phase.get() {
             Phase::Pending => Phase::Complete,
             Phase::AbandonedPending => Phase::AbandonedComplete,
             _ => return Err(Error::Conflict),
-        });
+        };
+        operation.phase.set(phase);
         Ok(())
     }
     fn abandon(&mut self, handle: u64) -> Result<()> {
@@ -418,6 +426,14 @@ pub extern "C" fn pb_web_guest_deactivate() -> i32 {
 pub extern "C" fn pb_web_guest_reset() -> i32 {
     status(Owner::reset)
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn pb_web_guest_available_bytes() -> u32 {
+    crate::platform::failure::guard();
+    OWNER.with(|owner| {
+        (crate::runtime::host::MAX_RETAINED_DATA_BYTES - owner.borrow().data_bytes) as u32
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pb_web_guest_state() -> u32 {
     crate::platform::failure::guard();

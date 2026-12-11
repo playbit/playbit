@@ -64,7 +64,7 @@ mod tests {
             Some(TransferProgress::Connecting { hostname: "configured.ap.test".into() }),
             &wake,
         );
-        assert_eq!(progress.snapshot().unwrap().message(), "Connecting to configured.ap.test");
+        assert_eq!(progress.snapshot().unwrap().message(), "Connecting to configured.ap.test…");
         assert!(progress.take_changed());
         progress.set(None, &wake);
         assert!(progress.take_changed());

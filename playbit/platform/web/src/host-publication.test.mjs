@@ -256,10 +256,10 @@ test('database upload catalog omits read-only backings while retaining writable 
 
 function cachedLog(target, entry) {
     const input = new Uint8Array(40); input.set(target.handle(1, 1, entry), 8);
-    const bytes = target.raw('pb_web_bloblog_read', input, 8, 0, 0);
+    const bytes = target.raw('pb_web_bloblog_read', input, 8, 0, 0, 0n);
     assert(bytes instanceof Uint8Array);
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return view.getUint32(5 + view.getUint32(0, true), true);
+    return Number(view.getBigUint64(9 + Number(view.getBigUint64(0, true)), true));
 }
 
 test('legacy pending log data stays hidden and retained across browser restart', async () => {
@@ -304,54 +304,162 @@ test('guest bloblog owns inputs and retains one remote result through Take retri
     operations.refreshVolumes();
     let data = new DataView(memory.buffer);
     new Uint8Array(memory.buffer, 8, 32).set(target.handle(1, 1, fixture.entry));
-    data.setUint32(64, 16, true); data.setUint32(72, 128, true); data.setUint32(76, 3, true);
-    new Uint8Array(memory.buffer, 80, 8).fill(0xa5);
-    data.setUint32(88, 24, true);
-    new Uint8Array(memory.buffer, 128, 3).set([0, 255, 128]);
+    data.setBigUint64(64, 32n, true); data.setUint32(80, 224, true); data.setBigUint64(88, 3n, true);
+    new Uint8Array(memory.buffer, 96, 8).fill(0xa5);
+    data.setBigUint64(104, 40n, true);
+    new Uint8Array(memory.buffer, 224, 3).set([0, 255, 128]);
     new Uint8Array(memory.buffer, 160, 16).fill(7);
-    assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 129, 24, 160), -9);
-    assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 0, 24, 160), -3);
-    assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 2, 23, 160), -3);
-    for (const [size, expected] of [[15, -3], [25, -3], [4097, -3]]) {
-        data.setUint32(88, size, true);
-        assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 2, 24, 160), expected);
+    assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 65536n, 40n, 160), -9);
+    assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 0n, 40n, 160), -3);
+    assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 2n, 31n, 160), -3);
+    for (const [size, expected] of [[31, -3], [41, -3], [4097, -3]]) {
+        data.setBigUint64(104, BigInt(size), true);
+        assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 2n, 40n, 160), expected);
     }
-    data.setUint32(88, 24, true); data.setUint8(104, 1);
-    assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 2, 24, 160), -7);
+    data.setBigUint64(104, 40n, true); data.setUint8(136, 1);
+    assert.equal(operations.pb_bloblog_append_begin(1n, 1, 24, 64, 2n, 40n, 160), -7);
     assert.equal(data.getBigUint64(512, true), 0n);
-    data.setUint8(104, 0);
-    const append = operations.pb_bloblog_append_begin(1n, 1, 24, 64, 2, 24, 160); assert(append > 0n);
-    new Uint8Array(memory.buffer, 128, 3).fill(9);
+    data.setUint8(136, 0);
+    const append = operations.pb_bloblog_append_begin(1n, 1, 24, 64, 2n, 40n, 160); assert(append > 0n);
+    new Uint8Array(memory.buffer, 224, 3).fill(9);
     new Uint8Array(memory.buffer, 160, 16).fill(8);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(sent, 1);
-    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 104, 552), -6);
+    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 104n, 552), -6);
     assert.equal(cachedLog(target, fixture.entry), 0);
     accept();
     await operations.data.wait();
-    assert.equal(operations.pb_bloblog_read_take(append >> 32n, Number(append & 0xffffffffn), 640, 1, 552), -8);
-    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 1, 552), -11);
-    const cursorLength = data.getUint32(552, true);
+    assert.equal(operations.pb_bloblog_read_take(append >> 32n, Number(append & 0xffffffffn), 640, 1n, 552), -8);
+    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 1n, 552), -11);
+    const cursorLength = data.getBigUint64(552, true);
     memory.grow(1); data = new DataView(memory.buffer);
-    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 104, 640), -3);
-    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 104, 552), 0);
-    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 104, 552), -8);
-    const read = operations.pb_bloblog_read_begin(1n, 1, 24, 640, cursorLength); assert(read > 0n);
+    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 104n, 640), -3);
+    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 104n, 552), 0);
+    assert.equal(operations.pb_bloblog_append_take(append >> 32n, Number(append & 0xffffffffn), 640, 104n, 552), -8);
+    const read = operations.pb_bloblog_read_begin(1n, 1, 24, 640, cursorLength, 0n); assert(read > 0n);
     await operations.data.wait();
-    assert.equal(operations.pb_bloblog_read_take(read >> 32n, Number(read & 0xffffffffn), 1024, 65645, 552), 0);
-    const countOffset = 1024 + 4 + data.getUint32(1024, true) + 1;
-    assert.equal(data.getUint32(countOffset, true), 2);
-    assert.equal(data.getUint32(countOffset + 4 + 55, true), 3);
-    assert.deepEqual([...new Uint8Array(memory.buffer, countOffset + 4 + 59, 3)], [0, 255, 128]);
+    data.setBigUint64(552, 0xffffffffffffffffn, true);
+    assert.equal(operations.pb_bloblog_read_take(read >> 32n, Number(read & 0xffffffffn), 1024, 0n, 552), -11);
+    const required = data.getBigUint64(552, true);
+    assert(required > 0n && required < 65536n);
+    assert.equal(operations.pb_bloblog_read_take(read >> 32n, Number(read & 0xffffffffn), 1024, required, 552), 0);
+    const countOffset = 1024 + 8 + Number(data.getBigUint64(1024, true)) + 1;
+    assert.equal(data.getBigUint64(countOffset, true), 2n);
+    const firstEntry = countOffset + 8;
+    assert.equal(data.getBigUint64(firstEntry + 55, true), 3n);
+    assert.deepEqual([...new Uint8Array(memory.buffer, firstEntry + 79, 3)], [0, 255, 128]);
 
     assert.equal(sent, 1);
     assert.equal(cachedLog(target, fixture.entry), 2);
 
     const denied = await storedHost(profile, [[1, fixture.snapshots.read_only], [65, fixture.backing]]);
     denied.register(fixture.entry);
-    const input = new Uint8Array(memory.buffer, 0, 176).slice();
+    const input = new Uint8Array(memory.buffer, 0, 240).slice();
     denied.handle(1, 1, fixture.entry);
-    assert.equal(denied.raw('pb_web_bloblog_append', input, 8, 64, 2, 24, 160), -2);
+    assert.equal(denied.raw('pb_web_bloblog_append', input, 8, 64, 2, 40, 160), -2);
+    operations.data.dispose(); work.endTurn();
+});
+
+test('a large binary log entry is verified before browser join or live checkpoint advances', async () => {
+    const fixture = JSON.parse(await readFile(new URL('../tests/log-authority-vectors.json', import.meta.url)));
+    const profile = bootstrap(fixture.volume, { personal: true });
+    profile.local = null; profile.root.owner = encodeId(new Uint8Array(16).fill(9)); profile.root.share_key_with_service = true;
+    const target = await storedHost(profile, [[1, fixture.snapshots.read_write], [65, fixture.backing]]);
+    const source = await storedHost(profile, [[1, fixture.snapshots.read_write]]);
+    target.register(fixture.entry);
+
+    // A canonical AP entry just above the guest's total retained-operation budget.
+    const length = 16 * 1024 * 1024 + 17, batch = new Uint8Array(63 + length);
+    const view = new DataView(batch.buffer);
+    const id = 'LTEDGq6SznhUAVinjM7RP7';
+    view.setUint32(0, 1, true);
+    batch.set(decodeId(fixture.entry, 15), 4);
+    batch.set(decodeId(id), 19);
+    view.setBigUint64(35, 1n, false);
+    view.setUint32(43, length, true);
+    batch.fill(7, 47, 63);
+    const payload = batch.subarray(63);
+    for (let i = 0; i < length; i++) payload[i] = i % 251;
+    const position = fixture.page.cursor.split('/');
+    position[4] = '1';
+    position[5] = id;
+    const page = { page: { cursor: position.join('/'), more: false, entries: [] },
+        policy_revision: receipt().policy_revision, source: receipt().source, database_clock: 1n };
+
+    const checkpoint = encoder.encode(JSON.stringify({ volume: fixture.volume, database: fixture.entry }));
+    const current = () => JSON.parse(decoder.decode(target.raw('pb_bloblog_checkpoint', checkpoint, checkpoint.length)));
+    for (const live of [false, true]) {
+        let backing;
+        if (!live) {
+            await prepare(target, profile);
+            await pull(source, target, 1, 100, true); await pull(source, target, 2, 101, true);
+            backing = await copyBacking(target, 65, 102);
+            target.call('pb_volume_register_backing', { entry: fixture.entry, slot: 102, replica_id: 113 });
+            assert.equal(JSON.parse(decoder.decode(target.raw('pb_volume_log_prepare', empty))), true);
+        }
+        const metadata = bloblogPage(page, fixture.volume, fixture.entry, live).bytes;
+        const input = new Uint8Array(metadata.length + batch.length);
+        input.set(metadata); input.set(batch, metadata.length);
+        const apply = live ? 'pb_bloblog_receive' : 'pb_volume_log_page';
+        const before = live ? current() : null;
+        input[input.length - 1] ^= 1;
+        assert(target.raw(apply, input, input.length, metadata.length) < 0);
+        if (live) assert.equal(current(), before);
+        input[input.length - 1] ^= 1;
+        const result = target.raw(apply, input, input.length, metadata.length);
+        assert(result instanceof Uint8Array);
+        if (live) {
+            assert.equal(current(), page.page.cursor);
+            assert(target.raw(apply, input, input.length, metadata.length) instanceof Uint8Array);
+        } else {
+            assert.equal(JSON.parse(decoder.decode(result)), page.page.cursor);
+            const validation = target.raw('pb_volume_log_validate', empty);
+            assert(validation instanceof Uint8Array, String(validation));
+            assert.equal(JSON.parse(decoder.decode(validation)), true);
+            assert.equal(target.host.exports.pb_volume_close_backing(), 0);
+            assert.equal(target.host.exports.pb_volume_validate(), 0);
+            assert.equal(target.host.exports.pb_volume_publish(), 0);
+            target.stores.set(120, await OpfsStore.open(backing, target.resources, async () => {}));
+            target.register(fixture.entry, fixture.volume, 120);
+        }
+    }
+
+    const memory = new WebAssembly.Memory({ initial: 2, maximum: 2 }), guest = new Uint8Array(memory.buffer);
+    const events = [], work = new GuestWork(events, () => target.host.exports);
+    work.beginTurn();
+    const operations = guestOperations({ memory: () => memory, host: () => target.host.exports, events, work,
+        readLog: (_entry, read) => read(), log() {}, submit() {} });
+    operations.refreshVolumes();
+    guest.set(target.handle(1, 1, fixture.entry), 8);
+
+    let cursorLength = 0, offset = 0;
+    const read = async offset => {
+        const operation = operations.pb_bloblog_read_begin(1n, 1, 24, 48, BigInt(cursorLength), BigInt(offset));
+        assert(operation > 0n);
+        await operations.data.wait();
+        assert.equal(operations.pb_bloblog_read_take(operation >> 32n, Number(operation & 0xffffffffn),
+            256, BigInt(guest.length - 256), 160), 0);
+        const size = Number(new DataView(guest.buffer).getBigUint64(160, true));
+        return new Uint8Array(guest.buffer, 256, size);
+    };
+    while (offset < length) {
+        const result = await read(offset);
+        const view = new DataView(result.buffer, result.byteOffset, result.byteLength);
+        cursorLength = Number(view.getBigUint64(0, true));
+        guest.set(result.subarray(8, 8 + cursorLength), 48);
+        const entry = 17 + cursorLength;
+        assert.equal(view.getBigUint64(entry - 8, true), 1n);
+        assert.equal(encodeId(result.subarray(entry + 15, entry + 31)), id);
+        assert.equal(view.getBigUint64(entry + 55, true), BigInt(length));
+        assert.equal(view.getBigUint64(entry + 63, true), BigInt(offset));
+        const size = Number(view.getBigUint64(entry + 71, true));
+        assert.equal(size, Math.min(65536, length - offset));
+        assert.deepEqual(result.subarray(entry + 79), payload.subarray(offset, offset + size));
+        offset += size;
+        assert.equal(result[8 + cursorLength], Number(offset < length));
+    }
+    const tail = await read(0);
+    assert.equal(new DataView(tail.buffer, tail.byteOffset).getBigUint64(9 + cursorLength, true), 0n);
     operations.data.dispose(); work.endTurn();
 });
 
@@ -369,13 +477,13 @@ test('compiled log preparation preserves authorized Append and archives pending 
         const backing = await copyBacking(target, 65, 102);
         target.call('pb_volume_register_backing', { entry: fixture.entry, slot: 102, replica_id: 113 });
         const received = bloblogPage({ page: fixture.page, policy_revision: receipt().policy_revision, source: receipt().source, database_clock: 1n }, fixture.volume, fixture.entry);
-        assert.equal(target.raw('pb_volume_log_page', received.bytes, received.bytes.length), -5,
+        assert.equal(target.raw('pb_volume_log_page', received.bytes, received.bytes.length, received.bytes.length), -5,
             'Receipt requires completed explicit preparation');
         for (let repeat = 0; repeat < 2; repeat++) {
             const result = target.raw('pb_volume_log_prepare', empty);
             assert.equal(JSON.parse(decoder.decode(result)), true);
         }
-        assert(target.raw('pb_volume_log_page', received.bytes, received.bytes.length) instanceof Uint8Array);
+        assert(target.raw('pb_volume_log_page', received.bytes, received.bytes.length, received.bytes.length) instanceof Uint8Array);
         assert.equal(JSON.parse(decoder.decode(target.raw('pb_volume_log_validate', empty))), true);
         assert.equal(target.host.exports.pb_volume_close_backing(), 0);
         await pull(source, target, 1, 100, true);
@@ -1222,13 +1330,16 @@ test('native log storage receives through compiled OPFS, preserving pending iden
     assert(original.host.exports.pb_volume_close_backing() < 0, 'A log cannot become ready before validation completes');
     await pull(remote, original, 1, 100, true); await pull(remote, original, 2, 101, true);
     assert.equal(JSON.parse(decoder.decode(original.raw('pb_volume_log_prepare', empty))), true);
-    const apply = page => {
+    const apply = (page, expectedError) => {
         const input = bloblogPage({ page, database_clock: 18446744073709551615n, policy_revision: 7n,
             source: { generation: encodeId(new Uint8Array(16).fill(0x55)), epoch: 9007199254740995n } }, fixture.volume, fixture.entry);
-        const result = original.raw('pb_volume_log_page', input.bytes, input.bytes.length);
+        const result = original.raw('pb_volume_log_page', input.bytes, input.bytes.length, input.bytes.length);
+        if (expectedError !== undefined) { assert.equal(result, expectedError); return; }
         assert(result instanceof Uint8Array); assert.equal(JSON.parse(decoder.decode(result)), page.cursor);
     };
-    apply({ ...fixture.pages[0], entries: fixture.pages[0].entries.toReversed() });
+    const first = fixture.pages[0], entries = first.entries;
+    apply({ ...first, entries: entries.toReversed() }, -3);
+    apply({ ...first, entries: [...entries.slice(0, -1).reverse(), entries.at(-1)] });
     apply(fixture.pages[0]); apply(fixture.pages[1]); apply(fixture.pages[1]);
     let calls = 0;
     for (;;) {

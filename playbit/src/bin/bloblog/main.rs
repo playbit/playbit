@@ -83,22 +83,28 @@ async fn append(command: &str, args: &[String]) -> Result<()> {
     let log = EntryId::parse(&args[2])?;
     let mut blobs = Vec::new();
     let append_id = Id::parse(&args[3])?;
+    let mut remaining = playbit::runtime::host::MAX_RETAINED_DATA_BYTES;
+    let over_budget = "LimitExceeded: append exceeds the engine's retained-memory budget";
     for arg in &args[4..] {
         let data = if command == "put" {
             arg.as_bytes().to_vec()
         } else {
+            let mut bytes = Vec::new();
             let reader: Box<dyn Read> = if arg == "-" {
                 Box::new(std::io::stdin())
             } else {
-                Box::new(std::fs::File::open(arg)?)
+                let file = std::fs::File::open(arg)?;
+                let length = file.metadata()?.len();
+                if length > remaining as u64 {
+                    return Err(over_budget.into());
+                }
+                bytes.try_reserve_exact(length as usize)?;
+                Box::new(file)
             };
-            let mut bytes = Vec::new();
-            reader.take(bloblog::MAX_BLOB_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+            reader.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
             bytes
         };
-        if data.len() > bloblog::MAX_BLOB_BYTES {
-            return Err("blob exceeds 32 KiB".into());
-        }
+        remaining = remaining.checked_sub(data.len()).ok_or(over_budget)?;
         blobs.push(data);
     }
     println!(

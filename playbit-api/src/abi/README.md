@@ -312,6 +312,8 @@ are unchanged; none may carry `OPTIONAL_EVENT_KIND_BIT` (`0x80000000`).
 `IdentityChanged` (`0x80000015`) uses advisory ID 21. Target zero and an
 empty payload tell a guest to reread the local display name from `identity.read`.
 For a live roster, call `pb_session` once at startup to start or reuse membership.
+A new session that has not opened its World or Shared data gains membership at
+its first named channel subscribe or publish.
 The first `presence.read` may be empty. Reread on the first and subsequent
 `PresenceChanged` events, which cover membership and participant display names.
 The [syscall reference](../../syscalls.md#events) defines their record tails.

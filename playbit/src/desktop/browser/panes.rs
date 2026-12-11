@@ -1,7 +1,9 @@
 //! Navigation and metadata stay above the independently scrolling preview or editor.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::scrollbar::Scrollbars;
 use crate::ui::desktop::zoom::length as ui;
+use playbit_api::ui::ThemeColor;
 
 // Fits a full 16-byte row, offset gutter, field padding and representation control.
 const BINARY_INSPECTOR_WIDTH: f32 = 352.;
@@ -23,6 +25,10 @@ impl Browser {
         {
             self.scrolling.reveal_entry = None;
         }
+        // A host's leading columns keep their own focus reveal; one scope around them
+        // and this browser would be wider than the host viewport and get centred.
+        let leading = self.leading.take();
+        let embedded = leading.is_some();
         let directories = self.directory_columns(window, active, cx);
         let metadata = self.permissions_column(active, cx).horizontal_focus_reveal_scope();
         let columns = self.scrolling.columns.read(cx).handle();
@@ -33,6 +39,7 @@ impl Browser {
             .w_full()
             .h(ui(upper_height))
             .flex_none()
+            .bg(rgba(theme().color(Role::WindowBackground).0))
             .child(
                 div()
                     .id("browser-columns")
@@ -40,6 +47,7 @@ impl Browser {
                     .flex()
                     .overflow_x_scroll()
                     .track_scroll(&columns)
+                    .children(leading)
                     .children(self.trash.clone())
                     .children(directories)
                     .child(div().flex_1().min_w_0().h_full())
@@ -57,7 +65,7 @@ impl Browser {
             .flex()
             .border_t_1()
             .border_color(super::super::theme::column_divider_color())
-            .bg(rgb(0xf6f6f6))
+            .bg(rgba(theme().color(Role::PanelBackground).0))
             .child(
                 div()
                     .id("browser-content")
@@ -73,7 +81,7 @@ impl Browser {
             .min_w_0()
             .flex()
             .flex_col()
-            .horizontal_focus_reveal_scope()
+            .when(!embedded, |panes| panes.horizontal_focus_reveal_scope())
             .text_size(ui(14.))
             .child(upper)
             .child(lower)
@@ -154,8 +162,10 @@ impl Browser {
             "No preview"
         };
         div().size_full().flex().items_center().justify_center().child(
-            self.text("no-preview", note, cx)
-                .text_color(gpui::black().alpha(if self.trash.is_some() { 0.44 } else { 0.2 })),
+            self.text("no-preview", note, cx).text_color(theme_color_or(
+                ThemeColor::TextSecondary,
+                gpui::black().alpha(if self.trash.is_some() { 0.44 } else { 0.2 }),
+            )),
         )
     }
 }

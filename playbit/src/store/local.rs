@@ -481,6 +481,10 @@ pub fn sync_staging(scratch: &Path) -> Result<kvdb::redb::FileStaging> {
 /// Bounded discardable receive journal. The caller owns its finite byte budget;
 /// no live database or durable receipt is replaced by this temporary file.
 pub fn sync_journal(scratch: &Path, max_bytes: usize) -> Result<kvdb::redb::FileStaging> {
+    Ok(kvdb::redb::FileStaging::with_capacity(sync_file(scratch)?, max_bytes)?)
+}
+
+pub(super) fn sync_file(scratch: &Path) -> Result<fs::File> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(scratch).map_err(io)?;
     let path = scratch.join(format!("sync-{}", Id::generate()?));
     let file = fs::OpenOptions::new()
@@ -491,7 +495,7 @@ pub fn sync_journal(scratch: &Path, max_bytes: usize) -> Result<kvdb::redb::File
         .open(&path)
         .map_err(io)?;
     fs::remove_file(&path).map_err(io)?;
-    Ok(kvdb::redb::FileStaging::with_capacity(file, max_bytes)?)
+    Ok(file)
 }
 /// Merge in one transaction, validating before committing any remote entries.
 /// Callers supplying a live destination must hold its operation lock.
@@ -3502,7 +3506,7 @@ pub(crate) fn device_account_id(public_key: &[u8]) -> Id {
     Id::from_bytes(blake3::hash(public_key).as_bytes()[..16].try_into().expect("account ID width"))
 }
 
-fn io(error: std::io::Error) -> Error {
+pub(super) fn io(error: std::io::Error) -> Error {
     Error::System(error.to_string())
 }
 fn hex(bytes: &[u8]) -> String {

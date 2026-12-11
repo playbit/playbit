@@ -37,7 +37,9 @@ impl Budget {
                     self.add(blob.len())?;
                 }
             }
-            O::BloblogRead { cursor, .. } | O::InspectBloblog { cursor, .. } => {
+            O::BloblogReadChunk { cursor, .. }
+            | O::BloblogRead { cursor, .. }
+            | O::InspectBloblog { cursor, .. } => {
                 if let Some(cursor) = cursor.as_ref() {
                     self.add(cursor.as_str().len())?;
                 }

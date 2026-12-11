@@ -1,6 +1,8 @@
 //! Selected session lifecycle, invitation sharing and local log observation.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::zoom::length as ui;
+use playbit_api::ui::ThemeColor;
 
 impl Shell {
     /// Register the open intent for a session this device holds and start it.
@@ -35,7 +37,7 @@ impl Shell {
             return Ok(());
         }
         if !self.launches.contains_key(&session) && !self.begin_launch(&session, cx) {
-            return Err("The session could not begin opening.");
+            return Err("Playbit couldn’t start opening the session.");
         }
         if self.pending_windows.get(&session).is_some_and(Option::is_some) {
             return Ok(());
@@ -92,7 +94,7 @@ impl Shell {
                     logs.receive(
                         &session,
                         log::Update::Notice(
-                            "Log observation unavailable. Select the session again to attach.",
+                            "Playbit couldn’t connect to the log. Select the session again.",
                         ),
                         cx,
                     )
@@ -263,7 +265,10 @@ impl Shell {
                         .flex_none()
                         .p(ui(8.))
                         .text_size(ui(12.))
-                        .text_color(rgba(0x00000099))
+                        .text_color(theme_color_or(
+                            ThemeColor::TextSecondary,
+                            gpui::rgba(0x00000099),
+                        ))
                         .child(self.host_text(HostText::LogNotice, notice, cx)),
                 )
             })

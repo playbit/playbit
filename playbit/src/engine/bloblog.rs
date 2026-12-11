@@ -3,9 +3,8 @@ use super::completion::Wake;
 use crate::engine::Result;
 use crate::network::ap::{ApConnection, operation::ServiceRequest, service_client as wire};
 use crate::store::{
-    Access, EntryId, Id, LocalStore, Session,
-    bloblog::{self, ReplicaPage},
-    object_contract::Permission,
+    Access, EntryId, Id, LocalStore, Session, bloblog, object_contract::Permission,
+    volume_index::EntryAddress,
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -73,6 +72,7 @@ pub(crate) async fn catch_up_log(
     let mut changed = false;
     loop {
         let request = ServiceRequest::GetBloblog {
+            binary: true,
             operation_id: Id::generate()?.to_string(),
             volume_id: volume.to_string(),
             session_id: session.map(|s| s.id.clone()),
@@ -80,15 +80,9 @@ pub(crate) async fn catch_up_log(
             log_id: log,
             cursor: cursor.as_ref().map(ToString::to_string),
         };
-        let response = wire::request(connection, &request).await?;
-        let receipt: ReplicaPage =
-            serde_json::from_value(response.data.ok_or("missing bloblog page")?)?;
-        receipt.cut()?;
-        let page = receipt.page;
-        bloblog::encode(&page.entries)?;
-        if page.more && (page.entries.is_empty() || cursor.as_ref() == Some(&page.cursor)) {
-            return Err("bloblog catch-up did not advance".into());
-        }
+        let received = wire::read_bloblog(connection, &request, &store).await?;
+        received.receipt.cut()?;
+        let page = received.receipt.page;
         let more = page.more;
         let after = cursor.replace(page.cursor.clone());
         let permit = slots.clone().acquire_owned().await?;
@@ -98,7 +92,15 @@ pub(crate) async fn catch_up_log(
 
         changed |= tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            receive_page(&store, &access, volume, log, after.as_ref(), &page, &completion)
+            receive_page(
+                &store,
+                &access,
+                EntryAddress { volume, entry: log },
+                after.as_ref(),
+                &page,
+                received.staged.as_ref(),
+                &completion,
+            )
         })
         .await??;
         if !more {
@@ -128,15 +130,23 @@ pub(crate) fn receive_entries(
 fn receive_page(
     store: &LocalStore,
     access: &Access,
-    volume: Id,
-    log: EntryId,
+    address: EntryAddress,
     after: Option<&bloblog::Cursor>,
     page: &bloblog::Page,
+    staged: Option<&bloblog::StagedEntry>,
     completion: &Wake,
 ) -> crate::store::Result<bool> {
+    let EntryAddress { volume, entry: log } = address;
     let receipt = bloblog::ApReceipt::Page { after, cursor: &page.cursor, more: page.more };
-    let data_changed =
-        receive_entries(store, access, volume, log, &page.entries, receipt, completion)?;
+    let result = if let Some(staged) = staged {
+        store.receive_staged_bloblog(access, volume, log, staged, receipt)
+    } else {
+        store.bloblog_receive_ap(access, volume, log, &page.entries, receipt)
+    };
+    if !matches!(result, Ok(false)) {
+        completion.notify();
+    }
+    let data_changed = result?;
     if store.bloblog_set_checkpoint_changed(access, volume, log, &page.cursor)? {
         // The admitted blocking owner outlives a canceled async waiter. Wake
         // after commit, before any later network page or aggregate can wait.
@@ -419,7 +429,9 @@ impl Calls {
             DataOperation::BloblogAppend { .. } => {
                 lease.append = Some(self.order.admit()?);
             }
-            DataOperation::BloblogRead { .. } | DataOperation::InspectBloblog { .. } => {}
+            DataOperation::BloblogReadChunk { .. }
+            | DataOperation::BloblogRead { .. }
+            | DataOperation::InspectBloblog { .. } => {}
             _ => return Err(Error::Unsupported),
         }
         Ok(Arc::new(lease))
@@ -438,6 +450,10 @@ pub(crate) async fn execute(
     use crate::runtime::host::{DataOperation, DataResult};
     use playbit_api::abi::syscall::Error;
     let volume = Id::from_bytes(call.volume);
+    let chunk = match &call.operation {
+        DataOperation::BloblogReadChunk { offset, .. } => Some(*offset),
+        _ => None,
+    };
     let inspect = matches!(call.operation, DataOperation::InspectBloblog { .. });
     match call.operation {
         DataOperation::BloblogAppend { log, append_id, blobs } => {
@@ -502,6 +518,7 @@ pub(crate) async fn execute(
             Ok(DataResult::BloblogAppended(cursor))
         }
         DataOperation::BloblogRead { log, cursor }
+        | DataOperation::BloblogReadChunk { log, cursor, .. }
         | DataOperation::InspectBloblog { log, cursor } => {
             let log = EntryId::from_bytes(log).map_err(crate::runtime::store_bridge::error)?;
             read(
@@ -512,6 +529,7 @@ pub(crate) async fn execute(
                     address: crate::store::volume_index::EntryAddress { volume, entry: log },
                     cursor,
                     allow_cached_end: inspect,
+                    chunk,
                 },
                 lease,
                 completion,
@@ -586,6 +604,39 @@ struct Read {
     address: crate::store::volume_index::EntryAddress,
     cursor: Option<bloblog::Cursor>,
     allow_cached_end: bool,
+    chunk: Option<u64>,
+}
+
+#[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+impl Read {
+    fn local(
+        &self,
+        store: &LocalStore,
+        access: &Access,
+    ) -> crate::store::Result<(crate::runtime::host::DataResult, bool)> {
+        use crate::runtime::host::DataResult;
+        let volume = self.address.volume;
+        let log = self.address.entry;
+        if let Some(offset) = self.chunk {
+            let frame =
+                store.bloblog_guest_read(access, volume, log, self.cursor.as_ref(), offset)?;
+            let empty = playbit_api::abi::bloblog::decode_page(&frame)
+                .map_err(|_| crate::store::Error::corrupt("invalid guest log frame"))?
+                .entries
+                .len()
+                == 0;
+            return Ok((DataResult::BloblogFrame(frame), empty));
+        }
+        let page = store.bloblog_get_limited(
+            access,
+            volume,
+            log,
+            self.cursor.as_ref(),
+            crate::runtime::host::MAX_RETAINED_DATA_BYTES as u64,
+        )?;
+        let empty = page.entries.is_empty();
+        Ok((DataResult::BloblogPage(page), empty))
+    }
 }
 
 #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
@@ -599,22 +650,22 @@ async fn read(
 ) -> crate::runtime::host::HostResult<crate::runtime::host::DataResult> {
     use crate::runtime::host::DataResult;
     use playbit_api::abi::syscall::Error;
-    let Read { address, cursor, allow_cached_end } = read;
-    let crate::store::volume_index::EntryAddress { volume, entry: log } = address;
+    let crate::store::volume_index::EntryAddress { volume, entry: log } = read.address;
+    let read = Arc::new(read);
     loop {
         let local = store.clone();
         let authority = access.clone();
-        let after = cursor.clone();
+        let request = read.clone();
         let retained = lease.clone();
         let (page, checkpoint, session) = tokio::task::spawn_blocking(move || {
             let _lease = retained;
-            let page = local.bloblog_get(&authority, volume, log, after.as_ref())?;
-            if !page.entries.is_empty() {
-                return Ok((page, None, None));
+            let (page, empty) = request.local(&local, &authority)?;
+            if !empty {
+                return Ok((Some(page), None, None));
             }
             let checkpoint = local.bloblog_checkpoint(&authority, volume, log)?;
             Ok::<_, crate::store::Error>((
-                page,
+                None,
                 checkpoint,
                 remote_session(&local, &authority, volume)?,
             ))
@@ -622,12 +673,12 @@ async fn read(
         .await
         .map_err(|_| Error::Internal)?
         .map_err(crate::runtime::store_bridge::error)?;
-        if !page.entries.is_empty() {
-            return Ok(DataResult::BloblogPage(page));
+        if let Some(page) = page {
+            return Ok(page);
         }
         // The local cursor and current read authority were checked above. Only
         // the inspector can accept this tail without confirmation from the AP.
-        if allow_cached_end && connection.is_none() {
+        if read.allow_cached_end && connection.is_none() {
             return Ok(DataResult::BloblogCachedEnd);
         }
         let connection = connection.as_ref().ok_or(Error::Unavailable)?;
@@ -642,6 +693,7 @@ async fn read(
             )
             .await?;
         let request = ServiceRequest::GetBloblog {
+            binary: true,
             operation_id: Id::generate().map_err(crate::runtime::store_bridge::error)?.to_string(),
             volume_id: volume.to_string(),
             log_id: log,
@@ -649,42 +701,35 @@ async fn read(
             build_id: session.as_ref().map(|s| s.resolved_build_id.clone()),
             cursor: checkpoint.as_ref().map(ToString::to_string),
         };
-        let response = wire::request(connection, &request)
+        let received = wire::read_bloblog(connection, &request, &store)
             .await
             .map_err(|error| operation_error(error.as_ref(), Permission::Read))?;
-        let receipt: ReplicaPage = serde_json::from_value(response.data.ok_or(Error::Internal)?)
-            .map_err(|_| Error::Internal)?;
-        receipt.cut().map_err(crate::runtime::store_bridge::error)?;
-        if receipt.page.more
-            && (receipt.page.entries.is_empty()
-                || checkpoint.as_ref() == Some(&receipt.page.cursor))
-        {
-            return Err(Error::Internal);
-        }
-        let more = receipt.page.more;
+        received.receipt.cut().map_err(crate::runtime::store_bridge::error)?;
+        let page = received.receipt.page;
+        let more = page.more;
         let local = store.clone();
         let authority = access.clone();
-        let after = cursor.clone();
+        let request = read.clone();
         let retained = lease.clone();
         let completion = completion.as_ref().ok_or(Error::Unavailable)?.clone();
-        let page = tokio::task::spawn_blocking(move || {
+        let (page, empty) = tokio::task::spawn_blocking(move || {
             let _lease = retained;
             receive_page(
                 &local,
                 &authority,
-                volume,
-                log,
+                EntryAddress { volume, entry: log },
                 checkpoint.as_ref(),
-                &receipt.page,
+                &page,
+                received.staged.as_ref(),
                 &completion,
             )?;
-            local.bloblog_get(&authority, volume, log, after.as_ref())
+            request.local(&local, &authority)
         })
         .await
         .map_err(|_| Error::Internal)?
         .map_err(crate::runtime::store_bridge::error)?;
-        if !page.entries.is_empty() || !more {
-            return Ok(DataResult::BloblogPage(page));
+        if !empty || !more {
+            return Ok(page);
         }
     }
 }
@@ -749,17 +794,46 @@ mod tests {
         let page = bloblog::Page { entries, cursor, more: false };
         let completion = super::super::completion::Completion::unix().unwrap();
         let before = store.delivery_revision();
-        assert!(receive_page(&store, &access, volume, log, None, &page, &completion.wake).is_err());
+        assert!(
+            receive_page(
+                &store,
+                &access,
+                EntryAddress { volume, entry: log },
+                None,
+                &page,
+                None,
+                &completion.wake
+            )
+            .is_err()
+        );
         assert!(completion.drain().unwrap());
         assert!(store.delivery_scope_revision(before, &[volume]).1.is_some());
         assert_eq!(store.bloblog_get(&access, volume, log, None).unwrap().entries, page.entries);
         let page = store.bloblog_get(&access, volume, log, None).unwrap();
         assert!(
-            !receive_page(&store, &access, volume, log, None, &page, &completion.wake).unwrap()
+            !receive_page(
+                &store,
+                &access,
+                EntryAddress { volume, entry: log },
+                None,
+                &page,
+                None,
+                &completion.wake
+            )
+            .unwrap()
         );
         assert!(completion.drain().unwrap(), "the new checkpoint still wakes its consumer");
         assert!(
-            !receive_page(&store, &access, volume, log, None, &page, &completion.wake).unwrap()
+            !receive_page(
+                &store,
+                &access,
+                EntryAddress { volume, entry: log },
+                None,
+                &page,
+                None,
+                &completion.wake
+            )
+            .unwrap()
         );
         assert!(!completion.drain().unwrap(), "identical data and receipt stay idle");
     }
@@ -842,10 +916,10 @@ mod tests {
             let result = receive_page(
                 &worker_store,
                 &worker_access,
-                volume,
-                log,
+                EntryAddress { volume, entry: log },
                 None,
                 &worker_page,
+                None,
                 &worker_completion,
             );
             finished.send(result).unwrap();
@@ -866,8 +940,16 @@ mod tests {
         assert_ne!(engine.change_token(), before, "blocking receipt owner must wake after commit");
         assert!(engine.network.received.drain().is_empty());
         assert!(
-            !receive_page(&store, &access, volume, log, None, &page, &engine.completion.wake)
-                .unwrap()
+            !receive_page(
+                &store,
+                &access,
+                EntryAddress { volume, entry: log },
+                None,
+                &page,
+                None,
+                &engine.completion.wake
+            )
+            .unwrap()
         );
         assert!(!engine.completion.drain().unwrap(), "identical page must not wake again");
     }
@@ -890,7 +972,16 @@ mod tests {
         let before = store.payload_size(&access, volume, Some(log), &cancelled).unwrap();
         let completion = super::super::completion::Completion::unix().unwrap();
         assert!(
-            !receive_page(&store, &access, volume, log, None, &page, &completion.wake).unwrap()
+            !receive_page(
+                &store,
+                &access,
+                EntryAddress { volume, entry: log },
+                None,
+                &page,
+                None,
+                &completion.wake
+            )
+            .unwrap()
         );
         assert!(completion.drain().unwrap());
         assert!(store.payload_size(&access, volume, Some(log), &cancelled).unwrap() > before);
@@ -901,7 +992,16 @@ mod tests {
         assert_eq!(store.bloblog_get(&access, volume, log, None).unwrap().entries, page.entries);
         let receipt = store.delivery_provider_revision(None, None).0;
         assert!(
-            !receive_page(&store, &access, volume, log, None, &page, &completion.wake).unwrap()
+            !receive_page(
+                &store,
+                &access,
+                EntryAddress { volume, entry: log },
+                None,
+                &page,
+                None,
+                &completion.wake
+            )
+            .unwrap()
         );
         assert!(!completion.drain().unwrap());
         assert_eq!(store.delivery_provider_revision(None, None).0, receipt);

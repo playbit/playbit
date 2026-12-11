@@ -101,7 +101,7 @@ final class ProviderClient {
                         }
                         if message.contains("version changed"), fields["op"] as? String != "fetch" {
                             throw NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileWriteFileExists.rawValue,
-                                userInfo: [NSLocalizedDescriptionKey: "This item changed in Playbit. Your local changes have been kept; copy them to a new file to resolve the conflict."])
+                                userInfo: [NSLocalizedDescriptionKey: "This item changed in Playbit. Your local edits are still here. Copy them to a new file to keep both versions."])
                         }
                         if message.contains("denied"), !message.contains("signed in") {
                             let reading = ["list", "scan", "item", "fetch", "anchor"].contains(fields["op"] as? String ?? "")

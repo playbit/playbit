@@ -77,7 +77,7 @@ fn signing_hash(code: &SecStaticCode) -> Result<[u8; 20]> {
     // SAFETY: live code object; successful copy returns an owned dictionary.
     let status = unsafe { SecCodeCopySigningInformation(code.as_concrete_TypeRef(), 2, &mut info) };
     if status != 0 || info.is_null() {
-        return Err(format!("Cannot inspect runtime signature ({status})").into());
+        return Err(format!("Playbit couldn’t check runtime signature ({status}).").into());
     }
     let info: CFDictionary<CFString, CFType> =
         unsafe { CFDictionary::wrap_under_create_rule(info) };

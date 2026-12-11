@@ -1,9 +1,11 @@
 //! Account menu commands and account-name editing.
 use super::*;
+use crate::desktop::theme::{color as theme_color, color_or as theme_color_or};
 use crate::ui::desktop::zoom::length as ui;
 use crate::{release_channel::ReleaseChannel, runtime::MenuEntry};
 use gpui::Focusable;
 use playbit_api::ui::MenuIcon;
+use playbit_api::ui::ThemeColor;
 
 impl Shell {
     pub(super) fn edit_display_name(&mut self, cx: &mut Context<Self>) {
@@ -51,6 +53,7 @@ impl Shell {
                         cx.dispatch_action(&super::update::Upgrade);
                     }
                 }),
+                8 => host.update(cx, |host, cx| host.show_whats_new(cx)),
                 9 => host.update(cx, |host, cx| {
                     let enabled = !host.ap_status.read(cx).work_offline();
                     host.send_action(Request::WorkOffline { enabled }, cx);
@@ -75,17 +78,19 @@ impl Shell {
             disabled,
             destructive: false,
         };
+        // Offline mode has no signed-in account and never connects.
+        let offline = self.offline_mode;
         let mut items = vec![
             item(0, name, MenuIcon::Avatar, true),
-            item(2, "Change Name...", MenuIcon::Signature, false),
+            item(2, "Change Display Name…", MenuIcon::Signature, offline),
             item(1, "Copy Account Info", MenuIcon::Copy, self.account_id.is_empty()),
-            item(3, "Sign Out...", MenuIcon::ExitRight, false),
+            item(3, "Sign Out…", MenuIcon::ExitRight, offline),
             MenuEntry::Action {
                 id: 9,
                 icon: None,
                 label: "Work Offline".into(),
                 checked: Some(self.ap_status.read(cx).work_offline()),
-                disabled: !self.ap_status.read(cx).known(),
+                disabled: offline || !self.ap_status.read(cx).known(),
                 destructive: false,
             },
             MenuEntry::Separator,
@@ -94,7 +99,7 @@ impl Shell {
             items.push(MenuEntry::Action {
                 id: 7,
                 icon: None,
-                label: "Env: testing".into(),
+                label: "Environment: Testing".into(),
                 checked: None,
                 disabled: true,
                 destructive: false,
@@ -103,7 +108,15 @@ impl Shell {
         }
         items.extend([
             item(4, "Documentation", MenuIcon::OpenBook, false),
-            item(5, "Feedback in Discord", MenuIcon::Talk, false),
+            MenuEntry::Action {
+                id: 8,
+                icon: Some(crate::runtime::MenuGlyph::Asset("give")),
+                label: "What's New".into(),
+                checked: None,
+                disabled: false,
+                destructive: false,
+            },
+            item(5, "Give Feedback on Discord", MenuIcon::Talk, false),
         ]);
         if update_ready {
             items.push(MenuEntry::Action {
@@ -144,7 +157,7 @@ impl Shell {
             "ap_hostname": self.ap_status.read(cx).hostname().unwrap_or(channel.ap_hostname())})
         .to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(json));
-        self.show_visual_bell("Account info copied to clipboard", "menu-check", cx);
+        self.show_visual_bell("Account information copied", "menu-check", cx);
     }
 
     pub(super) fn open_name_dialog(&mut self, cx: &mut Context<Self>) {
@@ -265,19 +278,22 @@ impl Shell {
         editor.update(cx, |editor, _| editor.set_enabled(self.recovery_busy.is_none()));
         let valid = account_form::display_name(editor.read(cx).text());
         let buttons = self.name_dialog_buttons(valid, cx);
+        let title = self.host_text(HostText::NameDialogTitle, "Change Display Name", cx);
+        let custom = theme::has_custom_palette();
         let panel = div()
             .w(ui(323.))
             .h(ui(104.))
             .mb(ui(48.))
             .rounded(ui(16.))
-            .bg(gpui::rgb(0xececec))
+            .bg(theme_color_or(ThemeColor::WindowBackground, gpui::rgb(0xececec)))
+            .when(custom, |v| v.border_1().border_color(theme_color(ThemeColor::Separator)))
             .flex()
             .flex_col()
             // GPUI uses Gaussian sigma. Match Figma's rasterized 54 pt / 1 pt
             // blurs, including the finite falloff of its blur filter.
             .shadow(vec![
                 gpui::BoxShadow {
-                    color: gpui::rgba(0x000000cc).into(),
+                    color: theme_color_or(ThemeColor::Shadow, gpui::rgba(0x000000cc)),
                     offset: gpui::point(
                         crate::ui::desktop::zoom::scaled(window, 0.),
                         crate::ui::desktop::zoom::scaled(window, 0.),
@@ -286,7 +302,7 @@ impl Shell {
                     spread_radius: crate::ui::desktop::zoom::scaled(window, 0.),
                 },
                 gpui::BoxShadow {
-                    color: gpui::rgba(0x0000004d).into(),
+                    color: theme_color_or(ThemeColor::Shadow, gpui::rgba(0x0000004d)),
                     offset: gpui::point(
                         crate::ui::desktop::zoom::scaled(window, 0.),
                         crate::ui::desktop::zoom::scaled(window, 18.),
@@ -306,8 +322,10 @@ impl Shell {
                     .text_size(ui(14.))
                     .line_height(ui(24.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(gpui::rgb(0x555555))
-                    .child(
+                    .text_color(theme_color_or(ThemeColor::Text, gpui::rgb(0x555555)))
+                    .child(if custom {
+                        title
+                    } else {
                         div()
                             .relative()
                             .child(
@@ -317,12 +335,8 @@ impl Shell {
                                     .text_color(gpui::white())
                                     .child("Change Display Name"),
                             )
-                            .child(self.host_text(
-                                HostText::NameDialogTitle,
-                                "Change Display Name",
-                                cx,
-                            )),
-                    ),
+                            .child(title)
+                    }),
             )
             .child(
                 div()
@@ -338,7 +352,7 @@ impl Shell {
                             .line_height(ui(16.))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .letter_spacing(crate::ui::desktop::zoom::scaled(window, 0.11))
-                            .text_color(gpui::rgba(0x000000e6))
+                            .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000e6)))
                             .child(self.host_text(HostText::NameDialogLabel, "Name:", cx)),
                     )
                     .child(div().flex_1().min_w_0().mx(ui(1.)).child(editor)),
@@ -350,7 +364,7 @@ impl Shell {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(gpui::rgba(0xababab99))
+                .bg(theme::scrim_color(gpui::rgba(0xababab99)))
                 .font_family(UI_FONT_FAMILY)
                 .flex()
                 .items_center()
@@ -382,6 +396,7 @@ impl Shell {
         div()
             .size_full()
             .relative()
+            .when(theme::has_custom_palette(), |v| v.text_color(theme_color(ThemeColor::Text)))
             .child(gpui::inert(background))
             .child(overlay)
             .into_any_element()
@@ -392,6 +407,7 @@ impl Shell {
 pub(super) fn dialog_action(action: &dyn gpui::Action) -> bool {
     action.name().starts_with("archipelago_text_editor::")
         || action.name().starts_with("playbit_zoom::")
+        || action.name().starts_with("playbit_appearance::")
 }
 
 #[cfg(test)]
@@ -416,7 +432,7 @@ mod tests {
                         MenuEntry::Separator,
                         MenuEntry::Action { label, disabled: true, checked: None, .. },
                         MenuEntry::Separator,
-                    ] if label == "Env: testing"));
+                    ] if label == "Environment: Testing"));
                     &menu[3]
                 };
                 assert!(

@@ -55,14 +55,14 @@ fn admit(file: &mut File) -> Result<usize> {
     // Reject a ZIP64 locator even if a forged classic footer advertises small
     // counts. Otherwise ZipArchive could allocate from the ZIP64 count first.
     if offset >= 20 && tail[offset - 20..].starts_with(b"PK\x06\x07") {
-        return Err("ZIP64 updates are unsupported".into());
+        return Err("Playbit can’t install updates in ZIP64 format.".into());
     }
     admit_directory(file, directory_start, directory_size, count)?;
     file.seek(SeekFrom::Start(0))?;
     let mut signature = [0; 4];
     file.read_exact(&mut signature)?;
     if signature != *b"PK\x03\x04" {
-        return Err("Prepended update ZIP content".into());
+        return Err("The update contains extra data before the ZIP archive.".into());
     }
     file.seek(SeekFrom::Start(0))?;
     Ok(count as usize)
@@ -127,7 +127,7 @@ fn admit_entries(zip: &mut zip::ZipArchive<File>) -> Result<()> {
         }
         expanded = expanded.checked_add(entry.size()).ok_or("Update ZIP size overflow")?;
         if expanded > MAX_EXPANDED {
-            return Err("Expanded update exceeds limit".into());
+            return Err("The update is too large to install after extraction.".into());
         }
     }
     for file in files {
@@ -173,7 +173,7 @@ fn unpack(zip: &mut zip::ZipArchive<File>, directory: &Path) -> Result<()> {
             count += n as u64;
             total += n as u64;
             if count > declared || total > MAX_EXPANDED {
-                return Err("Update ZIP expanded beyond its declared size".into());
+                return Err("The update is larger than declared when extracted.".into());
             }
             output.write_all(&buffer[..n])?;
         }

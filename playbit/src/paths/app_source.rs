@@ -53,5 +53,5 @@ fn key(app: &package::AppIdentity) -> package::Result<String> {
     if !package::valid_app_id(&app.app_id) {
         return Err("invalid app ID".into());
     }
-    Ok(format!("{}_{}", app.publisher, app.app_id))
+    Ok(format!("{}_{}", app.publisher, app.filesystem_app_id()))
 }

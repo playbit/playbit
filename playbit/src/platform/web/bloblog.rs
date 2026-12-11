@@ -35,7 +35,7 @@ pub extern "C" fn pb_web_bloblog_append(
     stride: u32,
     append_id: u32,
 ) -> i32 {
-    let status = super::operations::call(|host, memory| {
+    let status = super::operations::call_with_limit(super::INPUT_LIMIT, |host, memory| {
         let (volume, entry) =
             host.entry_handle(memory, entry, crate::runtime::host::DataKind::BloblogAppend)?;
         let (volume, database, entry) = open(
@@ -44,7 +44,12 @@ pub extern "C" fn pb_web_bloblog_append(
             LogAccess::Append,
         )?;
         let blobs = crate::runtime::linear_memory::input::bloblog_blobs(
-            memory, blobs, count, stride, None,
+            memory,
+            blobs,
+            count,
+            stride,
+            None,
+            crate::runtime::host::MAX_RETAINED_DATA_BYTES,
         )?;
         if append_id == 0 {
             return Err(Error::InvalidArgument);
@@ -80,7 +85,7 @@ pub extern "C" fn pb_web_bloblog_append(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pb_web_bloblog_read(entry: u32, cursor: u32, length: u32) -> i32 {
+pub extern "C" fn pb_web_bloblog_read(entry: u32, cursor: u32, length: u32, offset: u64) -> i32 {
     let status = super::operations::call(|host, memory| {
         let (volume, entry) =
             host.entry_handle(memory, entry, crate::runtime::host::DataKind::BloblogRead)?;
@@ -100,26 +105,19 @@ pub extern "C" fn pb_web_bloblog_read(entry: u32, cursor: u32, length: u32) -> i
                     .map_err(store_error)?,
             )
         };
-        let page = Log {
+        let frame = Log {
             database: &*database,
             volume: volume.id,
             entry,
             encryption_key: None,
             now: unsafe { now() } as u64,
         }
-        .get_committed(cursor.as_ref())
+        .guest_read(cursor.as_ref(), offset)
         .map_err(store_error)?;
-        publish_guest(crate::runtime::host::DataResult::BloblogPage(page))
+        *OUTPUT.lock().expect("output lock") = frame;
+        Ok(())
     });
     if status != 0 { status } else { OUTPUT.lock().expect("mutex is not poisoned").len() as i32 }
-}
-
-fn publish_guest(result: crate::runtime::host::DataResult) -> Result<()> {
-    let length = result.bloblog_output_bytes()?;
-    let mut output = OUTPUT.lock().expect("mutex is not poisoned");
-    output.resize(length, 0);
-    result.encode_bloblog(&mut output)?;
-    Ok(())
 }
 
 fn open(
@@ -206,10 +204,11 @@ pub extern "C" fn pb_bloblog_checkpoint(length: usize) -> i32 {
     })
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn pb_bloblog_receive(length: usize) -> i32 {
-    call(length, 384 * 1024, |host, bytes| {
-        let page: Page = serde_json::from_slice(bytes).map_err(map_error)?;
-        page.receipt.cut().map_err(store_error)?;
+pub extern "C" fn pb_bloblog_receive(length: usize, metadata_length: usize) -> i32 {
+    call(length, INPUT_LIMIT, |host, bytes| {
+        let (metadata, batch) = split_page(bytes, metadata_length)?;
+        let mut page: Page = serde_json::from_slice(metadata).map_err(map_error)?;
+        complete_page(&mut page.receipt, batch)?;
         let (volume, database, entry) = open(host, &page.address, LogAccess::Replica)?;
         Log {
             database: &*database,
@@ -223,6 +222,51 @@ pub extern "C" fn pb_bloblog_receive(length: usize) -> i32 {
         Ok(Vec::new())
     })
 }
+pub(super) fn split_page(bytes: &[u8], metadata_length: usize) -> Result<(&[u8], &[u8])> {
+    let (metadata, batch) =
+        bytes.split_at_checked(metadata_length).ok_or(Error::InvalidArgument)?;
+    let limit = if batch.is_empty() { LIMIT } else { 4096 };
+    if metadata.len() > limit {
+        return Err(Error::LimitExceeded);
+    }
+    Ok((metadata, batch))
+}
+
+pub(super) fn complete_page(receipt: &mut ReplicaPage, batch: &[u8]) -> Result<()> {
+    receipt.cut().map_err(store_error)?;
+    if batch.is_empty()
+        && !receipt.page.entries.is_empty()
+        && !crate::store::bloblog::fits_released_batch(&receipt.page.entries)
+    {
+        return Err(Error::LimitExceeded);
+    }
+    if !batch.is_empty() {
+        if !receipt.page.entries.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let count =
+            u32::from_le_bytes(*batch.first_chunk().ok_or(Error::InvalidArgument)?) as usize;
+        if count == 0
+            || count > crate::store::bloblog::PAGE_ENTRIES
+            || (count > 1 && batch.len() > crate::store::bloblog::PAGE_BYTES)
+        {
+            return Err(Error::LimitExceeded);
+        }
+        receipt.page.entries = crate::store::bloblog::decode(batch).map_err(store_error)?;
+    }
+    if let Some(last) = receipt.page.entries.last() {
+        let (_, log, _, _, id) =
+            crate::store::bloblog::Cursor::fields(receipt.page.cursor.as_str())
+                .map_err(store_error)?;
+        if (last.log, last.id) != (log, id) {
+            return Err(Error::InvalidArgument);
+        }
+    } else if receipt.page.more {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
 pub(super) fn receive_inline(host: &Host, address: &Address, bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() || bytes.len() > crate::store::bloblog::INLINE_BYTES {
         return Err(Error::InvalidArgument);

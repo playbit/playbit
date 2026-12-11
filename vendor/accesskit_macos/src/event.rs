@@ -259,6 +259,16 @@ impl TreeChangeHandler for EventGenerator {
             return;
         }
         let node_id = new_node.id();
+        if new_node.role() == Role::TreeItem {
+            let notification = match (old_node.data().is_expanded(), new_node.data().is_expanded()) {
+                (Some(false), Some(true)) => Some(unsafe { NSAccessibilityRowExpandedNotification }),
+                (Some(true), Some(false)) => Some(unsafe { NSAccessibilityRowCollapsedNotification }),
+                _ => None,
+            };
+            if let Some(notification) = notification {
+                self.events.push(QueuedEvent::Generic { node_id, notification });
+            }
+        }
         let old_wrapper = NodeWrapper(old_node);
         let new_wrapper = NodeWrapper(new_node);
         if old_wrapper.title() != new_wrapper.title() {

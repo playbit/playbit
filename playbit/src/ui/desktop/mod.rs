@@ -26,7 +26,9 @@ pub(crate) fn bundled_example_dir(app_id: &str) -> std::io::Result<std::path::Pa
         .and_then(std::path::Path::parent)
         .filter(|path| path.ends_with("Contents"))
         .ok_or_else(|| {
-            std::io::Error::other("Open the example from a complete Playbit.app installation")
+            std::io::Error::other(
+                "To open this example, use a complete installation of Playbit.app.",
+            )
         })?;
     Ok(contents.join("Resources/examples").join(app_id))
 }
@@ -39,8 +41,31 @@ pub mod alert;
 #[cfg(target_os = "macos")]
 pub mod appearance;
 
+#[cfg(target_os = "macos")]
+pub(crate) use appearance::{has_custom_management_theme, uses_management_light_style};
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn has_custom_management_theme() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn uses_management_light_style() -> bool {
+    false
+}
+
 #[cfg(all(target_os = "macos", feature = "connected-engine"))]
 pub mod sign_in;
+
+#[cfg(all(target_os = "macos", feature = "connected-engine"))]
+fn is_sign_in_window(window: &gpui::Window) -> bool {
+    window.window_handle().downcast::<sign_in::SignIn>().is_some()
+}
+
+#[cfg(not(all(target_os = "macos", feature = "connected-engine")))]
+fn is_sign_in_window(_: &gpui::Window) -> bool {
+    false
+}
 
 pub fn text_accessibility_node(
     text: &str,

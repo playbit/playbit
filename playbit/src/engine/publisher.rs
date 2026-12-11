@@ -1554,7 +1554,7 @@ impl Actor {
         if status.closed.is_some() {
             self.status = status;
             self.signals.private_feeds.gap();
-            self.fail("committed-change feed closed; reopen required");
+            self.fail("The connection for saved changes closed. Reopen Playbit to reconnect.");
             self.signals.notices.lock().expect("mutex is not poisoned").observed = Some(status);
             return;
         }

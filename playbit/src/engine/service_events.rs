@@ -25,10 +25,10 @@ impl StopReason {
     pub fn message(self) -> &'static str {
         match self {
             Self::SelectedBuildChanged => {
-                "The app's selected build changed. Reload saved data to use the new build. Earlier accepted changes may have persisted; no input was repeated."
+                "This app now uses a different build. Reload your saved data to use it. Earlier changes may have been saved. Playbit didn’t repeat any actions."
             }
             Self::ContextUnavailable => {
-                "The app's data context is no longer available. Reload saved data after access or engine recovery. Earlier accepted changes may have persisted; no input was repeated."
+                "The app can’t access its data. Reload your saved data after access is restored or the engine recovers. Earlier changes may have been saved. Playbit didn’t repeat any actions."
             }
         }
     }

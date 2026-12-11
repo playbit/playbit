@@ -22,6 +22,20 @@ borrows that turn’s input; submitting it retains the scene buffer for reuse.
 Read the starter before replacing it: its event loop, asynchronous operations,
 and docdb schema form a working example.
 
+`pb init --template canvas` creates a starter for games and other drawn
+interfaces instead. It submits a `viewport_canvas` with `CanvasFrames::Continuous`,
+advances a fixed-step simulation by the elapsed time of each Frame event, reads
+keys and pointers as window input, and draws a `CanvasPixels` framebuffer at a
+whole-number scale. `pb init --template multiplayer` adds `src/room.rs`. It subscribes to a
+session channel and retries until that succeeds, orders the members from
+presence by instance ID, and treats the first as the leader. The leader
+simulates and publishes snapshots; the others publish their controls. The
+starter draws its canvas over the whole window, beneath a transparent titlebar,
+and shows the player count and each member's display name. The canvas starter
+declares a `root` volume alone and the multiplayer starter an empty `session`
+volume. Both list their host features in `playbit.toml`.
+The room is project source to extend, not an SDK module.
+
 Use the semantic controls in the installed `ui` module; they render as native
 controls. Check the available layout and image methods in that source rather
 than importing another GUI framework. Keep event targets stable across redraws.
@@ -117,8 +131,20 @@ Use `pb session instances SESSION` to identify the running GUI owner. Read
 the scene with `pb frame` and capture the actual rendered window with
 `pb screenshot SESSION window.png --instance INSTANCE`. Use `pb input --help`
 for keyboard transitions and pointer gestures in canvas-local coordinates.
+Separate commands are hundreds of milliseconds apart. For timed input, such as
+a held key or overlapping keys in a game, use `pb input SESSION key KEY --hold 300ms`
+or `pb input SESSION script FILE`, whose lines are input steps, `wait 450ms`
+and `screenshot FILE.png`.
 Playbit MCP exposes `playbit_gui` with `instance-list`, `key-input`,
-`pointer-input` and `screenshot` operations. Its screenshot response contains a
-PNG image. Read guest diagnostics with `pb logs`. Reopen the retained session to verify persistence. Test failures
+`pointer-input`, `screenshot` and timed `input-sequence` operations. Its
+screenshot response contains a PNG image. Read guest diagnostics with `pb logs`. Reopen the retained session to verify persistence. Test failures
 and cancellation relevant to the app, and distinguish verified behavior from
 anything needing unavailable platform capabilities.
+
+A window that other windows cover completely gets no frames and does not
+repaint. `pb input` then shows no effect and `pb screenshot` returns the last
+image the window painted, with no error. The window does not need focus, and
+`pb join --background` opens one without taking it, but part of it must stay
+uncovered. Offset several instance windows so that none hides another. When a
+screenshot does not change after input, suspect a covered window before the
+app, and ask the user to keep the test windows uncovered.

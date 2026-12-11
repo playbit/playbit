@@ -6,10 +6,37 @@ use gpui::{rgba, svg};
 
 pub(crate) const ROW_HEIGHT: f32 = 24.;
 
-/// The first column follows the store's ascending key order; this is an indicator, not an action.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Column {
+    SortedKey,
+    Name,
+    RecordId,
+}
+
+impl Column {
+    fn width(self) -> f32 {
+        match self {
+            Self::SortedKey => 104.,
+            Self::Name => 132.,
+            Self::RecordId => 164.,
+        }
+    }
+}
+
+pub(crate) struct Cells {
+    pub values: [SharedString; 2],
+    pub binary_value: bool,
+}
+
 #[cfg(any(feature = "desktop", test))]
-pub(crate) fn header([key, value]: [Div; 2], window: &Window) -> Div {
+pub(crate) fn header([key, value]: [Div; 2], column: Column, window: &Window) -> Div {
     let sp = |value| zoom::pixels(window, value);
+    use playbit_api::ui::ThemeColor as Role;
+    #[cfg(target_os = "macos")]
+    let theme = super::appearance::management_theme();
+    #[cfg(not(target_os = "macos"))]
+    let theme: Option<playbit_api::ui::Theme> = None;
+    let color = |role, fallback| rgba(theme.as_ref().map_or(fallback, |theme| theme.color(role).0));
     div()
         .relative()
         .w_full()
@@ -28,7 +55,7 @@ pub(crate) fn header([key, value]: [Div; 2], window: &Window) -> Div {
         .child(
             div()
                 .debug_selector(|| "table-key-header".into())
-                .w(sp(104.))
+                .w(sp(column.width()))
                 .flex_none()
                 .h(sp(24.))
                 .flex()
@@ -37,17 +64,19 @@ pub(crate) fn header([key, value]: [Div; 2], window: &Window) -> Div {
                 .pr(sp(4.))
                 .py(sp(4.))
                 .border_r(sp(1.))
-                .border_color(rgba(0x0000001a))
+                .border_color(color(Role::Separator, 0x0000001a))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgba(0x000000e6))
+                .text_color(color(Role::Text, 0x000000e6))
                 .child(key.flex_1().min_w_0().truncate())
-                .child(
-                    svg()
-                        .path("table-sort-ascending")
-                        .size(sp(16.))
-                        .flex_none()
-                        .text_color(rgba(0x000000e6)),
-                ),
+                .when(column == Column::SortedKey, |cell| {
+                    cell.child(
+                        svg()
+                            .path("table-sort-ascending")
+                            .size(sp(16.))
+                            .flex_none()
+                            .text_color(color(Role::Text, 0x000000e6)),
+                    )
+                }),
         )
         .child(
             div()
@@ -60,15 +89,22 @@ pub(crate) fn header([key, value]: [Div; 2], window: &Window) -> Div {
                 .pr(sp(4.))
                 .py(sp(4.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgba(0x00000066))
+                .text_color(color(Role::TextSecondary, 0x00000066))
                 .child(value.flex_1().min_w_0().truncate()),
         )
-        .child(div().absolute().bottom_0().left_0().right_0().h(sp(1.)).bg(rgba(0x0000001a)))
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(sp(1.))
+                .bg(color(Role::Separator, 0x0000001a)),
+        )
 }
 
 pub(crate) fn row(
-    [key, value]: [SharedString; 2],
-    binary_value: bool,
+    cells: &Cells,
     foreground: Hsla,
     background: Option<Hsla>,
     focus: Option<Hsla>,
@@ -76,35 +112,12 @@ pub(crate) fn row(
     window: &Window,
 ) -> Div {
     let sp = |value| zoom::pixels(window, value);
+    let key = div().min_w_0().flex_1().text_ellipsis().child(cells.values[0].clone());
+    let value = value_cell(cells.values[1].clone(), cells.binary_value, accessory, window);
     div().w_full().h(sp(ROW_HEIGHT)).px(sp(4.)).child(
-        div()
-            .debug_selector(|| "table-row-content".into())
-            .relative()
-            .w_full()
-            .h(sp(ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .gap(sp(8.))
-            .px(sp(8.))
-            .rounded(sp(4.))
-            .font_family(UI_FONT_FAMILY)
-            .text_size(sp(11.))
-            .line_height(sp(16.))
-            .letter_spacing(zoom::scaled(window, 0.11))
+        row_content(Column::SortedKey, key, value, window)
             .text_color(foreground)
             .when_some(background, |row, color| row.bg(color))
-            .child(
-                div()
-                    .debug_selector(|| "table-key-cell".into())
-                    .w(sp(104.))
-                    .flex_none()
-                    .h(sp(ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(div().min_w_0().flex_1().text_ellipsis().child(key)),
-            )
-            .child(value_cell(value, binary_value, accessory, window))
             .when_some(focus, |row, color| {
                 row.child(
                     div()
@@ -117,6 +130,37 @@ pub(crate) fn row(
                 )
             }),
     )
+}
+
+/// The same column grid can hold static values, links or selectable text.
+pub(crate) fn row_content(column: Column, key: Div, value: Div, window: &Window) -> Div {
+    let sp = |value| zoom::pixels(window, value);
+    div()
+        .debug_selector(|| "table-row-content".into())
+        .relative()
+        .w_full()
+        .h(sp(ROW_HEIGHT))
+        .flex()
+        .items_center()
+        .gap(sp(8.))
+        .px(sp(8.))
+        .rounded(sp(4.))
+        .font_family(UI_FONT_FAMILY)
+        .text_size(sp(11.))
+        .line_height(sp(16.))
+        .letter_spacing(zoom::scaled(window, 0.11))
+        .child(
+            div()
+                .debug_selector(|| "table-key-cell".into())
+                .w(sp(column.width()))
+                .flex_none()
+                .h(sp(ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(key),
+        )
+        .child(value)
 }
 
 fn value_cell(
@@ -169,11 +213,20 @@ mod tests {
                 .w(zoom::pixels(window, self.width))
                 .flex()
                 .flex_col()
-                .child(header([div().child("Key"), div().child("Value")], window))
+                .child(header(
+                    [div().child("Key"), div().child("Value")],
+                    Column::SortedKey,
+                    window,
+                ))
                 .child(div().h(zoom::pixels(window, 8.)))
                 .child(row(
-                    ["a very long key that must fit its cell".into(), "0x9aa0c7f3".into()],
-                    true,
+                    &Cells {
+                        values: [
+                            "a very long key that must fit its cell".into(),
+                            "0x9aa0c7f3".into(),
+                        ],
+                        binary_value: true,
+                    },
                     rgba(0xffffffff).into(),
                     Some(rgba(0x000000b3).into()),
                     self.focused.then(|| rgba(0x000000e6).into()),

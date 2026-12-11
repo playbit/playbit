@@ -96,6 +96,8 @@ pub(super) struct State {
     navigation_revision: u64,
     pending_scope: Option<(Role, Id, bool)>,
     uncertain_creations: Vec<UncertainCreation>,
+    /// A newly registered app and the catalog read that will first list it.
+    registered: Option<(u64, AppIdentity)>,
     pub(super) root_open: bool,
     selected_role: Option<Role>,
     scope_in_session: bool,
@@ -145,16 +147,38 @@ impl State {
         &self.catalog
     }
 
-    pub(super) fn schema_app_for_volume(&self, volume: Id) -> Option<&AppIdentity> {
-        let mut apps = self
-            .catalog
-            .iter()
-            .filter(|session| {
-                session.root_volume == volume || session.shared_volume == Some(volume)
-            })
-            .map(|session| &session.app);
-        let app = apps.next()?;
-        apps.all(|candidate| candidate == app).then_some(app)
+    pub(super) fn schema_for_volume(&self, volume: Id) -> Option<browser::DocdbSchema> {
+        let mut sessions = self.catalog.iter().filter(|session| {
+            session.root_volume == volume || session.shared_volume == Some(volume)
+        });
+        let first = sessions.next()?;
+        let mut build = Some(first.resolved_build_id.clone());
+        for session in sessions {
+            if session.app != first.app {
+                return None;
+            }
+            if session.resolved_build_id != first.resolved_build_id {
+                build = None;
+            }
+        }
+        Some(browser::DocdbSchema { app: first.app.clone(), build })
+    }
+
+    fn scope_schema(&self, session: Option<&str>) -> Option<browser::DocdbSchema> {
+        let app = self.selected.as_ref()?;
+        let build = match session {
+            Some(id) => self
+                .catalog
+                .iter()
+                .find(|session| session.id == id && session.app == *app)
+                .map(|session| session.resolved_build_id.clone()),
+            None => self
+                .apps
+                .iter()
+                .find(|candidate| candidate.identity == *app)
+                .map(|candidate| candidate.build.clone()),
+        };
+        Some(browser::DocdbSchema { app: app.clone(), build })
     }
 
     pub(super) fn imported_apps(&self) -> &[crate::store::ImportedApp] {
@@ -317,7 +341,9 @@ impl Shell {
                     || app.name.len() > 256
             })
         {
-            self.error = "The imported app catalog is invalid or exceeds its display limit.".into();
+            self.error =
+                "Playbit can’t display the imported app list. The list is invalid or too large."
+                    .into();
             return;
         }
         self.applications.imported = apps;
@@ -346,22 +372,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if sessions.len() > MAX_SESSIONS {
-            self.error = "The application catalog exceeds its 256-session display limit.".into();
+            self.error = "Playbit can display up to 256 sessions in the app list.".into();
             return;
         }
         self.applications.catalog = sessions;
-        if let Some(browser) = &self.browser {
-            browser.update(cx, |browser, cx| {
-                browser.set_session_shared_volumes(self.applications.sessions());
-                if !self.applications.root_open {
-                    browser.set_docdb_app(
-                        self.applications.schema_app_for_volume(browser.volume.id).cloned(),
-                        cx,
-                    );
-                }
-                cx.notify();
-            });
-        }
         self.rebuild_application_list();
         self.applications
             .uncertain_creations
@@ -371,6 +385,23 @@ impl Shell {
             .and_then(|id| self.applications.catalog.iter().find(|session| session.id == id))
         {
             self.applications.selected = Some(session.app.clone());
+        }
+        if let Some(browser) = &self.browser {
+            browser.update(cx, |browser, cx| {
+                browser.set_session_shared_volumes(self.applications.sessions());
+                let schema = if self.applications.root_open {
+                    let session = self
+                        .applications
+                        .scope_in_session
+                        .then(|| self.selected_session_id())
+                        .flatten();
+                    self.applications.scope_schema(session)
+                } else {
+                    self.applications.schema_for_volume(browser.volume.id)
+                };
+                browser.set_docdb_schema(schema, cx);
+                cx.notify();
+            });
         }
         self.applications.refresh_needed = true;
         self.refresh_application_instances(cx);

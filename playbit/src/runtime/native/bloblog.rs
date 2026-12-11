@@ -1,7 +1,7 @@
 //! Bloblog pointer admission precedes owned work; take never repeats storage I/O.
 use super::{
     calls::{span, with_context},
-    data::{disjoint, input, output_span},
+    data::{disjoint, input},
     record,
 };
 use crate::runtime::{
@@ -17,8 +17,8 @@ pub(super) unsafe fn append_begin(
     volume: data::VolumeHandle,
     log: *const u8,
     blobs: *const abi::Blob,
-    count: u32,
-    stride: u32,
+    count: u64,
+    stride: u64,
     append_id: *const u8,
 ) -> i64 {
     // SAFETY: every input range is admitted before copying or queue admission.
@@ -26,6 +26,8 @@ pub(super) unsafe fn append_begin(
         with_context(context, |state| {
             span(log, 15)?;
             span(append_id, 16)?;
+            let count = u32::try_from(count).map_err(|_| rt::HostError::LimitExceeded)?;
+            let stride = u32::try_from(stride).map_err(|_| rt::HostError::LimitExceeded)?;
             let append_id = append_id.cast::<[u8; 16]>().read();
             record::input_span(blobs, count, stride, abi::MAX_BLOBS)?;
             let entry = data::EntryHandle {
@@ -35,7 +37,16 @@ pub(super) unsafe fn append_begin(
             };
             pending_data::admit_entry(state, entry, rt::Opcode::BloblogAppendBegin)?;
             let blobs = record::inputs(blobs, count, stride, abi::MAX_BLOBS)?;
-            abi::validate_lengths(blobs.iter().map(|blob| blob.length as usize))?;
+            if blobs.iter().any(|blob| blob.length > abi::MAX_BLOB_BYTES as u64) {
+                return Err(rt::HostError::LimitExceeded);
+            }
+            let lengths = blobs.iter().map(|blob| blob.length as usize);
+            abi::validate_lengths(lengths.clone())?;
+            crate::runtime::host::DataCall::admit_bloblog_copy(
+                lengths,
+                crate::runtime::host::MAX_RETAINED_DATA_BYTES
+                    .saturating_sub(state.pending_data_bytes),
+            )?;
             for blob in &blobs {
                 span(blob.data, blob.length as usize)?;
             }
@@ -63,20 +74,22 @@ pub(super) unsafe fn read_begin(
     volume: data::VolumeHandle,
     log: *const u8,
     cursor: *const u8,
-    length: u32,
+    length: u64,
+    offset: u64,
 ) -> i64 {
     // SAFETY: copied inputs never retain a guest pointer after return.
     unsafe {
         with_context(context, |state| {
             span(log, 15)?;
-            span(cursor, length as usize)?;
+            let length = usize::try_from(length).map_err(|_| rt::HostError::LimitExceeded)?;
+            span(cursor, length)?;
             let entry = data::EntryHandle {
                 volume: volume.0,
                 entry_id: log.cast::<[u8; 15]>().read(),
                 ..Default::default()
             };
             pending_data::admit_entry(state, entry, rt::Opcode::BloblogReadBegin)?;
-            let bytes = input(cursor, length as usize, abi::MAX_CURSOR_BYTES)?;
+            let bytes = input(cursor, length, abi::MAX_CURSOR_BYTES)?;
             let cursor = if bytes.is_empty() {
                 None
             } else {
@@ -88,7 +101,7 @@ pub(super) unsafe fn read_begin(
             let handle = pending_data::begin_entry(
                 state,
                 entry,
-                DataOperation::BloblogRead { log: entry.entry_id, cursor },
+                DataOperation::BloblogReadChunk { log: entry.entry_id, cursor, offset },
                 rt::Opcode::BloblogReadBegin,
             )?;
             Ok((OperationHandle::new(handle.generation, handle.slot)).0 as i64)
@@ -103,8 +116,8 @@ pub(super) unsafe fn take(
     pending: OperationHandle,
     opcode: rt::Opcode,
     output: *mut u8,
-    capacity: u32,
-    count: *mut u32,
+    capacity: u64,
+    count: *mut u64,
 ) -> i64 {
     // SAFETY: admission precedes inspection or consumption of the completion.
     unsafe {
@@ -112,23 +125,21 @@ pub(super) unsafe fn take(
             let handle =
                 rt::OperationHandle { generation: pending.generation(), slot: pending.slot() };
             pending_data::admit_take(state, handle, opcode)?;
-            let limit = match opcode {
-                rt::Opcode::BloblogAppendTake => abi::MAX_CURSOR_BYTES,
-                rt::Opcode::BloblogReadTake => abi::MAX_PAGE_BYTES,
-                _ => return Err(rt::HostError::Unsupported),
-            };
-            disjoint(&[
-                span(count, 1)?,
-                output_span(&data::Buffer::new(output, capacity), limit)?,
-            ])?;
+            let count_span = span(count, 1)?;
+            let capacity = usize::try_from(capacity).map_err(|_| rt::HostError::LimitExceeded)?;
+            if opcode == rt::Opcode::BloblogAppendTake && capacity > abi::MAX_CURSOR_BYTES {
+                return Err(rt::HostError::LimitExceeded);
+            }
+            disjoint(&[count_span, span(output, capacity)?])?;
             pending_data::take(state, handle, opcode, |_, result| {
-                let length = result.bloblog_output_bytes()?;
-                count.write(length as u32);
-                if length > capacity as usize {
+                let frame = result.bloblog_bytes()?;
+                let length = frame.len() as u64;
+                count.write(length);
+                if length > capacity as u64 {
                     return Err(rt::HostError::BufferTooSmall);
                 }
                 // SAFETY: admitted capacity fits the nonempty cursor/page frame.
-                result.encode_bloblog(std::slice::from_raw_parts_mut(output, length))?;
+                std::slice::from_raw_parts_mut(output, frame.len()).copy_from_slice(frame);
                 Ok(0)
             })
         })

@@ -1,0 +1,14 @@
+{
+    "root": {
+        "permissions": {
+            "grants": [
+                {
+                    "subject": { "kind": "public" },
+                    "permissions": ["read"]
+                }
+            ]
+        },
+        "databases": [],
+        "blobs": []
+    }
+}

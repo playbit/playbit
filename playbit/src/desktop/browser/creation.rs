@@ -1,7 +1,9 @@
 //! Entry creation waits for the committed stable ID before offering an inline name.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::zoom::length as ui;
 use gpui::{Focusable, svg};
+use playbit_api::ui::ThemeColor;
 
 // One candidate beyond the complete namespace capacity. A collision rejection
 // advances this number; a stale page cannot restart an unbounded create loop.
@@ -185,8 +187,8 @@ impl Browser {
         if !self.prepare_entry_navigation(cx) || self.renaming.is_some() {
             self.refresh();
             if self.error.is_empty() {
-                self.hint = "The entry was created. Finish naming the current entry, \
-                    then select the new entry to give it a name."
+                self.hint = "The entry was created. Finish naming the current entry, then select the new one \
+                    to name it."
                     .into();
             }
             cx.notify();
@@ -270,7 +272,7 @@ impl Browser {
                 .as_ref()
                 .is_some_and(|details| details.entry.id == entry && details.entry.deleted)
         {
-            self.show_hint("This entry was deleted. Cancel its name edit to leave it.", cx);
+            self.show_hint("This entry was deleted. Cancel the rename to leave the entry.", cx);
             return;
         }
         if let Err(error) = crate::store::volume_index::validate_name(name) {
@@ -386,7 +388,13 @@ impl Browser {
             .pr(ui(4.))
             .rounded(ui(4.))
             .bg(rgba(theme().color(Role::MenuSelection).0))
-            .child(svg().path(glyph).size(ui(16.)).flex_none().text_color(gpui::white()))
+            .child(
+                svg()
+                    .path(glyph)
+                    .size(ui(16.))
+                    .flex_none()
+                    .text_color(theme_color_or(ThemeColor::MenuSelectionText, gpui::white())),
+            )
             .child(div().flex_1().min_w_0().child(editor))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"

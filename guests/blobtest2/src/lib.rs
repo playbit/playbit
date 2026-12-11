@@ -23,7 +23,10 @@ struct App {
     pending_append: Option<([u8; 16], Vec<u8>)>,
     resolving: Option<OperationHandle>,
     reading: Option<OperationHandle>,
+    read_buffer: Vec<u8>,
     read_cursor: Option<String>,
+    packet: Vec<u8>,
+    packet_id: Option<[u8; 16]>,
     log: Option<EntryHandle>,
     error: String,
     doc: Doc,
@@ -68,53 +71,72 @@ impl App {
                     match context.take_resolve_entry(operation).map_err(describe)? {
                         Completion::Pending => {}
                         Completion::Ready(entry) => {
-                            context.log("got it!");
+                            context.log("Log entry found");
                             self.log = Some(entry);
                             self.resolving = None;
                         }
                     }
                 } else if self.reading == Some(operation) {
-                    let mut bytes = vec![0; 65_645];
-                    let result = context.take_bloblog_read(operation, &mut bytes);
+                    let result =
+                        context.take_bloblog_read_growing(operation, &mut self.read_buffer);
                     if result.is_err() {
                         self.reading = None;
                     }
                     match result.map_err(describe)? {
                         Completion::Pending => {}
                         Completion::Ready(page) => {
-                            context.log("page..");
+                            self.reading = None;
                             for entry in page.entries {
-                                // Decode/apply entry.data.
-                                // Use entry.id to deduplicate replayed entries.
-                                context.log("entry!");
-                                let mut cursor = Cursor::new(entry.data);
+                                let packet = if entry.complete() {
+                                    entry.data
+                                } else {
+                                    if entry.offset == 0 {
+                                        self.packet.clear();
+                                        self.packet_id = Some(entry.id);
+                                    }
+                                    if self.packet_id != Some(entry.id)
+                                        || self.packet.len() as u64 != entry.offset
+                                    {
+                                        return Err(
+                                            "The log packet changed during the read.".into()
+                                        );
+                                    }
+                                    self.packet.try_reserve(entry.data.len()).map_err(describe)?;
+                                    self.packet.extend_from_slice(entry.data);
+                                    if page.next_offset != 0 {
+                                        continue;
+                                    }
+                                    self.packet.as_slice()
+                                };
                                 self.sync_helper.import(
                                     &mut self.doc,
-                                    &mut cursor,
+                                    &mut Cursor::new(packet),
                                     &mut RNGWrapper { context },
                                 );
-                                // context.log(str::from_utf8(entry.data).unwrap());
+                                self.packet.clear();
+                                self.packet_id = None;
                             }
-                            // Copy the cursor before reusing the result buffer.
+                            if page.next_offset == 0 {
+                                self.read_cursor = Some(page.cursor.to_owned());
+                            }
                             if let Some(log) = self.log
                                 && page.more
                             {
-                                context.log("more");
                                 self.reading = Some(
                                     context
-                                        .begin_bloblog_read(log, Some(page.cursor))
+                                        .begin_bloblog_read_at(
+                                            log,
+                                            Some(page.cursor),
+                                            page.next_offset,
+                                        )
                                         .map_err(describe)?,
                                 );
-                            } else {
-                                context.log("done");
-                                self.read_cursor = Some(page.cursor.to_owned());
-                                self.reading = None;
                             }
                         }
                     }
                 } else if self.appending == Some(operation) {
                     let mut bytes = vec![0; 104];
-                    context.log("got append");
+                    context.log("Checking append result");
                     let result = context.take_bloblog_append(operation, &mut bytes);
                     if result.is_err() {
                         self.sync_helper.confirm(false);
@@ -122,10 +144,10 @@ impl App {
                     }
                     match result.map_err(describe)? {
                         Completion::Pending => {
-                            context.log("pending");
+                            context.log("Waiting for the append to finish");
                         }
                         Completion::Ready(_receipt) => {
-                            context.log(&format!("ready '{}' ", _receipt));
+                            context.log(&format!("Append confirmed: {}", _receipt));
                             self.appending = None;
                             self.refresh = true;
                             self.pending_append = None;
@@ -139,15 +161,14 @@ impl App {
                 if let Some(log) = self.log
                     && self.reading.is_none()
                 {
-                    context.log("start read");
-                    if let Some(read_cursor) = &self.read_cursor {
-                        self.reading = Some(
-                            context.begin_bloblog_read(log, Some(read_cursor)).map_err(describe)?,
-                        );
-                    } else {
-                        self.reading =
-                            Some(context.begin_bloblog_read(log, None).map_err(describe)?);
-                    }
+                    context.log("Reading log…");
+                    self.packet.clear();
+                    self.packet_id = None;
+                    self.reading = Some(
+                        context
+                            .begin_bloblog_read(log, self.read_cursor.as_deref())
+                            .map_err(describe)?,
+                    );
                 }
             }
             _ => {}
@@ -264,7 +285,7 @@ impl App {
         }
 
         if !self.error.is_empty() {
-            view.text(TextStyle::Body, &format!("Couldn't update the app: {}", self.error));
+            view.text(TextStyle::Body, &format!("Couldn’t update the app: {}", self.error));
         }
         view.column_end();
 

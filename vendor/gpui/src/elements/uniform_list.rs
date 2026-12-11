@@ -296,35 +296,73 @@ impl Element for UniformList {
     ) -> Option<Hitbox> {
         let style = self.interactivity.compute_style(global_id, None, window, cx);
         let border = style.border_widths.to_pixels(window.rem_size());
-        let padding = style.padding.to_pixels(bounds.size.into(), window.rem_size());
-        let viewport = style.scroll_viewport(bounds, window.rem_size());
+        let can_scroll_horizontally =
+            matches!(self.horizontal_sizing_behavior, ListHorizontalSizingBehavior::Unconstrained);
+        let longest_item_size = self.measure_item(None, window, cx);
+        let rows = size(longest_item_size.width, longest_item_size.height * self.item_count);
+        let borders = size(border.left + border.right, border.top + border.bottom);
+        let permanent = self.interactivity.permanent_scrollbar_axes.is_some();
+        if let Some(mut axes) = self.interactivity.permanent_scrollbar_axes {
+            loop {
+                let viewport = style.scroll_viewport(bounds, window.rem_size(), Some(axes));
+                let maximum = super::div::max_scroll_offset(
+                    &style,
+                    rows + borders,
+                    viewport,
+                    window.rem_size(),
+                );
+                let next = point(
+                    axes.x || (can_scroll_horizontally && !maximum.width.is_zero()),
+                    axes.y || !maximum.height.is_zero(),
+                );
+                if axes == next {
+                    break;
+                }
+                axes = next;
+            }
+            self.interactivity.permanent_scrollbar_axes = Some(axes);
+        }
+        let viewport = style.scroll_viewport(
+            bounds,
+            window.rem_size(),
+            self.interactivity.permanent_scrollbar_axes,
+        );
 
+        let padding = style.padding.to_pixels(
+            if permanent { viewport.size } else { bounds.size }.into(),
+            window.rem_size(),
+        );
         let padded_bounds = Bounds::from_corners(
             bounds.origin + point(border.left + padding.left, border.top + padding.top),
             viewport.bottom_right()
                 - point(border.right + padding.right, border.bottom + padding.bottom),
         );
+        // Padding scrolls with the rows. In permanent mode include it in the
+        // scroll extent once, and start rows at the already-inset origin.
+        let list_size = if permanent { viewport.size - borders } else { padded_bounds.size };
+        let row_origin = if permanent {
+            padded_bounds.origin
+        } else {
+            padded_bounds.origin
+                + point(
+                    if can_scroll_horizontally { padding.left } else { Pixels::ZERO },
+                    padding.top,
+                )
+        };
 
-        let can_scroll_horizontally =
-            matches!(self.horizontal_sizing_behavior, ListHorizontalSizingBehavior::Unconstrained);
-
-        let longest_item_size = self.measure_item(None, window, cx);
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
             padded_bounds.size.width
         };
-        let content_size = Size {
-            width: content_width,
-            height: longest_item_size.height * self.item_count + padding.top + padding.bottom,
-        };
+        let content_size =
+            Size { width: content_width, height: rows.height + padding.top + padding.bottom };
 
         let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
         let item_height = longest_item_size.height;
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
-            handle.last_item_size =
-                Some(ItemSize { item: padded_bounds.size, contents: content_size });
+            handle.last_item_size = Some(ItemSize { item: list_size, contents: content_size });
             handle.deferred_scroll_to_item.take()
         });
 
@@ -332,7 +370,8 @@ impl Element for UniformList {
             global_id,
             inspector_id,
             bounds,
-            content_size,
+            // The scroll-range calculation adds style padding to the row extent.
+            if permanent { size(content_width, rows.height) + borders } else { content_size },
             window,
             cx,
             |_style, mut scroll_offset, hitbox, window, cx| {
@@ -344,13 +383,12 @@ impl Element for UniformList {
                 };
 
                 if self.item_count > 0 {
-                    let content_height =
-                        item_height * self.item_count + padding.top + padding.bottom;
+                    let content_height = content_size.height;
                     // Clamp logical scrolling without discarding the elastic translation
                     // included in the visual offset supplied by interactivity.
                     let logical_scroll_y = shared_scroll_offset.borrow().y;
                     let min_vertical_scroll_offset =
-                        (padded_bounds.size.height - content_height).min(Pixels::ZERO);
+                        (list_size.height - content_height).min(Pixels::ZERO);
                     if logical_scroll_y < min_vertical_scroll_offset {
                         shared_scroll_offset.borrow_mut().y = min_vertical_scroll_offset;
                         scroll_offset.y += min_vertical_scroll_offset - logical_scroll_y;
@@ -359,7 +397,7 @@ impl Element for UniformList {
                     let content_width = content_size.width + padding.left + padding.right;
                     let is_scrolled_horizontally =
                         can_scroll_horizontally && !scroll_offset.x.is_zero();
-                    if is_scrolled_horizontally && content_width <= padded_bounds.size.width {
+                    if is_scrolled_horizontally && content_width <= list_size.width {
                         shared_scroll_offset.borrow_mut().x = Pixels::ZERO;
                         scroll_offset.x = Pixels::ZERO;
                     }
@@ -369,7 +407,7 @@ impl Element for UniformList {
                         if y_flipped {
                             ix = self.item_count.saturating_sub(ix + 1);
                         }
-                        let list_height = padded_bounds.size.height;
+                        let list_height = list_size.height;
                         let mut updated_scroll_offset = shared_scroll_offset.borrow_mut();
                         let item_top = item_height * ix + padding.top;
                         let item_bottom = item_top + item_height;
@@ -424,9 +462,9 @@ impl Element for UniformList {
                     let first_visible_element_ix =
                         ((-(scroll_offset.y + padding.top) / item_height).floor() as usize)
                             .min(self.item_count);
-                    let last_visible_element_ix = ((-scroll_offset.y + padded_bounds.size.height)
-                        / item_height)
-                        .ceil() as usize;
+                    let end = list_size.height - if permanent { padding.top } else { Pixels::ZERO };
+                    let last_visible_element_ix =
+                        ((end - scroll_offset.y) / item_height).ceil() as usize;
 
                     let visible_range = first_visible_element_ix
                         ..cmp::min(last_visible_element_ix, self.item_count);
@@ -444,15 +482,8 @@ impl Element for UniformList {
                     let content_mask = ContentMask { bounds };
                     window.with_content_mask(Some(content_mask), |window| {
                         for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
-                            let item_origin = padded_bounds.origin
-                                + point(
-                                    if can_scroll_horizontally {
-                                        scroll_offset.x + padding.left
-                                    } else {
-                                        scroll_offset.x
-                                    },
-                                    item_height * ix + scroll_offset.y + padding.top,
-                                );
+                            let item_origin =
+                                row_origin + scroll_offset + point(Pixels::ZERO, item_height * ix);
                             let available_width = if can_scroll_horizontally {
                                 padded_bounds.size.width + scroll_offset.x.abs()
                             } else {
@@ -467,18 +498,7 @@ impl Element for UniformList {
                             frame_state.items.push(item);
                         }
 
-                        let bounds = Bounds::new(
-                            padded_bounds.origin
-                                + point(
-                                    if can_scroll_horizontally {
-                                        scroll_offset.x + padding.left
-                                    } else {
-                                        scroll_offset.x
-                                    },
-                                    scroll_offset.y + padding.top,
-                                ),
-                            padded_bounds.size,
-                        );
+                        let bounds = Bounds::new(row_origin + scroll_offset, padded_bounds.size);
                         for decoration in &self.decorations {
                             let mut decoration = decoration.as_ref().compute(
                                 visible_range.clone(),

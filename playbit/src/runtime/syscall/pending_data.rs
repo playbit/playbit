@@ -104,7 +104,9 @@ fn take_opcode(operation: &DataOperation, begin: Opcode) -> HostResult<Opcode> {
         (DataOperation::BloblogAppend { .. }, Opcode::BloblogAppendBegin) => {
             Opcode::BloblogAppendTake
         }
-        (DataOperation::BloblogRead { .. }, Opcode::BloblogReadBegin) => Opcode::BloblogReadTake,
+        (DataOperation::BloblogReadChunk { .. }, Opcode::BloblogReadBegin) => {
+            Opcode::BloblogReadTake
+        }
         (DataOperation::ResolveEntry { .. }, Opcode::EntryResolveBegin) => Opcode::EntryResolveTake,
         _ => return Err(HostError::Unsupported),
     };
@@ -168,12 +170,9 @@ pub(in crate::runtime) fn take<T>(
 ) -> HostResult<T> {
     admit_take(state, handle, opcode)?;
     let pending = state.capabilities.operation(super::handles::raw_operation(handle))?.clone();
-    let PendingOperation::Data { token, volume, call, take, .. } = &pending else {
+    let PendingOperation::Data { token, volume, call, .. } = &pending else {
         return Err(HostError::StaleHandle);
     };
-    if *take != opcode {
-        return Err(HostError::StaleHandle);
-    }
     let result = (|| {
         if !call.operation.is_mutation() && !call.operation.network() {
             resolve_volume(state, *volume, call.operation.rights())?;

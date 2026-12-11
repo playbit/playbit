@@ -85,6 +85,7 @@ impl Shell {
                     return;
                 }
                 self.new_session = None;
+                self.leave_whats_new(cx);
                 self.cancel_invitation_restoration();
                 // A link to a session this device already holds opens it at once;
                 // the preview reply also reports that for links seen before status.
@@ -177,7 +178,7 @@ impl Shell {
             self.select_volume(volume, cx)
         } else {
             self.pending_database = None;
-            self.error = "The referenced volume is not available on this account or device.".into();
+            self.error = "This volume isn’t available on this account or device.".into();
             return;
         };
         if !selected {
@@ -303,7 +304,7 @@ impl Shell {
             self.recovery_notice.take();
             self.alerted_error = response.result.as_ref().err().cloned().unwrap_or_default();
             let error =
-                response.result.as_ref().err().map_or("Unknown startup failure", String::as_str);
+                response.result.as_ref().err().map_or("Playbit couldn’t start.", String::as_str);
             if self.enrolled.is_none()
                 && matches!(error, ipc::PROFILE_OPEN_ERROR | ipc::CORRUPT_STORE_ERROR)
             {
@@ -314,7 +315,7 @@ impl Shell {
             }
             crate::ui::desktop::alert::show_with_origin(
                 crate::ui::desktop::alert::Kind::Critical,
-                response.result.as_ref().err().map_or("Unknown startup failure", String::as_str),
+                response.result.as_ref().err().map_or("Playbit couldn’t start.", String::as_str),
                 response.origin.clone(),
                 cx,
             );
@@ -1095,6 +1096,9 @@ impl Shell {
                 self.applications.checked_creation_catalog(credit.admission());
             }
         }
+        if let Some(credit) = &response.credit {
+            self.checked_registered_app(credit.admission(), cx);
+        }
         if let Some(browser) = &self.browser {
             let online = self.ap_status.read(cx).live();
             browser.update(cx, |browser, cx| {
@@ -1128,6 +1132,7 @@ impl Shell {
                 self.insert_ordinary_volume(volume.clone());
             }
             if !self.sidebar_volumes
+                || self.whats_new.open
                 || self.volume_rename.is_some()
                 || !self.volumes.iter().any(|row| row.id == id)
                 || !self.select_volume(volume, cx)
@@ -1212,6 +1217,7 @@ impl Shell {
             account_name_focus: false,
             visual_bell: None,
             update_notice: None,
+            whats_new: Default::default(),
             trash_volume_prompt: false,
             volume_rename: None,
             pending_volume: None,
@@ -1234,7 +1240,9 @@ impl Shell {
             account: crate::store::Account { id: crate::client::Id([0u8; 16]), public_key: String::from("") },
             sign_in: None,
             sign_in_opening: false,
+            sign_in_automation: Default::default(),
             channel: crate::release_channel::ReleaseChannel::Public,
+            offline_mode: false,
             account_key_backup: Default::default(),
             account_profile: AccountProfile { agreement_required: false, replacement_required: false, display_name: None, unlocked: false, initialized: false },
             join_status: InvitationState::Checking,
@@ -1346,6 +1354,7 @@ mod status_bar_tests {
             host.sessions = [&first, &second]
                 .into_iter()
                 .map(|id| SessionRow {
+                    app: test_support::app_identity(),
                     reference: String::new(),
                     id: id.clone(),
                     build_state: crate::engine::builds::BuildState::Ready,
@@ -1395,6 +1404,7 @@ mod status_bar_tests {
         host.update(cx, |host, cx| {
             let mut listed = WorkerResponse::new(Ok(()));
             listed.session_rows = Some(vec![SessionRow {
+                app: test_support::app_identity(),
                 id: session.clone(),
                 reference: String::new(),
                 resolved_build_id: String::new(),

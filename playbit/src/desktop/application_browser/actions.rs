@@ -38,7 +38,7 @@ impl Shell {
                 self.saved_invitations.push(preview);
                 self.rebuild_application_list();
             } else {
-                self.error = "The invitation list exceeds its 256-session display limit.".into();
+                self.error = "Playbit can display invitations for up to 256 sessions.".into();
                 return;
             }
         }
@@ -49,6 +49,35 @@ impl Shell {
             self.sidebar_volumes = false;
         }
         self.invitation_link = pending_link;
+    }
+
+    /// Select an app this shell just registered with the engine. The engine
+    /// already lists it, so a catalog read admitted now is the first to show it;
+    /// reads still in flight may predate the registration.
+    pub(in crate::desktop) fn select_registered_app(&mut self, app: AppIdentity) {
+        // The queue reports its own admission failure. The app is registered either way
+        // and appears with the next catalog read; it is only left unselected.
+        if let Ok(admission) = self.send.enqueue(Request::Status) {
+            self.applications.registered = Some((admission, app));
+        }
+    }
+
+    pub(in crate::desktop) fn checked_registered_app(
+        &mut self,
+        admission: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.applications.registered.as_ref().is_none_or(|(check, _)| *check != admission) {
+            return;
+        }
+        let Some((_, app)) = self.applications.registered.take() else { return };
+        // The build can take minutes. Leave whatever the user opened meanwhile in place.
+        if self.showing_launcher()
+            && !self.modal_open(cx)
+            && self.applications.apps.iter().any(|listed| listed.identity == app)
+        {
+            self.select_application_target(Target::Application(app), cx);
+        }
     }
 
     pub(super) fn select_application_target(
@@ -83,8 +112,8 @@ impl Shell {
                 else {
                     return false;
                 };
-                let app = self.applications.schema_app_for_volume(id).cloned();
-                return self.select_volume_in(volume, None, app, cx);
+                let schema = self.applications.schema_for_volume(id);
+                return self.select_volume_in(volume, None, schema, cx);
             }
             Target::Volume(id) => {
                 let Some(volume) = self.catalog_volume(id).cloned() else {
@@ -108,7 +137,7 @@ impl Shell {
                         Ok(admission) => pending.catalog_check = Some(admission),
                         Err(error) => {
                             self.error = format!(
-                                "Could not refresh the session list. Select the app again to retry. {error}"
+                                "Playbit couldn’t refresh the session list. Select the app again. {error}"
                             );
                         }
                     }
@@ -224,6 +253,7 @@ impl Shell {
                 self.applications.instance = None;
             }
         }
+        self.leave_whats_new(cx);
         cx.notify();
         true
     }
@@ -250,8 +280,9 @@ impl Shell {
                 binding = Some(id);
             }
         }
-        let selected =
-            self.select_volume_in(volume, binding, self.applications.selected.clone(), cx);
+        let session = in_session.then(|| self.selected_session_id()).flatten();
+        let schema = self.applications.scope_schema(session);
+        let selected = self.select_volume_in(volume, binding, schema, cx);
         if selected {
             self.trash_open = false;
         }
@@ -293,7 +324,7 @@ impl Shell {
             if let crate::engine::reply::ArchivedReply::Volume(opened) = response.archived()
                 && opened.name.len() > 256
             {
-                return Err("The opened volume metadata exceeds its display limits".into());
+                return Err("Playbit can’t display all the information for this volume.".into());
             }
             match response.into_owned()? {
                 Reply::Volume(opened)
@@ -304,7 +335,7 @@ impl Shell {
                     Ok(opened)
                 }
                 Reply::Error { error } => Err(error.into()),
-                _ => Err("The selected automatic volume could not be opened".into()),
+                _ => Err("Playbit couldn’t open the selected automatic volume.".into()),
             }
         });
         cx.spawn(async move |host, cx| {
@@ -390,7 +421,7 @@ impl Shell {
         }
         let Some(origin) = self.application_creation_view(&app.identity, cx) else { return };
         if self.applications.catalog.len() >= MAX_SESSIONS {
-            self.error = format!("Playbit can display up to {MAX_SESSIONS} retained sessions.");
+            self.error = format!("Playbit can display up to {MAX_SESSIONS} saved sessions.");
             cx.notify();
             return;
         }
@@ -419,7 +450,9 @@ impl Shell {
                     {
                         Ok(session)
                     }
-                    _ => Err("The session creation result needs inspection".into()),
+                    _ => {
+                        Err("Check the session list to see if the new session was created.".into())
+                    }
                 }
             });
             (true, result)
@@ -434,13 +467,13 @@ impl Shell {
                 host.applications.creating = false;
                 match result {
                     Ok(session) => host.open_created_application_session(app, session, origin, cx),
-                    Err(error) if !connected => host.error = format!("Could not contact the local engine. {error}"),
+                    Err(error) if !connected => host.error = format!("Playbit couldn’t connect to its local engine. {error}"),
                     Err(error) => {
                         // Only a terminal engine rejection allows a later explicit
                         // Status with no new session to rearm creation.
                         let settled = error.downcast_ref::<ipc::RejectedReply>().is_some();
                         host.error = if !host.applications.register_uncertain_creation(app, settled) {
-                            format!("Could not confirm the launch. Check the updated session list. {error}")
+                            format!("Playbit couldn’t confirm that the app opened. Check the updated session list. {error}")
                         } else if settled {
                             format!("The session may have been created. Select the app again to check its sessions. {error}")
                         } else {
@@ -499,6 +532,7 @@ impl Shell {
             && self.sessions.len() < MAX_SESSIONS
         {
             self.sessions.push(SessionRow {
+                app: session.app.clone(),
                 reference: String::new(),
                 id: session.id.clone(),
                 resolved_build_id: session.resolved_build_id.clone(),

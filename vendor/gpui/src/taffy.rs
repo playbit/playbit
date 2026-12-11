@@ -159,7 +159,7 @@ impl TaffyLayoutEngine {
         // }
         //
 
-        if !self.computed_layouts.insert(id) {
+        if !self.computed_layouts.insert(id) || self.absolute_layout_bounds.contains_key(&id) {
             let mut stack = SmallVec::<[LayoutId; 64]>::new();
             stack.push(id);
             while let Some(id) = stack.pop() {
@@ -219,6 +219,39 @@ impl TaffyLayoutEngine {
                 },
             )
             .expect(EXPECT_MESSAGE);
+    }
+
+    pub fn layout_scrollbar_gutters(
+        &mut self,
+        id: LayoutId,
+        bounds: Bounds<Pixels>,
+        axes: Point<bool>,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        use taffy::style::{Dimension, Overflow};
+        let scale = window.scale_factor();
+        let original = self.taffy.style(id.0).expect(EXPECT_MESSAGE).clone();
+        let mut style = original.clone();
+        // The parent already sized and positioned this viewport. Only its children reflow.
+        style.size = TaffySize {
+            width: Dimension::length(bounds.size.width.0 * scale),
+            height: Dimension::length(bounds.size.height.0 * scale),
+        };
+        style.min_size = style.size;
+        style.max_size = style.size;
+        if style.overflow.x == Overflow::Scroll && !axes.x {
+            style.overflow.x = Overflow::Hidden;
+        }
+        if style.overflow.y == Overflow::Scroll && !axes.y {
+            style.overflow.y = Overflow::Hidden;
+        }
+        style.scrollbar_width = width.0 * scale;
+        self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        self.compute_layout(id, bounds.size.into(), window, cx);
+        self.taffy.set_style(id.0, original).expect(EXPECT_MESSAGE);
+        self.absolute_layout_bounds.insert(id, bounds);
     }
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {

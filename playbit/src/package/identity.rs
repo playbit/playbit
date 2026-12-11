@@ -1,6 +1,7 @@
 //! Application identity is publishing provenance, independent of sessions and builds.
 use crate::store::Id;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 pub const MAX_APP_ID_BYTES: usize = 64;
 const VOLUME_ID_DOMAIN: &str = "app.playbit.automatic-volume.id.v1";
@@ -42,18 +43,30 @@ impl AutomaticVolumeRole {
 
 /// A namespace changes the signed app ID. An explicitly named ID has the same identity.
 pub fn effective_app_id(app_id: &str, namespace: Option<&str>) -> Result<String, &'static str> {
-    if !valid_app_id(app_id) || namespace.is_some_and(|value| !valid_app_id(value)) {
+    if !valid_app_id(app_id) || namespace.is_some_and(|value| !valid_symbolic_id(value)) {
         return Err("invalid app ID or namespace");
     }
     let effective =
         namespace.map_or_else(|| app_id.to_owned(), |value| format!("{app_id}.{value}"));
-    if !valid_app_id(&effective) {
+    if effective.len() > MAX_APP_ID_BYTES {
         return Err("effective app ID exceeds 64 bytes");
     }
     Ok(effective)
 }
 
 pub fn valid_app_id(value: &str) -> bool {
+    if value.len() > MAX_APP_ID_BYTES {
+        return false;
+    }
+    let base = match value.split_once('.') {
+        Some((base, namespace)) if valid_symbolic_id(namespace) => base,
+        Some(_) => return false,
+        None => value,
+    };
+    valid_symbolic_id(base) || crate::identifier::valid(base, 16)
+}
+
+fn valid_symbolic_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_APP_ID_BYTES
         && value.split(['.', '-']).all(|part| {
@@ -172,7 +185,25 @@ impl AppIdentity {
                 suffix.push(ALPHABET[((accumulator >> bits) & 31) as usize] as char);
             }
         }
-        format!("{}.{suffix}", self.app_id)
+        format!("{}.{suffix}", self.filesystem_app_id())
+    }
+
+    pub(crate) fn filesystem_app_id(&self) -> Cow<'_, str> {
+        if !self.app_id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Cow::Borrowed(&self.app_id);
+        }
+
+        // Named IDs cannot contain "--", and a base58 ID cannot contain a hyphen.
+        let prefix = "id--";
+        let mut name = String::with_capacity(prefix.len() + 2 * self.app_id.len());
+        name.push_str(prefix);
+        for letter in self.app_id.chars() {
+            if letter.is_ascii_uppercase() {
+                name.push('-');
+            }
+            name.push(letter.to_ascii_lowercase());
+        }
+        Cow::Owned(name)
     }
 }
 
@@ -182,10 +213,22 @@ mod tests {
 
     #[test]
     fn application_ids_and_os_namespace_have_one_shape() {
-        for value in ["pinball", "pinball.testing", "a-2.b", "0"] {
+        let generated = "YcVfxkQb6JRzqk5kF2tNLv";
+        for value in ["pinball", "pinball.testing", "a-2.b", "0", generated] {
             assert!(valid_app_id(value));
         }
-        for value in ["", "Pinball", ".a", "a-", "a..b", "a.-b", "../app", "a_b"] {
+        for value in [
+            "",
+            "Pinball",
+            ".a",
+            "a-",
+            "a..b",
+            "a.-b",
+            "../app",
+            "a_b",
+            "YcVfxkQb6JRzqk5kF2tNLw",
+            "111111111111111O",
+        ] {
             assert!(!valid_app_id(value));
         }
         assert!(!valid_app_id(&"a".repeat(65)));
@@ -195,6 +238,11 @@ mod tests {
         let mut other = identity.clone();
         other.publisher = Id::from_bytes([254; 16]);
         assert_ne!(identity.short_bundle_id(), other.short_bundle_id());
+
+        let upper = AppIdentity { app_id: "111111111111111A.dev".into(), ..identity.clone() };
+        let lower = AppIdentity { app_id: upper.app_id.to_ascii_lowercase(), ..identity };
+        assert!(upper.validate().is_ok() && lower.validate().is_ok());
+        assert!(!upper.short_bundle_id().eq_ignore_ascii_case(&lower.short_bundle_id()));
     }
 
     #[test]
@@ -203,6 +251,10 @@ mod tests {
         assert_eq!(effective_app_id("pinball", None), Ok("pinball".into()));
         assert_eq!(effective_app_id("pinball", Some("dev")), Ok("pinball.dev".into()));
         assert_eq!(effective_app_id("pinball.dev", None), effective_app_id("pinball", Some("dev")));
+        let generated = "YcVfxkQb6JRzqk5kF2tNLv";
+        let namespaced = format!("{generated}.qa-2.dev");
+        assert_eq!(effective_app_id(generated, Some("qa-2.dev")), Ok(namespaced.clone()));
+        assert!(valid_app_id(&namespaced));
         for namespace in ["", "DEV", "../dev", ".dev", "dev_1"] {
             assert!(effective_app_id("pinball", Some(namespace)).is_err());
         }

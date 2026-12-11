@@ -9,12 +9,14 @@ pb init --lang ocaml
 pb run
 ```
 
-Rust is the default for `pb init`; `--lang rust` selects it explicitly. New OCaml
+Rust is the default for `pb init`; `--lang rust` selects it explicitly. Rust
+projects can choose a [starter template](developing-apps.md#starter-templates)
+with `--template list|canvas|multiplayer`. OCaml has one starter. New OCaml
 projects contain `src/app.ml`, `playbit.toml`, an icon and `playbit-volumes.json` with empty role declarations.
 The starter has Increment and Reset controls. Its in-memory state resets when its
 package is replaced. The OCaml API supports logging, event polling, host limits/platform and
-quit-on-last-window; column/row, text/button and canvas views; typed pointer, key,
-frame and surface input; typed volume-role selection, asynchronous entry resolution and KV reads
+quit-on-last-window; column/row, text/button and canvas views; typed window, frame
+and surface input; typed volume-role selection, asynchronous entry resolution and KV reads
 and writes; and PCM audio. Packed pixel canvases and audio require a host
 advertising their exact capabilities.
 

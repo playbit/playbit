@@ -8,21 +8,34 @@ Review 4 adds overlay scrollbars to the guest viewport.
 Every enabled control responds to
 input; disabled examples remain inert.
 
-From the repository root, build the guest and macOS host:
+## Open the gallery on macOS
+
+With the [macOS build prerequisites](../../docs/building.md) installed, run this
+from the root of a checkout that includes the AP service:
 
 ```sh
-cargo build --locked --release -p ui-gallery --target wasm32-unknown-unknown
-sh playbit/platform/macos/package.sh release
-cargo test --locked --release -p ui-gallery --test controls
+service/ap/scripts/run-guest-local guests/ui-gallery
 ```
 
-Run `pb` from this package with a **dedicated** `PLAYBIT_PROFILE` directory and
-volume. `pb run --release --volume ID` uses the gallery's source manifest and
-keeps watching it; leave the watcher running while reviewing the window. The
-manifest's `volume` key must contain the same isolated volume ID during that
-source run. Restore it afterward. To update an existing isolated gallery
-session without changing its link, use `pb run --release --session ID`.
-Do not use a shared default Playbit profile.
+The launcher builds the local AP fixture, reuses the checkout's debug Playbit
+app (or packages it on first use), and opens the gallery in a fresh, signed-in
+local profile. Leave the terminal open to see source changes in the same window.
+Press Ctrl-C to stop the run and discard the temporary profile. After editing
+the macOS host, rebuild it with `sh playbit/platform/macos/package.sh debug`.
+
+With an installed Playbit CLI and an existing dedicated, signed-in profile, you
+can also run the gallery directly:
+
+```sh
+cd guests/ui-gallery
+PLAYBIT_PROFILE=/path/to/gallery-profile pb run --release
+```
+
+Playbit selects the default Root for the gallery. To resume a retained session
+in that profile, add `--session SESSION_ID`. To run the gallery's control tests
+from the repository root, use `cargo test --locked --release -p ui-gallery --test controls`.
+
+## Review the controls
 
 At 2× display scale, compare the gallery with the Figma UI Library frame.
 The View menu provides Zoom In (⌘+ or ⌘=), Zoom Out (⌘−), and Actual Size
@@ -78,11 +91,11 @@ check remains available with `SIMULATOR_ID=<UDID> sh playbit/platform/ios/qualif
 
 ## Scrollbar review
 
-Scroll or resize the window: any change in scroll position or extent reveals
-the overlay scrollbars for two seconds, followed by a 200ms fade to hidden.
-Scrolling or hovering during the fade restores full opacity. Dragging and macOS
-“Always” keep the bars visible. While visible, hover either rail to expand both
-thumbs and reveal the hovered track; drag a thumb (including outside the viewport) or click a track to jump.
+In floating mode, a change in scroll position or extent reveals the overlay
+scrollbars for two seconds, followed by a 200ms fade to hidden.
+Scrolling or hovering during the fade restores full opacity. Dragging keeps the bars
+visible. Hover either visible rail to expand both thumbs and reveal the tracks.
+Drag a thumb outside the viewport or click a track to jump.
 The rails disappear when content fits and leave room for one another when both
 axes overflow. Scrolling keeps keyboard focus in the current text field.
 Try Actual Size and 125% zoom, and resize the window to exercise both axes.
@@ -103,8 +116,9 @@ through [issue #304](https://github.com/playbit/archipelago/issues/304).
 
 Automatic bars can be hovered only while revealed by scrolling or an extent
 change. Hidden bars do not intercept pointer input. With macOS **Show scroll
-bars: Always**, the thumbs remain visible at their expanded width; tracks still
-appear only on hover. Keyboard focus scrolls a clipped control into view with
+bars: Always**, an 18dp gutter holds a 9dp thumb on each overflowing axis.
+A thin divider separates the gutter from the content. Hover or drag a rail to
+darken its track and thumb. Keyboard focus scrolls a clipped control into view with
 an 8dp margin where space permits, including nested clips.
 
 The gallery's scroll view takes the space available in the window and contains
@@ -124,7 +138,7 @@ chooses its viewport on the first moving event and keeps that owner through
 momentum; reaching an edge stretches and rebounds instead of moving both views.
 Starting a new gesture at an inner edge can scroll the parent.
 
-Scrollbar centers follow `max(viewport corner radius, 8dp)`. The square gallery
+Floating scrollbar centers follow `max(viewport corner radius, 8dp)`. The square gallery
 viewport therefore uses 8dp; window scrollbars follow the unscaled 16dp window
 corners. The macOS elastic renderer uses private AppKit elasticity functions
 (the same SPI used by WebKit); guest view/input semantics do not change.

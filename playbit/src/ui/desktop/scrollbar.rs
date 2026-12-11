@@ -1,14 +1,17 @@
 //! Desktop scrollbars sharing the viewport's existing GPUI scroll state.
 use super::zoom;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Entity, HitboxBehavior, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Size, Subscription,
-    Task, Timer, Window, accesskit, canvas, fill, point, prelude::*, px, rgba, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, Hitbox, HitboxBehavior, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    Size, Subscription, Task, Timer, Window, accesskit, canvas, fill, point, prelude::*, px, rgba,
+    size,
 };
 use std::time::{Duration, Instant};
 
 const VISIBLE_FOR: Duration = Duration::from_secs(2);
 const FADE_FOR: Duration = Duration::from_millis(200);
+const PERMANENT_WIDTH: f32 = 18.;
+const PERMANENT_END_INSET: f32 = 12.;
 const RAIL_CLEARANCE: f32 = 8.;
 const RAIL_MIN_CENTER: f32 = 8.;
 
@@ -58,7 +61,7 @@ pub struct Scrollbars {
     handle: ScrollHandle,
     snapshot: Option<(Bounds<Pixels>, Size<Pixels>, Point<Pixels>)>,
     visible_until: Instant,
-    hovered: bool,
+    hovered_axis: Option<usize>,
     drag: Option<Drag>,
     hide: Option<Task<()>>,
     complex: bool,
@@ -68,6 +71,14 @@ pub struct Scrollbars {
     identities: Option<[Entity<()>; 2]>,
     source: crate::trace::SpanId,
 }
+fn rail_tint(_window: &Window) -> u32 {
+    #[cfg(target_os = "macos")]
+    if super::appearance::management_is_dark() && !super::is_sign_in_window(_window) {
+        return 0xffffff00;
+    }
+    0
+}
+
 impl Scrollbars {
     pub fn new(complex_background: bool) -> Self {
         Self::with_corner_radius(complex_background, 0.)
@@ -77,18 +88,13 @@ impl Scrollbars {
     pub fn with_corner_radius(complex_background: bool, parent_corner_radius: f32) -> Self {
         let handle = ScrollHandle::new();
         #[cfg(target_os = "macos")]
-        {
-            handle.enable_elastic_scroll();
-            handle.reserve_permanent_scrollbar_gutter(
-                zoom::length(parent_corner_radius.max(RAIL_MIN_CENTER)),
-                zoom::length(RAIL_CLEARANCE),
-            );
-        }
+        handle.enable_elastic_scroll();
+        handle.reserve_permanent_scrollbar_gutter(zoom::length(PERMANENT_WIDTH));
         Self {
             handle,
             snapshot: None,
             visible_until: Instant::now(),
-            hovered: false,
+            hovered_axis: None,
             drag: None,
             hide: None,
             complex: complex_background,
@@ -114,14 +120,14 @@ impl Scrollbars {
 
     /// Gutter width for a viewport with square corners whose content is measured manually.
     pub(crate) fn gutter_width(&self, window: &Window, cx: &App) -> Pixels {
-        if cfg!(target_os = "macos") && !cx.should_auto_hide_scrollbars() {
-            self.rail_center(window) + zoom::pixels(window, RAIL_CLEARANCE)
+        if !cx.should_auto_hide_scrollbars() {
+            zoom::pixels(window, PERMANENT_WIDTH)
         } else {
             px(0.)
         }
     }
     fn opacity(&self, now: Instant, always: bool) -> f32 {
-        if always || self.hovered || self.drag.is_some() {
+        if always || self.hovered_axis.is_some() || self.drag.is_some() {
             return 1.;
         }
         1. - (now.saturating_duration_since(self.visible_until).as_secs_f32()
@@ -166,7 +172,7 @@ impl Scrollbars {
                             Some(cx.observe_window_activation(window, |this, window, cx| {
                                 if !window.is_window_active() {
                                     this.drag = None;
-                                    this.hovered = false;
+                                    this.hovered_axis = None;
                                     cx.notify();
                                     window.refresh();
                                 }
@@ -180,49 +186,65 @@ impl Scrollbars {
                     let max = this.handle.max_offset();
                     let offsets = this.handle.visual_offset();
                     let always = !cx.should_auto_hide_scrollbars();
-                    let expanded = always || this.hovered || this.drag.is_some();
+                    let expanded = always || this.hovered_axis.is_some() || this.drag.is_some();
                     let mut rails = Vec::with_capacity(2);
                     let viewport = this.handle.bounds().size;
-                    for axis in 0..2 {
+                    // In permanent mode the horizontal thumb can reach into the shared corner.
+                    for axis in if always { [1, 0] } else { [0, 1] } {
                         let (extent, view, maximum, offset, other) = if axis == 0 {
                             (bounds.size.width, viewport.width, max.width, offsets.x, max.height)
                         } else {
                             (bounds.size.height, viewport.height, max.height, offsets.y, max.width)
                         };
-                        let center = this.rail_center(window);
-                        let half = zoom::pixels(window, if expanded { 7. } else { 4. });
-                        let inset = center - half;
-                        let end =
-                            if other > px(0.) { center + zoom::pixels(window, 7.) } else { inset };
+                        let (thickness, inset, end, trailing) = if always {
+                            let width = zoom::pixels(window, PERMANENT_WIDTH);
+                            // Short inspector panes still need room to drag between endpoints.
+                            let inset = zoom::pixels(window, PERMANENT_END_INSET).min(extent / 6.);
+                            let trailing = if axis == 0 && other > px(0.) { width } else { px(0.) };
+                            (width, inset, inset, trailing)
+                        } else {
+                            let center = this.rail_center(window);
+                            let thickness = center + zoom::pixels(window, RAIL_CLEARANCE);
+                            let inset =
+                                center - zoom::pixels(window, if expanded { 7. } else { 4. });
+                            if other > px(0.) {
+                                (thickness, inset, center + zoom::pixels(window, 7.), thickness)
+                            } else {
+                                (thickness, inset, inset, px(0.))
+                            }
+                        };
+                        let mut minimum = zoom::pixels(window, 24.);
+                        if always {
+                            minimum = minimum.min((extent - inset - end) / 2.);
+                        }
                         let Some(geometry) = Geometry::new(
                             extent.into(),
-                            if always && cfg!(target_os = "macos") { view } else { extent }.into(),
+                            if always { view } else { extent }.into(),
                             maximum.into(),
                             offset.into(),
                             inset.into(),
                             end.into(),
-                            zoom::pixels(window, 24.).into(),
+                            minimum.into(),
                         ) else {
                             continue;
                         };
-                        let thickness = center + zoom::pixels(window, RAIL_CLEARANCE);
                         let hit_bounds = if axis == 0 {
                             Bounds::new(
                                 point(bounds.left(), bounds.bottom() - thickness),
                                 size(
-                                    bounds.size.width
-                                        - if other > px(0.) { thickness } else { px(0.) },
+                                    if always {
+                                        (extent - trailing)
+                                            .max(px(geometry.thumb_start + geometry.thumb_length))
+                                    } else {
+                                        extent - trailing
+                                    },
                                     thickness,
                                 ),
                             )
                         } else {
                             Bounds::new(
                                 point(bounds.right() - thickness, bounds.top()),
-                                size(
-                                    thickness,
-                                    bounds.size.height
-                                        - if other > px(0.) { thickness } else { px(0.) },
-                                ),
+                                size(thickness, bounds.size.height - trailing),
                             )
                         };
                         rails.push((
@@ -319,13 +341,15 @@ impl Scrollbars {
                         );
                     }
                     let always = !cx.should_auto_hide_scrollbars();
-                    let expanded = always || this.hovered || this.drag.is_some();
+                    let expanded = always || this.hovered_axis.is_some() || this.drag.is_some();
                     let now = Instant::now();
                     let opacity = this.opacity(now, always);
                     if !expanded && now >= this.visible_until && opacity > 0. {
                         window.request_animation_frame();
                     }
-                    if opacity > 0. {
+                    if always {
+                        this.paint_permanent_rails(bounds, &rails, window);
+                    } else if opacity > 0. {
                         for (axis, geometry, _) in &rails {
                             let thickness = zoom::pixels(window, if expanded { 14. } else { 8. });
                             let center = this.rail_center(window);
@@ -351,9 +375,12 @@ impl Scrollbars {
                                     )
                                 }
                             };
-                            if this.hovered || this.drag.is_some() {
-                                let color =
-                                    if this.complex { rgba(0x99999966) } else { rgba(0x0000001a) };
+                            if this.hovered_axis.is_some() || this.drag.is_some() {
+                                let color = if this.complex {
+                                    rgba(0x99999966)
+                                } else {
+                                    rgba(rail_tint(window) | 0x1a)
+                                };
                                 let mut track = rect(geometry.start, geometry.length);
                                 let border =
                                     if this.complex { zoom::pixels(window, 1.) } else { px(0.) };
@@ -367,7 +394,7 @@ impl Scrollbars {
                             }
                             let alpha = if this.drag.is_some_and(|d| d.axis == *axis) {
                                 0xe6
-                            } else if this.hovered || this.drag.is_some() {
+                            } else if this.hovered_axis.is_some() || this.drag.is_some() {
                                 0xb3
                             } else if this.complex {
                                 0x99
@@ -376,7 +403,7 @@ impl Scrollbars {
                             };
                             let mut thumb = fill(
                                 rect(geometry.thumb_start, geometry.thumb_length),
-                                gpui::Hsla::from(rgba(alpha)).opacity(opacity),
+                                gpui::Hsla::from(rgba(rail_tint(window) | alpha)).opacity(opacity),
                             )
                             .corner_radii(thickness / 2.);
                             if this.complex {
@@ -436,13 +463,15 @@ impl Scrollbars {
                             {
                                 return;
                             }
-                            let interactive = this
-                                .opacity(Instant::now(), !cx.should_auto_hide_scrollbars())
-                                > 0.;
-                            let hovered = interactive
-                                && move_rails.iter().any(|(_, _, hit)| hit.is_hovered(window));
-                            if this.hovered != hovered {
-                                this.hovered = hovered;
+                            let always = !cx.should_auto_hide_scrollbars();
+                            let interactive = this.opacity(Instant::now(), always) > 0.;
+                            let hovered_axis = move_rails.iter().find_map(|(axis, _, hit)| {
+                                (interactive && hit.is_hovered(window)).then_some(*axis)
+                            });
+                            let previous = std::mem::replace(&mut this.hovered_axis, hovered_axis);
+                            if previous.is_some() != hovered_axis.is_some()
+                                || (always && previous != hovered_axis)
+                            {
                                 window.refresh();
                                 this.reveal(cx);
                                 cx.notify();
@@ -476,8 +505,8 @@ impl Scrollbars {
                             return;
                         }
                         let _ = exit.update(cx, |this, cx| {
-                            if this.hovered {
-                                this.hovered = false;
+                            if this.hovered_axis.is_some() {
+                                this.hovered_axis = None;
                                 this.reveal(cx);
                                 window.refresh();
                                 cx.notify();
@@ -505,6 +534,60 @@ impl Scrollbars {
         .size_full()
         .top_0()
         .left_0()
+    }
+    fn paint_permanent_rails(
+        &self,
+        bounds: Bounds<Pixels>,
+        rails: &[(usize, Geometry, Hitbox)],
+        window: &mut Window,
+    ) {
+        let active_axis = self.drag.map(|drag| drag.axis).or(self.hovered_axis);
+        let width = zoom::pixels(window, PERMANENT_WIDTH);
+        let rule = zoom::pixels(window, 1.);
+        let inset = zoom::pixels(window, 5.);
+        let thickness = zoom::pixels(window, 9.);
+        let display = window.scale_factor();
+        let snap = |v: Pixels| (v * display).round() / display;
+        for (axis, geometry, hit) in rails {
+            let track = hit.bounds;
+            let horizontal = *axis == 0;
+            let active = active_axis == Some(*axis);
+            let mut tint = track;
+            if rails.len() == 2 {
+                // Meet at the inside corner without blending the two tints over each other.
+                if horizontal {
+                    tint.size.width = bounds.size.width - width;
+                } else if !active {
+                    tint.size.height = bounds.size.height - width + rule;
+                }
+            }
+            if !active {
+                if horizontal {
+                    tint.size.height = rule;
+                } else {
+                    tint.size.width = rule;
+                }
+            }
+            window.paint_quad(fill(tint, rgba(rail_tint(window) | 0x1a)));
+
+            let start = px(geometry.thumb_start);
+            let length = snap(px(geometry.thumb_length));
+            let thumb = if horizontal {
+                Bounds::new(
+                    point(snap(track.left() + start), track.top() + inset),
+                    size(length, thickness),
+                )
+            } else {
+                Bounds::new(
+                    point(track.left() + inset, snap(track.top() + start)),
+                    size(thickness, length),
+                )
+            };
+            window.paint_quad(
+                fill(thumb, rgba(rail_tint(window) | if active { 0xb3 } else { 0x33 }))
+                    .corner_radii(thickness / 2.),
+            );
+        }
     }
     fn scroll(&mut self, axis: usize, value: f32, window: &mut Window, cx: &mut Context<Self>) {
         let timing = crate::trace::Span::new("ui.scrollbar.input");
@@ -571,6 +654,7 @@ mod tests {
         bars: Entity<Scrollbars>,
         local_radius: f32,
         horizontal: bool,
+        content_size: Size<Pixels>,
     }
     impl gpui::Render for RoundedFixture {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -588,8 +672,8 @@ mod tests {
                         .track_scroll(&self.bars.read(cx).handle())
                         .child(
                             gpui::div()
-                                .w(px(if self.horizontal { 900. } else { 280. }))
-                                .h(px(800.))
+                                .w(self.content_size.width)
+                                .h(self.content_size.height)
                                 .flex_none(),
                         ),
                 )
@@ -597,15 +681,15 @@ mod tests {
         }
     }
     #[gpui::test]
-    fn rails_respect_local_and_parent_corners_at_each_zoom(cx: &mut gpui::TestAppContext) {
-        // Both native hit regions follow the visible corner clearance, including a square
-        // viewport clipped by a rounded parent, rather than keeping a fixed edge inset.
+    fn permanent_rails_match_the_reserved_gutter_at_each_zoom(cx: &mut gpui::TestAppContext) {
+        // Check the shared edge between content and hit regions for square and rounded views.
         cx.update(zoom::install);
         cx.set_auto_hide_scrollbars(false);
         let window = cx.add_window(|_, cx| RoundedFixture {
             bars: cx.new(|_| Scrollbars::new(false)),
             local_radius: 0.,
             horizontal: true,
+            content_size: size(px(900.), px(800.)),
         });
         for scale in [10_000, 20_000] {
             cx.update(|cx| zoom::set_scale(scale, cx).unwrap());
@@ -623,6 +707,7 @@ mod tests {
                         fixture.local_radius = local;
                         fixture.bars = cx.new(|_| Scrollbars::with_corner_radius(false, parent));
                         fixture.horizontal = horizontal;
+                        fixture.content_size.width = px(if horizontal { 900. } else { 280. });
                         window.refresh();
                         cx.notify();
                     })
@@ -635,8 +720,7 @@ mod tests {
                             fixture.bars.read(cx).handle.corner_radius(),
                             px(local * factor)
                         );
-                        let center = local.max(parent).max(8.) * factor;
-                        let thickness = center + 8. * factor;
+                        let thickness = 18. * factor;
                         let rail = |label| {
                             window
                                 .accessibility_nodes_for_test()
@@ -655,7 +739,7 @@ mod tests {
                             assert_eq!(horizontal.y0, f64::from(180. - thickness));
                             assert_eq!(f64::from(viewport.bottom()), horizontal.y0);
                             assert_eq!(horizontal.x1, f64::from(300. - thickness));
-                            assert_eq!(vertical.y1, f64::from(180. - thickness));
+                            assert_eq!(vertical.y1, 180.);
                         } else {
                             assert_eq!(viewport.bottom(), px(180.));
                             assert_eq!(vertical.y1, 180.);
@@ -669,6 +753,115 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[gpui::test]
+    fn permanent_gutters_follow_overflow_on_each_axis(cx: &mut gpui::TestAppContext) {
+        cx.set_auto_hide_scrollbars(false);
+        let window = cx.add_window(|_, cx| RoundedFixture {
+            bars: cx.new(|_| Scrollbars::new(false)),
+            local_radius: 0.,
+            horizontal: true,
+            content_size: Size::default(),
+        });
+        // Grow and shrink the same document, including exact fits and overflow
+        // induced on the other axis by the first scrollbar.
+        for (content, viewport) in [
+            ((300., 180.), (300., 180.)),
+            ((260., 181.), (282., 180.)),
+            ((301., 140.), (300., 162.)),
+            ((300., 181.), (282., 162.)),
+            ((301., 180.), (282., 162.)),
+            ((299., 179.), (300., 180.)),
+        ] {
+            window
+                .update(cx, |fixture, _, cx| {
+                    fixture.content_size = size(px(content.0), px(content.1));
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |fixture, window, cx| {
+                    let handle = fixture.bars.read(cx).handle();
+                    assert_eq!(handle.bounds().size, size(px(viewport.0), px(viewport.1)));
+                    for (label, shown) in [
+                        ("Vertical scroll", viewport.0 < 300.),
+                        ("Horizontal scroll", viewport.1 < 180.),
+                    ] {
+                        assert_eq!(
+                            window
+                                .accessibility_nodes_for_test()
+                                .any(|(_, node)| node.label() == Some(label)),
+                            shown
+                        );
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn permanent_thumb_can_be_grabbed_at_the_shared_corner(cx: &mut gpui::TestAppContext) {
+        // Drag the horizontal thumb by its tip beyond the content edge, then hover the vertical rail.
+        cx.set_auto_hide_scrollbars(false);
+        let window = cx.add_window(|_, cx| RoundedFixture {
+            bars: cx.new(|_| Scrollbars::new(false)),
+            local_radius: 16.,
+            horizontal: true,
+            content_size: size(px(900.), px(800.)),
+        });
+        cx.run_until_parked();
+        let bars = window
+            .update(cx, |fixture, window, cx| {
+                let handle = fixture.bars.read(cx).handle();
+                handle.set_offset(point(-handle.max_offset().width, px(0.)));
+                window.refresh();
+                fixture.bars.clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let tip = point(px(286.), px(171.));
+        visual.simulate_mouse_move(tip, None, Default::default());
+        assert_eq!(bars.read_with(cx, |bars, _| bars.hovered_axis), Some(0));
+        visual.simulate_mouse_down(tip, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(point(px(40.), tip.y), MouseButton::Left, Default::default());
+        visual.simulate_mouse_up(point(px(40.), tip.y), MouseButton::Left, Default::default());
+        assert_eq!(bars.read_with(cx, |bars, _| bars.handle.offset()), Point::default());
+        visual.simulate_mouse_move(point(px(291.), px(80.)), None, Default::default());
+        assert_eq!(bars.read_with(cx, |bars, _| bars.hovered_axis), Some(1));
+    }
+
+    #[gpui::test]
+    fn padded_uniform_list_reaches_the_last_row_at_an_exact_fit(cx: &mut gpui::TestAppContext) {
+        struct PaddedList(gpui::UniformListScrollHandle);
+        impl gpui::Render for PaddedList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::uniform_list("padded-list", 3, |range, _, _| {
+                    range
+                        .map(|ix| {
+                            gpui::div()
+                                .h(px(30.))
+                                .when(ix == 2, |row| row.debug_selector(|| "last-row".into()))
+                        })
+                        .collect()
+                })
+                .size_full()
+                .pt(px(10.))
+                .track_scroll(self.0.clone())
+            }
+        }
+
+        cx.set_auto_hide_scrollbars(false);
+        let list = gpui::UniformListScrollHandle::new();
+        let handle = list.0.borrow().base_handle.clone();
+        handle.reserve_permanent_scrollbar_gutter(px(PERMANENT_WIDTH));
+        let (_, visual) = cx.add_window_view(|_, _| PaddedList(list));
+        visual.simulate_resize(size(px(100.), px(100.)));
+        visual.run_until_parked();
+        assert_eq!(handle.max_offset().height, px(0.));
+        assert_eq!(visual.debug_bounds("last-row").unwrap().bottom(), px(100.));
     }
 
     #[gpui::test]
@@ -690,7 +883,7 @@ mod tests {
         visual.simulate_mouse_move(rail, None, Default::default());
         visual.simulate_click(rail, Default::default());
         bars.read_with(cx, |bars, _| {
-            assert!(!bars.hovered);
+            assert!(bars.hovered_axis.is_none());
             assert_eq!(bars.handle.offset().y, px(0.));
         });
         window
@@ -701,7 +894,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         visual.simulate_mouse_move(rail, None, Default::default());
-        assert!(bars.read_with(cx, |bars, _| bars.hovered));
+        assert!(bars.read_with(cx, |bars, _| bars.hovered_axis.is_some()));
         visual.simulate_mouse_move(point(px(100.), px(50.)), None, Default::default());
         cx.set_auto_hide_scrollbars(false);
         window
@@ -711,10 +904,10 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(visual.debug_bounds("scroll-content").unwrap().size.width, px(284.));
+        assert_eq!(visual.debug_bounds("scroll-content").unwrap().size.width, px(282.));
         visual.simulate_mouse_move(rail, None, Default::default());
         assert!(
-            bars.read_with(cx, |bars, _| bars.hovered),
+            bars.read_with(cx, |bars, _| bars.hovered_axis.is_some()),
             "Always bars remain interactive after expiry"
         );
         visual.simulate_click(rail, Default::default());
@@ -747,7 +940,7 @@ mod tests {
         );
         bars.read_with(cx, |bars, _| {
             assert!(bars.drag.is_some());
-            assert!(!bars.hovered);
+            assert!(bars.hovered_axis.is_none());
             assert!(bars.handle.offset().y < px(0.));
         });
         visual.simulate_mouse_move(point(px(600.), px(120.)), None, Default::default());
@@ -1133,9 +1326,9 @@ mod tests {
         assert_eq!(bars.opacity(hidden, false), 0.);
         assert_eq!(bars.opacity(hidden + VISIBLE_FOR, false), 0.);
         assert_eq!(bars.opacity(hidden, true), 1.);
-        bars.hovered = true;
+        bars.hovered_axis = Some(1);
         assert_eq!(bars.opacity(hidden, false), 1.);
-        bars.hovered = false;
+        bars.hovered_axis = None;
         bars.drag = Some(Drag { axis: 1, grab: 0. });
         assert_eq!(bars.opacity(hidden, false), 1.);
         bars.drag = None;

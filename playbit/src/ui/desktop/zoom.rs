@@ -179,8 +179,9 @@ fn report_save_failure(error: &str, _cx: &mut App) {
     crate::diagnostic!("Cannot save UI zoom: {error}");
     #[cfg(all(target_os = "macos", feature = "local-store"))]
     {
-        let details =
-            format!("Couldn’t save UI zoom. Try changing zoom again or retry quitting. {error}");
+        let details = format!(
+            "Playbit couldn’t save the zoom level. Try changing it again or quitting again. {error}"
+        );
         let kind = super::alert::Kind::Recoverable;
         // During deferred Quit, AppKit can drop its main window designation
         // while Sign In is still on screen and available for a retry.
@@ -347,7 +348,8 @@ mod tests {
                     "the preference save does not change sign-in flow"
                 );
                 assert!(window.accessibility_nodes_for_test().any(|(_, node)| {
-                    node.value() == Some("Zoom wasn’t saved. Retry zoom or Quit.")
+                    node.value()
+                        == Some("Try changing the zoom level again or quitting Playbit again.")
                         && node.live() == Some(gpui::accesskit::Live::Polite)
                 }));
             })
@@ -373,8 +375,8 @@ mod tests {
                             .expect("rendered control bounds")
                     };
                     assert!(
-                        bounds("Zoom wasn’t saved. Retry zoom or Quit.").y1
-                            <= bounds("Decline & Quit").y0
+                        bounds("Try changing the zoom level again or quitting Playbit again.").y1
+                            <= bounds("Decline and Quit").y0
                     );
                 })
                 .expect("agreement controls remain available");

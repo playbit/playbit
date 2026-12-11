@@ -3,6 +3,8 @@ use crate::network::ap::{
     ApConnection, ApReceiveStream, ApSendStream, ApStream, Frame, frame_type, operation::*,
 };
 
+use crate::store::bloblog;
+
 use super::service;
 pub use super::service::Result;
 
@@ -121,21 +123,204 @@ pub async fn receive_invitation(stream: &mut ApStream) -> Result<InvitationStatu
     Ok(serde_json::from_slice(&body)?)
 }
 
+struct PageReader<'a> {
+    stream: &'a mut ApStream,
+    frame: Vec<u8>,
+    offset: usize,
+}
+
+impl PageReader<'_> {
+    async fn bytes(&mut self, length: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while bytes.len() < length {
+            if self.offset == self.frame.len() {
+                let frame = self.stream.answer().await?;
+                if frame.flags != 0 {
+                    return Err("truncated bloblog page".into());
+                }
+                self.frame = service::data(frame)?;
+                if self.frame.is_empty() {
+                    return Err("empty bloblog page frame".into());
+                }
+                self.offset = 0;
+            }
+            let n = (length - bytes.len()).min(self.frame.len() - self.offset);
+            if n > bytes.capacity() - bytes.len() {
+                // Grow only as data arrives, up to the admitted entry length.
+                let capacity = bytes.capacity().saturating_mul(2).max(bytes.len() + n).min(length);
+                bytes.try_reserve_exact(capacity - bytes.len())?;
+            }
+            bytes.extend_from_slice(&self.frame[self.offset..self.offset + n]);
+            self.offset += n;
+        }
+        Ok(bytes)
+    }
+
+    async fn entries(
+        mut self,
+        scratch: Option<&std::path::Path>,
+    ) -> Result<(Vec<bloblog::Entry>, Option<bloblog::StagedEntry>)> {
+        let count =
+            u32::from_le_bytes(self.bytes(4).await?.try_into().expect("count width")) as usize;
+        if !(1..=bloblog::PAGE_ENTRIES).contains(&count) {
+            return Err("invalid bloblog page count".into());
+        }
+        let mut staged = None;
+        let mut entries = Vec::with_capacity(count);
+        let mut encoded = 4u64;
+        for _ in 0..count {
+            let bytes = self.bytes(bloblog::ENTRY_HEADER_BYTES).await?;
+            let header = bloblog::EntryHeader::decode(
+                bytes.as_slice().try_into().expect("entry header width"),
+            )?;
+            encoded += bloblog::ENTRY_HEADER_BYTES as u64 + u64::from(header.length);
+            if count > 1 && encoded > bloblog::PAGE_BYTES as u64 {
+                return Err("invalid bloblog page length".into());
+            }
+            if let Some(directory) = scratch
+                && header.length as usize > bloblog::PAGE_BYTES
+            {
+                staged = Some(self.stage(directory, header).await?);
+            } else {
+                entries.push(header.entry(self.bytes(header.length as usize).await?));
+            }
+        }
+        if self.offset != self.frame.len() {
+            return Err("trailing bloblog page bytes".into());
+        }
+        bloblog::encoded_len(&entries)?;
+        Ok((entries, staged))
+    }
+
+    async fn stage(
+        &mut self,
+        directory: &std::path::Path,
+        header: bloblog::EntryHeader,
+    ) -> Result<bloblog::StagedEntry> {
+        let directory = directory.to_owned();
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let writer = tokio::task::spawn_blocking(move || {
+            bloblog::StagedEntry::receive(
+                &directory,
+                header,
+                std::iter::from_fn(|| receive.blocking_recv()),
+            )
+        });
+        let mut remaining = header.length as usize;
+        while remaining != 0 {
+            let size = remaining.min(256 * 1024);
+            if send.send(self.bytes(size).await?).await.is_err() {
+                break;
+            }
+            remaining -= size;
+        }
+        drop(send);
+        Ok(writer.await??)
+    }
+}
+
+pub(crate) struct BloblogRead {
+    pub receipt: bloblog::ReplicaPage,
+    #[cfg(feature = "connected-engine")]
+    pub staged: Option<bloblog::StagedEntry>,
+}
+
+async fn bloblog_response(
+    connection: &ApConnection,
+    request: &ServiceRequest,
+    scratch: Option<&std::path::Path>,
+) -> Result<(ServiceResponse, BloblogRead)> {
+    // A retained AP table can serve its original inline pages before format promotion.
+    let mut request = request.clone();
+    if let ServiceRequest::GetBloblog { binary, .. } = &mut request {
+        if *binary {
+            *binary = connection
+                .describe()
+                .await?
+                .features
+                .iter()
+                .any(|name| name == service::BLOBLOG_OBJECTS);
+        }
+    } else {
+        return Err("expected get_bloblog".into());
+    }
+    let mut stream = begin(connection, &request).await?;
+    stream.finish()?;
+    let mut frame = stream.answer().await?;
+    let (binary, staged) = if frame.flags == 0 && frame.frame_type == frame_type::DIRECT {
+        if !matches!(request, ServiceRequest::GetBloblog { binary: true, .. }) {
+            return Err("unexpected binary bloblog response".into());
+        }
+        let reader = PageReader { stream: &mut stream, frame: service::data(frame)?, offset: 0 };
+        let (entries, staged) = reader.entries(scratch).await?;
+        frame = stream.answer().await?;
+        (Some(entries), staged)
+    } else {
+        (None, None)
+    };
+    let mut response = service::response(frame, request.operation_id())?;
+    let mut page: bloblog::ReplicaPage =
+        serde_json::from_value(response.data.take().ok_or("missing bloblog page")?)?;
+    if !page.page.entries.is_empty() && !bloblog::fits_released_batch(&page.page.entries) {
+        return Err("invalid inline bloblog page".into());
+    }
+    if let Some(entries) = binary {
+        if !page.page.entries.is_empty() {
+            return Err("duplicate bloblog page data".into());
+        }
+        page.page.entries = entries;
+    }
+    let ServiceRequest::GetBloblog { volume_id, log_id, cursor, .. } = &request else {
+        unreachable!()
+    };
+    let (volume, log, _, _, id) = bloblog::Cursor::fields(page.page.cursor.as_str())?;
+    let tail = staged
+        .as_ref()
+        .map(|entry| (entry.header().log, entry.header().id))
+        .or_else(|| page.page.entries.last().map(|e| (e.log, e.id)));
+    if volume.to_string() != *volume_id
+        || log != *log_id
+        || tail.is_some_and(|pair| pair != (log, id))
+        || (page.page.more
+            && (tail.is_none() || cursor.as_deref() == Some(page.page.cursor.as_str())))
+    {
+        return Err("invalid bloblog page cursor".into());
+    }
+    Ok((
+        response,
+        BloblogRead {
+            receipt: page,
+            #[cfg(feature = "connected-engine")]
+            staged,
+        },
+    ))
+}
+
+pub async fn get_bloblog(
+    connection: &ApConnection,
+    request: &ServiceRequest,
+) -> Result<crate::store::bloblog::ReplicaPage> {
+    Ok(bloblog_response(connection, request, None).await?.1.receipt)
+}
+
+#[cfg(feature = "connected-engine")]
+pub(crate) async fn read_bloblog(
+    connection: &ApConnection,
+    request: &ServiceRequest,
+    store: &crate::store::LocalStore,
+) -> Result<BloblogRead> {
+    let scratch = store.profile_path().join(crate::paths::STAGING);
+    Ok(bloblog_response(connection, request, Some(&scratch)).await?.1)
+}
+
 pub async fn request(
     connection: &ApConnection,
     request: &ServiceRequest,
 ) -> Result<ServiceResponse> {
-    if matches!(request, ServiceRequest::GetBloblog { .. }) {
-        return tokio::time::timeout(connection.response_timeout(), async {
-            let mut stream = begin(connection, request).await?;
-            stream.finish()?;
-            service::response(
-                stream.receive_with_body_limit(384 * 1024).await?,
-                request.operation_id(),
-            )
-        })
-        .await
-        .map_err(|_| crate::network::ap::ClientError::ResponseTimeout)?;
+    if matches!(request, ServiceRequest::GetBloblog { binary: true, .. }) {
+        let (mut response, page) = bloblog_response(connection, request, None).await?;
+        response.data = Some(serde_json::to_value(page.receipt)?);
+        return Ok(response);
     }
     let limit = match request {
         ServiceRequest::GetAppDisplay { .. } => Some(BUILD_DISPLAY_LIMIT),
@@ -252,37 +437,15 @@ async fn publish_payload(
     request: &ServiceRequest,
     delta: &[u8],
 ) -> Result<crate::network::ap::replication::PublicationAck> {
-    let frame = service::request(request)?;
-    // Covers stream admission and flow-control-blocked request/payload writes,
-    // as well as the response. This is an operation deadline, never a poll.
-    let bloblog = matches!(request, ServiceRequest::PublishBloblog { .. });
-    let mut submitted = false;
-    let result = tokio::time::timeout(connection.response_timeout(), async {
-        let mut publication = {
-            let _timing = crate::trace::Interval::new("ap.request_send");
-            let mut publication = PublicationStream {
-                stream: connection.open_stream().await.map_err(
-                    |error| -> Box<dyn std::error::Error + Send + Sync> {
-                        if bloblog { PublicationNotSent.into() } else { error.into() }
-                    },
-                )?,
-                complete: false,
-            };
-            submitted = true;
-            publication.stream.send(&frame).await?;
-            publication
-        };
+    tokio::time::timeout(connection.response_timeout(), async {
+        let mut publication =
+            PublicationStream { stream: begin(connection, request).await?, complete: false };
         send_data(&mut publication.stream, delta).await?;
         publication.stream.finish()?;
-        let ack = publication.acknowledgment(request.operation_id()).await?;
-        Ok(ack)
+        publication.acknowledgment(request.operation_id(), connection.response_timeout()).await
     })
-    .await;
-    match result {
-        Ok(result) => result,
-        Err(_) if bloblog && !submitted => Err(PublicationNotSent.into()),
-        Err(_) => Err(crate::network::ap::ClientError::ResponseTimeout.into()),
-    }
+    .await
+    .map_err(|_| crate::network::ap::ClientError::ResponseTimeout)?
 }
 
 struct PublicationStream {
@@ -293,9 +456,11 @@ impl PublicationStream {
     async fn acknowledgment(
         &mut self,
         operation_id: &str,
+        timeout: std::time::Duration,
     ) -> Result<crate::network::ap::replication::PublicationAck> {
         let _timing = crate::trace::Interval::new("ap.response_wait");
-        let frame = self.stream.receive_with_body_limit(4096).await?;
+        let frame =
+            tokio::time::timeout(timeout, self.stream.receive_with_body_limit(4096)).await??;
         let response = service::response(frame, operation_id)?;
         let ack: crate::network::ap::replication::PublicationAck = serde_json::from_value(
             response.data.ok_or("missing durable publication acknowledgment")?,
@@ -314,6 +479,7 @@ impl PublicationStream {
 pub(crate) struct BloblogUpload {
     publication: PublicationStream,
     last: u8,
+    timeout: std::time::Duration,
 }
 
 #[cfg(all(
@@ -325,13 +491,9 @@ impl BloblogUpload {
         mut self,
         operation_id: &str,
     ) -> Result<crate::network::ap::replication::PublicationAck> {
-        let timeout = self.publication.stream.response_timeout();
-        tokio::time::timeout(timeout, async {
-            self.publication.stream.write_frame_bytes(&[self.last]).await?;
-            self.publication.stream.finish()?;
-            self.publication.acknowledgment(operation_id).await
-        })
-        .await?
+        self.publication.stream.write_frame_bytes(&[self.last]).await?;
+        self.publication.stream.finish()?;
+        self.publication.acknowledgment(operation_id, self.timeout).await
     }
 }
 
@@ -344,21 +506,18 @@ pub(crate) async fn stage_bloblog(
     request: &ServiceRequest,
     bytes: &[u8],
 ) -> Result<BloblogUpload> {
-    if !matches!(request, ServiceRequest::PublishBloblog { .. })
-        || !(4..=crate::store::bloblog::MAX_BYTES).contains(&bytes.len())
-    {
+    if !matches!(request, ServiceRequest::PublishBloblog { .. }) || bytes.len() < 4 {
         return Err("invalid bloblog publication".into());
     }
-    tokio::time::timeout(connection.response_timeout(), async {
-        let mut publication =
-            PublicationStream { stream: begin(connection, request).await?, complete: false };
-        let _transfer = crate::trace::Interval::new("ap.transfer_send");
-        let frame = Frame::new(frame_type::DIRECT, 0, [], SERVICE_DESTINATION, bytes)?.encode()?;
-        let (&last, prefix) = frame.split_last().expect("a frame contains its length prefix");
-        publication.stream.write_frame_bytes(prefix).await?;
-        Ok(BloblogUpload { publication, last })
-    })
-    .await?
+    let mut publication = PublicationStream {
+        stream: open_bloblog(connection, request, bytes.len()).await?,
+        complete: false,
+    };
+    let _transfer = crate::trace::Interval::new("ap.transfer_send");
+    let (&last, prefix) = bytes.split_last().ok_or("empty bloblog publication")?;
+    publication.stream.write_frame_bytes(&bloblog_header(bytes.len())?).await?;
+    publication.stream.write_frame_bytes(prefix).await?;
+    Ok(BloblogUpload { publication, last, timeout: bloblog_timeout(connection, bytes.len()) })
 }
 
 impl Drop for PublicationStream {
@@ -393,16 +552,62 @@ pub async fn receive_replica_event(stream: &mut ApReceiveStream) -> Result<Vec<u
     Ok(bytes)
 }
 
+fn bloblog_header(length: usize) -> Result<Vec<u8>> {
+    let mut header = Frame::new(frame_type::DIRECT, 0, [], SERVICE_DESTINATION, [])?.encode()?;
+    if length <= super::MAX_FRAME_LEN - header.len() {
+        let frame_length = (header.len() + length) as u32;
+        header[..4].copy_from_slice(&frame_length.to_le_bytes());
+    } else {
+        header.clear();
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&(length as u64).to_le_bytes());
+    }
+    Ok(header)
+}
+
 /// Opaque bloblog batch on the existing volume publication transport.
 pub async fn publish_bloblog(
     connection: &ApConnection,
     request: &ServiceRequest,
     bytes: &[u8],
 ) -> Result<crate::network::ap::replication::PublicationAck> {
-    if !matches!(request, ServiceRequest::PublishBloblog { .. })
-        || !(4..=65536).contains(&bytes.len())
-    {
+    if !matches!(request, ServiceRequest::PublishBloblog { .. }) || bytes.len() < 4 {
         return Err("invalid bloblog publication".into());
     }
-    publish_payload(connection, request, bytes).await
+    let mut publication = PublicationStream {
+        stream: open_bloblog(connection, request, bytes.len()).await?,
+        complete: false,
+    };
+    publication.stream.write_frame_bytes(&bloblog_header(bytes.len())?).await?;
+    publication.stream.write_frame_bytes(bytes).await?;
+    publication.stream.finish()?;
+    publication
+        .acknowledgment(request.operation_id(), bloblog_timeout(connection, bytes.len()))
+        .await
+}
+
+async fn open_bloblog(
+    connection: &ApConnection,
+    request: &ServiceRequest,
+    length: usize,
+) -> Result<ApStream> {
+    let features: &[&str] = if length > service::BLOBLOG_INLINE_BYTES {
+        &["bloblog-append-v1", service::BLOBLOG_OBJECTS]
+    } else {
+        &["bloblog-append-v1"]
+    };
+    require_features(connection, features).await?;
+    let mut stream = tokio::time::timeout(connection.response_timeout(), connection.open_stream())
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .ok_or(PublicationNotSent)?;
+    let frame = service::request_with_features(request, features)?;
+    tokio::time::timeout(connection.response_timeout(), stream.send(&frame)).await??;
+    Ok(stream)
+}
+
+fn bloblog_timeout(connection: &ApConnection, bytes: usize) -> std::time::Duration {
+    connection.response_timeout()
+        + std::time::Duration::from_secs((bytes as u64).div_ceil(1024 * 1024))
 }

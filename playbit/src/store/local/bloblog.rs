@@ -148,8 +148,33 @@ impl LocalStore {
         log: EntryId,
         cursor: Option<&Cursor>,
     ) -> Result<Page> {
+        self.bloblog_get_limited(access, volume, log, cursor, u64::MAX)
+    }
+
+    pub(crate) fn bloblog_get_limited(
+        &self,
+        access: &Access,
+        volume: Id,
+        log: EntryId,
+        cursor: Option<&Cursor>,
+        max_entry: u64,
+    ) -> Result<Page> {
         self.with_bloblog(access, volume, log, Permission::Read, true, |store, _| {
-            store.get_committed(cursor)
+            store.get_committed_limited(cursor, max_entry)
+        })
+    }
+
+    #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
+    pub(crate) fn bloblog_guest_read(
+        &self,
+        access: &Access,
+        volume: Id,
+        log: EntryId,
+        cursor: Option<&Cursor>,
+        offset: u64,
+    ) -> Result<Vec<u8>> {
+        self.with_bloblog(access, volume, log, Permission::Read, true, |store, _| {
+            store.guest_read(cursor, offset)
         })
     }
 
@@ -183,7 +208,9 @@ impl LocalStore {
         log: EntryId,
         entries: &[Entry],
     ) -> Result<bool> {
-        self.receive_bloblog(access, volume, log, |store| store.apply(entries, false))
+        self.receive_bloblog(access, volume, log, entries.iter().map(|e| e.data.len()), |store| {
+            store.apply(entries, false)
+        })
     }
 
     #[cfg(any(test, feature = "connected-engine"))]
@@ -195,7 +222,59 @@ impl LocalStore {
         entries: &[Entry],
         receipt: bloblog::ApReceipt<'_>,
     ) -> Result<bool> {
-        self.receive_bloblog(access, volume, log, |store| store.apply_ap(entries, receipt))
+        self.receive_bloblog(access, volume, log, entries.iter().map(|e| e.data.len()), |store| {
+            store.apply_ap(entries, receipt)
+        })
+    }
+
+    #[cfg(any(test, feature = "connected-engine"))]
+    pub(crate) fn receive_detached_bloblog_page(
+        &self,
+        log: &Log<'_, kvdb::redb::RedbStorage>,
+        page: &Page,
+        staged: Option<&bloblog::StagedEntry>,
+        receipt: Option<bloblog::ApReceipt<'_>>,
+    ) -> Result<()> {
+        log.validate_cursor(&page.cursor)?;
+        if let Some(staged) = staged {
+            self.admit_bloblog_parts(std::iter::once(staged.header().length as usize))?;
+            staged
+                .apply(log, receipt.ok_or(Error::InvalidInput("missing AP log page receipt"))?)?;
+        } else {
+            self.admit_bloblog_parts(page.entries.iter().map(|e| e.data.len()))?;
+            if let Some(receipt) = receipt {
+                log.apply_ap(&page.entries, receipt)?;
+            } else {
+                log.apply(&page.entries, false)?;
+            }
+        }
+        log.save_cursor(&page.cursor)
+    }
+
+    fn admit_bloblog_parts(&self, mut lengths: impl Iterator<Item = usize>) -> Result<()> {
+        if lengths.any(|len| len > kvdb::VALUE_SIZE_MAX - 4 - bloblog::ENTRY_HEADER_BYTES) {
+            let _guard = self.lock_profile()?;
+            profile_format::enable_app_scopes(self, profile::format::BLOBLOG_PARTS)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "connected-engine")]
+    pub(crate) fn receive_staged_bloblog(
+        &self,
+        access: &Access,
+        volume: Id,
+        log: EntryId,
+        staged: &bloblog::StagedEntry,
+        receipt: bloblog::ApReceipt<'_>,
+    ) -> Result<bool> {
+        self.receive_bloblog(
+            access,
+            volume,
+            log,
+            std::iter::once(staged.header().length as usize),
+            |store| staged.apply(store, receipt),
+        )
     }
 
     fn receive_bloblog(
@@ -203,9 +282,11 @@ impl LocalStore {
         access: &Access,
         volume: Id,
         log: EntryId,
+        lengths: impl Iterator<Item = usize>,
         apply: impl FnOnce(&Log<'_, kvdb::redb::RedbStorage>) -> Result<bool>,
     ) -> Result<bool> {
         self.with_bloblog(access, volume, log, Permission::Read, true, |store, index| {
+            self.admit_bloblog_parts(lengths)?;
             let changed = apply(&store)?;
             if changed {
                 // Record the durable content commit even if readiness bookkeeping

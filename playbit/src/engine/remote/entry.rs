@@ -28,7 +28,8 @@ impl Remote {
             let live = self.live.as_mut().ok_or("live replication is unavailable")?;
             return self.runtime.block_on(live.retire_entry(address));
         }
-        let connection = self.connection.as_ref().ok_or("AP disconnected")?.clone();
+        let connection =
+            self.connection.as_ref().ok_or("Disconnected from the sync service")?.clone();
         let live = self.live.as_mut().ok_or("live replication is unavailable")?;
         let prepared =
             self.runtime.block_on(live.begin_entry(connection, address, session.cloned()))?;

@@ -209,6 +209,36 @@ fn closing_the_launch_receiver_does_not_terminate_the_engine() {
     assert!(engine.0.try_wait().unwrap().is_none());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_launcher_in_the_other_offline_mode_keeps_the_running_engine() {
+    // Tools never take over an app's offline engine: they fail without retrying.
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("profile");
+    let (diagnostics, errors) = UnixStream::pair().unwrap();
+    diagnostics.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let errors: OwnedFd = errors.into();
+    let mut engine = EngineProcess(
+        Command::new(executable())
+            .env("PLAYBIT_PROFILE", &profile)
+            .env(playbit::engine::offline_mode::ENV, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(errors))
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(diagnostics).read_line(&mut line).unwrap();
+    assert!(line.contains("] Playbit local engine:"));
+    let error = launch::ensure(&profile, executable()).unwrap_err();
+    assert_eq!(error.to_string(), playbit::engine::offline_mode::MISMATCH_ERROR);
+    assert!(engine.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        status(&profile).ap_connection.state,
+        playbit::engine::reply::ApConnectionState::OfflineMode
+    );
+}
+
 #[test]
 fn an_unrelated_endpoint_is_not_replaced_and_profile_is_untouched() {
     // An unrelated process must retain its endpoint and data regardless of its reply.
@@ -278,7 +308,7 @@ fn an_unrelated_endpoint_is_not_replaced_and_profile_is_untouched() {
             listener
         });
         let error = launch::ensure(profile, executable()).unwrap_err();
-        assert!(error.to_string().contains("not a separate Playbit engine"), "{case}: {error}");
+        assert!(error.to_string().contains("isn’t a separate Playbit engine"), "{case}: {error}");
         let listener = server.join().unwrap();
         assert_eq!(fs::read(profile.join("retained-data")).unwrap(), b"do not change");
         assert_eq!(fs::read_dir(profile).unwrap().count(), 2);
@@ -307,7 +337,7 @@ fn a_stalled_protocol_check_has_a_failure_deadline() {
         assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     });
     let mut stream = UnixStream::connect(directory.path().join("control/engine.sock")).unwrap();
-    assert!(ipc::check_protocol(&mut stream).unwrap_err().to_string().contains("did not respond"));
+    assert!(ipc::check_protocol(&mut stream).unwrap_err().to_string().contains("didn’t respond"));
     drop(stream);
     server.join().unwrap();
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
@@ -462,7 +492,7 @@ fn a_engine_that_cannot_exit_is_left_with_its_data_and_no_replacement() {
     // This child ignores SIGTERM: the exit deadline must fail without
     // escalating to SIGKILL or spawning a competing store owner.
     let error = launch::ensure(&profile, executable()).unwrap_err();
-    assert!(error.to_string().contains("did not stop"), "{error}");
+    assert!(error.to_string().contains("still running"), "{error}");
     assert!(old.0.try_wait().unwrap().is_none());
     assert_eq!(fs::read(profile.join("profile.kvdb")).unwrap(), retained);
     assert!(!profile.join("logs/engine.log").exists());

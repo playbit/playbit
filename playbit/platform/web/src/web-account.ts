@@ -74,7 +74,7 @@ export async function deleteWebAccount({ indexedDB, storage, caches }: WebStorag
             const request = indexedDB.deleteDatabase(name);
             request.onsuccess = resolve;
             request.onerror = () => reject(request.error);
-            request.onblocked = () => reject(Error('Close other Playbit tabs, then try clearing web browser data again'));
+            request.onblocked = () => reject(Error('Close the other Playbit tabs, then try clearing Playbit’s data from this browser again.'));
         });
     }
     const root = await storage.getDirectory();
@@ -115,7 +115,7 @@ export async function resetWebAccount({ tab, resume = false }: ResetRequest, dra
     try { await cleanup; }
     catch (error) {
         // The lock request rejects with a DOMException; only its name is inspected.
-        if ((error as DOMException).name === 'AbortError') throw Error('Close other Playbit tabs, then try clearing web browser data again');
+        if ((error as DOMException).name === 'AbortError') throw Error('Close the other Playbit tabs, then try clearing Playbit’s data from this browser again.');
         throw error;
     } finally { clearTimeout(timer); channel.close(); }
 }

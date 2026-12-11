@@ -65,13 +65,13 @@ test("unsupported scene has author guidance and conditional installed-app action
     await ui.join();
     assert.equal(ui.opens(), 1);
     assert.equal(ui.status(), "This app cannot run on the web");
-    assert.match(ui.text(), /Ask the app’s author/);
-    assert.match(ui.text(), /support depends on the app/);
+    assert.match(ui.text(), /Ask the author/);
+    assert.match(ui.text(), /Support depends on the app/);
     assert.equal(ui.action("Try in Playbit").href, "playbit:session:public:example");
-    ui.action("Cancel for now").onclick();
+    ui.action("Cancel for Now").onclick();
     assert.equal(ui.saved.at(-1).paused, true);
     assert.equal(ui.saved.at(-1).url, "https://playbit.app/s#example");
-    await ui.action("Resume joining").onclick();
+    await ui.action("Resume Joining").onclick();
     // Resume callback schedules join; allow connect/proof/request to settle.
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(ui.requests(), 2);
@@ -86,7 +86,7 @@ test("a blocked browser account can retain its data or explicitly start sign-in 
         history: { replaceState: (_, __, url) => { path = url; } },
         sessionStorage: { setItem: (key, value) => flags.set(key, value) }, beginWebReset: async () => { resets++; } });
     await ui.join();
-    const reset = ui.action("Clear local account data and sign in");
+    const reset = ui.action("Clear Local Account Data and Sign In");
     assert.match(ui.text(), /edits saved only in this browser will be lost/);
     await reset.onclick();
     assert.equal(resets, 0); assert.equal(flags.size, 0); assert.equal(path, undefined);
@@ -97,8 +97,8 @@ test("a blocked browser account can retain its data or explicitly start sign-in 
 test("an incompatible installation explains how to keep or replace the browser installation", async () => {
     const ui = page([{ kind: "ready" }], Object.assign(Error("Incompatible installation"), { code: "incompatible-installation-format" }));
     await ui.join();
-    assert.match(ui.status(), /installation needs a different version/);
-    assert.match(ui.text(), /new browser profile/); assert.match(ui.text(), /site’s data in your browser settings/);
+    assert.match(ui.status(), /browser needs a different version/);
+    assert.match(ui.text(), /another browser profile/); assert.match(ui.text(), /site data in your browser settings/);
 });
 
 test("a package requiring a missing host feature offers the installed app", async () => {
@@ -126,13 +126,13 @@ test("denied invitation supplies account-identification action and retries acces
     assert.equal(ui.opens(), 0);
     assert.equal(ui.status(), "Access to this session is unavailable");
     assert.equal(ui.error.textContent, "root version provisioning denied");
-    assert.match(ui.text(), /sender to check access/);
-    await ui.action("Copy account ID").onclick();
+    assert.match(ui.text(), /check your access to this version/);
+    await ui.action("Copy Account ID").onclick();
     assert.deepEqual(ui.copied, ["bob-account"]);
-    await ui.action("Check access again").onclick();
+    await ui.action("Check Access Again").onclick();
     assert.equal(ui.requests(), 2);
     assert.equal(ui.opens(), 1);
-    assert.equal(ui.status(), "Could not join yet. Your invitation is saved");
+    assert.equal(ui.status(), "Playbit couldn’t join the session yet. Your invitation is saved.");
 });
 
 test("joining with a different account checks its own agreement before opening the invitation", async () => {
@@ -153,15 +153,15 @@ test("withheld service key explains peer catch-up and offers installed handoff",
     assert.equal(ui.requests(), 1);
     assert.equal(ui.opens(), 0);
     assert.equal(ui.context.joining, false);
-    assert.equal(ui.status(), "This session needs an online peer");
-    assert.match(ui.text(), /key has not been shared/);
-    assert.match(ui.text(), /Web peer catch-up is not available yet/);
+    assert.equal(ui.status(), "This session needs another device online");
+    assert.match(ui.text(), /hasn’t been shared with Playbit’s servers/);
+    assert.match(ui.text(), /browser can’t get the data directly/);
     assert.match(ui.text(), /participant’s device is online/);
     assert.equal(ui.action("Open in Playbit").href, "playbit:session:public:example");
-    await ui.action("Check again").onclick();
+    await ui.action("Check Again").onclick();
     assert.equal(ui.requests(), 2);
     assert.equal(ui.saved.at(-1).joined, false);
-    ui.action("Cancel for now").onclick();
+    ui.action("Cancel for Now").onclick();
     assert.equal(ui.saved.at(-1).paused, true);
 });
 
@@ -170,11 +170,11 @@ test("access revoked during bootstrap uses denial actions while transient failur
     await ui.join();
     assert.equal(ui.terminated(), 1);
     assert.equal(ui.status(), "Access to this session is unavailable");
-    ui.action("Check access again");
+    ui.action("Check Access Again");
     const transient = page([{ kind: "ready" }], "Connection interrupted");
     await transient.join();
-    transient.action("Try again");
-    assert.equal(transient.status(), "Could not join yet. Your invitation is saved");
+    transient.action("Try Again");
+    assert.equal(transient.status(), "Playbit couldn’t join the session yet. Your invitation is saved.");
     assert.equal(transient.failures[0][0], "Could not join invitation");
     assert.equal(transient.failures[0][1].message, "Connection interrupted");
     assert.match(transient.failures[0][1].stack, /Connection interrupted/);
@@ -187,8 +187,8 @@ test("an absent AP replica explains unfinished sharing", async () => {
     ui.context.invitation.invitation.root.share_key_with_service = true;
     await ui.join();
     assert.equal(ui.status(), "Waiting for shared data to become available");
-    assert.match(ui.text(), /finish sharing this session/);
-    ui.action("Check again");
+    assert.match(ui.text(), /finish sharing/);
+    ui.action("Check Again");
 });
 
 test("waiting for AP shows progress and cancellation ignores late readiness", async () => {
@@ -202,15 +202,15 @@ test("waiting for AP shows progress and cancellation ignores late readiness", as
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(ui.requests(), 1);
     ui.action("Cancel").onclick();
-    assert.equal(ui.status(), "Joining paused. Your invitation is saved");
+    assert.equal(ui.status(), "Joining paused. Your invitation is saved.");
     assert.equal(ui.saved.at(-1).paused, true);
     assert.equal(ui.context.streams.size, 0);
     assert.ok(closed.includes(1));
     deliver({ kind: "ready" });
     await joining;
     assert.equal(ui.opens(), 0);
-    assert.equal(ui.status(), "Joining paused. Your invitation is saved");
-    ui.action("Resume joining");
+    assert.equal(ui.status(), "Joining paused. Your invitation is saved.");
+    ui.action("Resume Joining");
 });
 
 test("the creator's envelope is read once the session is registered and its details replace the placeholder", async () => {

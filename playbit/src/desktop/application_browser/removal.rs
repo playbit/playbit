@@ -1,10 +1,12 @@
 //! The menu, confirmation and worker reply all refer to the original account and app row.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::{
     runtime::{MenuEntry, MenuGlyph},
     store::AppRemovalImpact,
     ui::desktop::{popup, zoom::length as ui},
 };
+use playbit_api::ui::ThemeColor;
 use playbit_api::ui::{ButtonStyle, CheckState};
 use std::cell::Cell;
 
@@ -332,7 +334,7 @@ impl Shell {
             "confirm-remove-app",
             controls::Properties {
                 kind: controls::Kind::Button(ButtonStyle::Destructive),
-                label: "Remove app",
+                label: "Remove App",
                 disabled: checked && !drafts::can_erase(self.account.id, cx),
                 theme: &theme(),
             },
@@ -348,15 +350,15 @@ impl Shell {
             cancel.read(cx).focus(window);
         }
         let detail = if local {
-            "Your user volumes are kept. You can also erase this app’s local data on this Mac."
+            "Your personal volumes will stay in your account. You can also delete this app’s local data from this Mac."
         } else {
-            "Your user volumes are kept. This app has no local data to delete on this Mac."
+            "Your personal volumes will stay in your account. This app has no local data on this Mac."
         };
         let panel = div()
             .w(ui(328.))
             .max_w_full()
             .rounded(ui(16.))
-            .bg(rgb(0xececec))
+            .bg(theme_color_or(ThemeColor::WindowBackground, gpui::rgb(0xececec)))
             .shadow_lg()
             .p(ui(16.))
             .flex()
@@ -382,7 +384,7 @@ impl Shell {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(rgba(0x00000033))
+                .bg(theme::scrim_color(rgba(0x00000033)))
                 .flex()
                 .items_center()
                 .justify_center()

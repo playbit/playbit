@@ -20,7 +20,11 @@ SDK, and GUI from the same installation and use the same `PLAYBIT_PROFILE`.
 
 Read [app development](references/developing-apps.md) when creating or editing
 an app, and [data and images](references/data-and-images.md) when adding storage
-or images. The installed SDK source is the reference for precise Rust signatures:
+or images. For a game or anything animated, read
+[games and realtime](references/games-and-realtime.md): the canvas frame loop,
+input, pixel buffers, sound and the host feature names. For presence and live
+messages between instances, read [multiplayer](references/multiplayer.md).
+The installed SDK source is the reference for precise Rust signatures:
 `../../playbit-api/src/context/` and `../../playbit-api/src/ui/mod.rs`.
 
 For general product context, see [Playbit](https://playbit.app/). The bundled
@@ -36,9 +40,13 @@ for structured session and authorized data operations and `playbit_gui` for
 instance-targeted canvas input and rendered screenshots. Discover the installed
 tools through `tools/list`. Both interfaces use the same engine and profile.
 
-The bundled stdio server is `../../../MacOS/playbit-mcp` relative to this skill.
-An MCP client must be configured to launch it; installing this skill alone does
-not connect MCP. Runtime calls start the engine on demand. Keep the MCP process
+Check your tool list for `playbit` and `playbit_gui` before choosing. When they
+are absent, MCP is not connected: continue with `pb`, which covers the same
+work, and tell the user how to connect it. The bundled server is
+`../../../MacOS/playbit-mcp` relative to this skill. An MCP client launches it
+over stdio with that absolute path as the command and no arguments; set
+`PLAYBIT_PROFILE` in its environment only when the CLI uses one. Installing this
+skill alone does not connect MCP. Runtime calls start the engine on demand. Keep the MCP process
 alive between opening and closing a data context, since contexts belong to that
 process. Inspect state before retrying a mutation whose result is uncertain.
 
@@ -49,6 +57,13 @@ process. Inspect state before retrying a mutation whose result is uncertain.
    `pb init path/to/app --name "App Name"`; it creates missing directories,
    including parents, and requires an empty destination. It supplies a working
    Little List starter with a session-scoped task log and a matching SDK dependency.
+   Choose the starter closest to the request with `--template`: `list` (the
+   default) for stored data and native controls, `canvas` for a game or other
+   pixel canvas with keyboard and pointer input, `multiplayer` for a canvas
+   shared live by everyone in a session. The canvas starters have no schema.
+   `multiplayer` declares an empty `session` volume so its room can publish
+   any user's session. Each starter's `playbit.toml` already lists the host
+   features its source uses.
 2. Change into the source directory. Immediately run `pb run` in a retained
    terminal/process and let it open the native GUI **before implementing the
    requested changes**. Keep this source
@@ -56,14 +71,24 @@ process. Inspect state before retrying a mutation whose result is uncertain.
 3. Inspect the generated `src/app.rs`, `playbit.toml`, and relevant SDK methods.
    Make small usable changes. Successful builds hot-reload the same session;
    failed builds retain the working app and report errors on stderr. App logs
-   also stream there. Do not start another session for each edit.
+   also stream there. A rebuild follows a saved change to a file's contents.
+   Do not start another session for each edit. The exception is
+   an update that keeps failing for a reason outside the source, after
+   `pb doctor` shows nothing you can fix: then start a new session, and tell the
+   user that a new window replaces the old one.
 4. Keep persistent data in volumes. Declare shared documents under `session` in `playbit-volumes.json`.
+   When the source starts using another host capability, add its name to
+   `required_host_features` in `playbit.toml`, in any order.
    For docdb apps, edit `src/schema.pbdoc-schema` in the Schema Editor or
    regenerate Rust bindings after a source edit with `pb schema-gen src/schema.pbdoc-schema`.
 5. Exercise the requested behavior in the GUI, including persistence after
    reopening. Inspect the actual window as well as logs/build output. `pb frame`,
    `pb input`, `pb screenshot`, and `pb logs` address the known session instance;
-   their command help describes the supported arguments.
+   their command help describes the supported arguments. `pb logs SESSION`
+   prints every running instance's log entries; add `--follow` to keep reading,
+   `--grep TEXT` to filter and `--json` when you parse the output. A window
+   that other windows cover completely stops drawing, so its screenshot goes
+   stale; see [verification tools](references/developing-apps.md#verification-tools).
 
 Stopping the watcher retains the session and data. Resume development from the
 same source with `pb run --session SESSION`; reopen without source watching with
@@ -71,6 +96,22 @@ same source with `pb run --session SESSION`; reopen without source watching with
 detaches. Add `--detach` to return after launch. Report the source directory,
 session, demonstrated behavior, and any unverified limitation. Publishing or sharing is a separate
 user intention; creating an app does not require a deployment.
+
+## When something fails
+
+`pb doctor [SESSION]` reports the connection, the result of a synchronization
+attempt and the volume it stopped on with its owner and the sessions that use
+it, an earlier recorded failure such as a development update, queued
+operations, and each session's state on this device. It states what it observed
+and repairs nothing. Run it before changing code or restarting anything.
+
+| You see | It means | Do |
+| --- | --- | --- |
+| `Development update failed: Couldn't sync volume …` | A volume cannot synchronize. An update waits for the live replicas of the volumes its session uses, and for the registration of every volume this account owns. | Run `pb doctor` and read which volume it names, who owns it and which sessions use it. Tell the user; never trash or delete a volume to get past it. Save an edit to retry. |
+| `subscribe` or `publish` completes with `Unavailable` | Offline, or the service refused for now. | Run `pb doctor SESSION`. Retry after a delay. |
+| `subscribe` or `publish` completes with `AccessDenied` or `Unsupported` | This account cannot open the new session's World or Shared volume on this device, or the session's root volume is not shared with the service. | Do not retry. Read [multiplayer](references/multiplayer.md#readiness-and-errors). |
+| `Playbit on this device does not support the host feature …` in the output of `pb run`, `pb join` or `pb logs` | A `required_host_features` name is misspelled, or this device's Playbit lacks it (an older version, or a platform without it). The app did not open. | Copy the names from [games and realtime](references/games-and-realtime.md#host-features). A corrected build does not reopen the app: run `pb stop SESSION`, end `pb run`, then `pb run --session SESSION`. |
+| An edit is not picked up | Rebuilds follow file contents, not timestamps. | Save a real change. |
 
 ## Data vocabulary
 

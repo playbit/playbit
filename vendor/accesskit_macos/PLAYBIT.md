@@ -8,5 +8,12 @@ See Apple's AX checkbox convention as exercised by WebKit:
 https://bugs.webkit.org/show_bug.cgi?id=158876
 
 A regression test covers the three values through the native adapter wrapper.
-All other adapter code is unchanged. GPUI owns projection and action dispatch;
-this adapter only provides native accessibility peers and notifications.
+
+The DocDB viewer uses native outline disclosure levels and expanded state,
+including the action and native notifications for expanding or collapsing a row.
+Both outline and report rows expose their index. Report cells expose their
+indices, column header relationships, and sort direction through AppKit. Native
+hit testing respects the bounds of containers that clip their children.
+
+GPUI owns projection and action dispatch. This adapter provides native
+accessibility peers and notifications.

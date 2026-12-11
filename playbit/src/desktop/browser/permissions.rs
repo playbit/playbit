@@ -1,12 +1,15 @@
 //! Permission drafts replace volume defaults only after an explicit save.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::network::ap::operation::{ACCOUNT_DISPLAY_NAMES_MAX, AccountDisplayName};
 use crate::ui::desktop::typography::tabular_numerals;
 use crate::ui::desktop::zoom::length as ui;
+use playbit_api::ui::ThemeColor;
 
 const FULL_ACCESS: [Permission; 4] =
     [Permission::Read, Permission::Write, Permission::Append, Permission::ManagePermissions];
 const GRANTS_PER_PAGE: usize = ACCOUNT_DISPLAY_NAMES_MAX - 1;
+const PERMISSION_WIDTH: f32 = 132.;
 
 #[derive(Default)]
 pub(super) struct Names {
@@ -228,7 +231,7 @@ impl Browser {
             let checked = target == Some(&Subject::SessionParticipants);
             items.push(permission_choice(
                 4,
-                "Session participants".into(),
+                "Session Participants".into(),
                 Some(checked),
                 !checked && self.has_permission_subject(&Subject::SessionParticipants),
             ));
@@ -272,7 +275,7 @@ impl Browser {
         }
         let save = self.button(
             "save-permissions",
-            "Save permissions",
+            "Save Permissions",
             disabled
                 || !super::super::draft_publications::available(cx)
                 || self.permissions_pending.is_some()
@@ -284,7 +287,7 @@ impl Browser {
         );
         let discard = self.button(
             "discard-permissions",
-            "Discard changes",
+            "Discard Changes",
             (self.selected.is_none() && self.volume_details.is_none())
                 || self.permissions_pending.is_some()
                 || self
@@ -365,7 +368,7 @@ impl Browser {
                     .line_height(ui(16.))
                     .text_size(ui(11.))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgba(0x00000066)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000066))),
                 )
             })
             .pb(ui(if entry { 24. } else { 16. }))
@@ -390,7 +393,10 @@ impl Browser {
                 self.text("volume-permissions-refresh", "Refreshing permissions…", cx)
                     .mx(ui(12.))
                     .mb(ui(12.))
-                    .text_color(gpui::black().alpha(0.5)),
+                    .text_color(theme_color_or(
+                        ThemeColor::TextSecondary,
+                        gpui::black().alpha(0.5),
+                    )),
             );
         }
         self.permission_actions(panel, disabled, cx)
@@ -416,13 +422,13 @@ impl Browser {
             .pr(ui(6.))
             .rounded(ui(6.))
             .border_1()
-            .border_color(rgba(0x0000001a))
+            .border_color(theme_color_or(ThemeColor::Separator, gpui::rgba(0x0000001a)))
             .child(
                 gpui::svg()
                     .path("permission-person")
                     .size(ui(16.))
                     .flex_none()
-                    .text_color(gpui::black()),
+                    .text_color(theme_color_or(ThemeColor::Text, gpui::black())),
             )
             .child(
                 self.text("permission-owner", name, cx)
@@ -431,11 +437,11 @@ impl Browser {
                     .truncate()
                     .text_size(ui(11.))
                     .line_height(ui(24.))
-                    .text_color(rgba(0x000000e6)),
+                    .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000e6))),
             )
             .child(
                 tabular_numerals(host_text::element_with_value(
-                    owner[..6].to_owned().into(),
+                    owner[..6].to_owned(),
                     owner.into(),
                     self.text_id("permission-owner-id", cx),
                     false,
@@ -446,7 +452,7 @@ impl Browser {
                 .truncate()
                 .text_size(ui(11.))
                 .line_height(ui(24.))
-                .text_color(rgba(0x00000080)),
+                .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000080))),
             );
         div()
             .h(ui(24.))
@@ -473,7 +479,7 @@ impl Browser {
             [Permission::Read, Permission::Write, Permission::Append].into_iter().all(|flag|
                 acl.permits(Some(Principal::Human(self.volume.owner)), flag)));
         if full {
-            return self.permission_static_access("Full access", cx);
+            return self.permission_static_access("Full Access", cx);
         }
         if let Some((index, grant)) = grant {
             div().child(self.grant_permission_popup(*index, grant, disabled, cx))
@@ -496,7 +502,7 @@ impl Browser {
 
     fn permission_static_access(&mut self, label: &str, cx: &mut Context<Self>) -> gpui::Div {
         div()
-            .w(ui(107.))
+            .w(ui(PERMISSION_WIDTH))
             .h(ui(24.))
             .flex_none()
             .flex()
@@ -505,14 +511,14 @@ impl Browser {
             .pr(ui(8.))
             .rounded(ui(6.))
             .border_1()
-            .border_color(rgba(0x0000001a))
+            .border_color(theme_color_or(ThemeColor::Separator, gpui::rgba(0x0000001a)))
             .child(
                 self.text("permission-owner-access", label.to_owned(), cx)
                     .min_w_0()
                     .truncate()
                     .text_size(ui(11.))
                     .line_height(ui(24.))
-                    .text_color(rgba(0x000000e6)),
+                    .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000e6))),
             )
     }
 
@@ -520,7 +526,7 @@ impl Browser {
         if self.signed_in_account == Some(account) {
             self.signed_in_name
                 .as_ref()
-                .map_or_else(|| "You".into(), |name| format!("{name} (You)"))
+                .map_or_else(|| "You".into(), |name| format!("{name} (you)"))
         } else if let Some(name) = self
             .permission_names
             .participants
@@ -769,7 +775,7 @@ impl Browser {
         let target = grant.subject.clone();
         let remove = self.button(
             &format!("remove-grant-{index}"),
-            "Remove permission",
+            "Remove Permission",
             disabled,
             move |this, cx| {
                 if !this.permission_edit_allowed(entry)
@@ -811,7 +817,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> Entity<controls::Control> {
         let current = permission_preset(&grant.permissions);
-        let labels = ["Read only", "Read + Write", "Full access"];
+        let labels = ["Read Only", "Read and Write", "Full Access"];
         let mut items: Vec<_> = labels
             .iter()
             .enumerate()
@@ -863,7 +869,7 @@ impl Browser {
         );
         popup.update(cx, |control, cx| {
             control.set_popup_context(None, "", cx);
-            control.set_button_size(107., 24., cx);
+            control.set_button_size(PERMISSION_WIDTH, 24., cx);
         });
         popup
     }
@@ -877,7 +883,7 @@ impl Browser {
     ) -> Entity<controls::Control> {
         let (label, detail, icon) = match grant.subject {
             Subject::Public => ("Everyone".into(), String::new(), Some("permission-person-popup")),
-            Subject::SessionParticipants => ("Session participants".into(), String::new(), None),
+            Subject::SessionParticipants => ("Session Participants".into(), String::new(), None),
             Subject::Principal(Principal::Human(id)) => {
                 (self.permission_human_label(id), id.to_string(), Some("permission-person-popup"))
             }
@@ -893,8 +899,8 @@ impl Browser {
             items.push(permission_choice(0, title, Some(true), true));
         }
         items.extend([
-            permission_choice(1, "Change account…".into(), None, false),
-            permission_choice(2, "Change service…".into(), None, false),
+            permission_choice(1, "Change Account…".into(), None, false),
+            permission_choice(2, "Change Service…".into(), None, false),
             permission_choice(
                 3,
                 "Everyone".into(),
@@ -906,9 +912,11 @@ impl Browser {
         let volume = self.volume.id;
         let entry = self.selected;
         let target = grant.subject.clone();
+        let popup_label =
+            if grant.subject == Subject::SessionParticipants { "Participants" } else { &label };
         let popup = self.popup(
             &format!("grant-subject-{index}"),
-            &label,
+            popup_label,
             disabled,
             &items,
             move |choice, this, cx| {
@@ -956,7 +964,7 @@ impl Browser {
         let offset = self.permission_offset;
         let previous = self.button(
             "grants-previous",
-            "Previous permissions",
+            "Previous Permissions",
             offset == 0,
             |this, _| {
                 this.permission_offset = this.permission_offset.saturating_sub(GRANTS_PER_PAGE)
@@ -965,7 +973,7 @@ impl Browser {
         );
         let next = self.button(
             "grants-next",
-            "Next permissions",
+            "Next Permissions",
             offset + GRANTS_PER_PAGE >= count,
             |this, _| this.permission_offset += GRANTS_PER_PAGE,
             cx,
@@ -985,7 +993,7 @@ impl Browser {
         let entry = self.selected;
         let add = self.button(
             "start-grant",
-            "Add permission",
+            "Add Permission",
             !self.can_add_grant() || self.adding_grant || !self.local_draft_ready(cx),
             move |this, cx| {
                 if this.permission_edit_allowed(entry) && this.can_add_grant() && !this.adding_grant
@@ -1054,7 +1062,7 @@ impl Browser {
             return true;
         }
         if acl.grants.iter().any(|grant| grant.subject == subject) {
-            self.hint = "That identity already has a permission row.".into();
+            self.hint = "This identity already has permissions.".into();
             return false;
         }
         if let Some(target) = target {
@@ -1065,7 +1073,7 @@ impl Browser {
                 && grant.permissions.contains(&Permission::ManagePermissions)
             {
                 self.hint =
-                    "Everyone cannot manage permissions. Choose a lower access level first.".into();
+                    "The Everyone group can’t manage permissions. Choose a lower access level first.".into();
                 return false;
             }
             grant.subject = subject;
@@ -1149,7 +1157,7 @@ impl Browser {
             .map_or_else(|| self.can_add_grant(), |subject| self.has_permission_subject(subject));
         let add = self.button(
             "add-grant",
-            if target.is_some() { "Apply identity" } else { "Add reader" },
+            if target.is_some() { "Apply Identity" } else { "Add Reader" },
             disabled || !valid || !allowed,
             move |this, cx| {
                 if !this.permission_edit_allowed(entry)

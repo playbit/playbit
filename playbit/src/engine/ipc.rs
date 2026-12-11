@@ -1,4 +1,5 @@
 //! Bounded local IPC. This socket is never a remote service endpoint.
+pub(crate) mod bloblog;
 pub mod codec;
 pub(crate) mod request_memory;
 use crate::engine::{
@@ -26,8 +27,9 @@ pub const CHANGE_REPLY_CREDIT: usize = 256;
 /// Includes the prefix and length field for the fixed change-wait request.
 const CHANGE_REQUEST_LIMIT: usize = 256;
 pub(crate) const REQUEST_QUEUE_FULL: &str =
-    "Local request queue is full; this request did not start";
-pub(crate) const OVERSIZED_REPLY: &str = "Local response exceeds its limit; operation was dispatched and must not be retried automatically";
+    "The local request queue is full. This request didn’t start.";
+pub(crate) const OVERSIZED_REPLY: &str =
+    "The local response is too large. The operation was sent. Don’t retry it automatically.";
 pub const INCOMPATIBLE_ENGINE: &str = "The local Playbit engine uses a different protocol.";
 
 /// A small launch-only exchange. Never use the general 4 MiB/300 s call limits
@@ -71,7 +73,7 @@ fn read_protocol_bytes(
     mut bytes: &mut [u8],
     deadline: Instant,
 ) -> Result<()> {
-    const UNAVAILABLE: &str = "Playbit’s background engine did not respond. Reopen Playbit to retry; your local data is retained.";
+    const UNAVAILABLE: &str = "Playbit’s background engine didn’t respond. Your local data is still available. Reopen Playbit to try again.";
     while !bytes.is_empty() {
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -95,7 +97,7 @@ fn read_protocol_bytes(
             Ok(0) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "engine exited during protocol identification",
+                    "The engine quit before identifying its protocol.",
                 )
                 .into());
             }
@@ -120,8 +122,8 @@ pub const ENGINE_READY: &[u8] = b"{\"ready\":true}\n";
 /// Failed startup: followed by a little-endian u32 length and bounded JSON diagnostic.
 pub const ENGINE_FAILED: &[u8] = b"{\"error\":true}\n";
 const _: () = assert!(ENGINE_READY.len() == ENGINE_FAILED.len());
-pub const PROFILE_OPEN_ERROR: &str = "Playbit could not open this local profile. Your data has been retained. See the profile’s logs for details.";
-pub const CORRUPT_STORE_ERROR: &str = "The local store is corrupt.";
+pub const PROFILE_OPEN_ERROR: &str = "Playbit couldn’t open this profile. Your data is still on this device. Check the profile’s logs for details.";
+pub const CORRUPT_STORE_ERROR: &str = "The data store on this device is damaged.";
 pub fn write(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
     Ok(codec::write(stream, bytes)?)
 }
@@ -133,6 +135,7 @@ pub fn read(stream: &mut UnixStream) -> Result<codec::Bytes> {
 /// Materialize only results which must outlive this buffer.
 pub struct Response {
     bytes: codec::Bytes,
+    attachment: Option<UnixStream>,
 }
 
 /// A complete, validated engine rejection, distinct from an uncertain exchange.
@@ -152,7 +155,7 @@ impl Response {
         if let ArchivedReply::Error { error } = codec::access::<ArchivedReply>(&bytes)? {
             return Err(Box::new(RejectedReply(error.to_string())));
         }
-        Ok(Self { bytes })
+        Ok(Self { bytes, attachment: None })
     }
     #[allow(unsafe_code, reason = "Response owns an immutable, validated archive.")]
     pub fn archived(&self) -> &ArchivedReply {
@@ -163,7 +166,24 @@ impl Response {
         unsafe { rkyv::access_unchecked::<ArchivedReply>(&self.bytes) }
     }
     pub fn into_owned(self) -> Result<Reply> {
-        Ok(rkyv::api::low::deserialize::<Reply, rkyv::rancor::Error>(self.archived())?)
+        let reply = rkyv::api::low::deserialize::<Reply, rkyv::rancor::Error>(self.archived())?;
+        match (reply, self.attachment) {
+            (Reply::BloblogPageStream(mut outcome), Some(reader)) => {
+                let Some(crate::runtime::host::DataResult::BloblogPage(page)) = &mut outcome.result
+                else {
+                    return Err("invalid IPC bloblog receipt".into());
+                };
+                if !page.entries.is_empty() || outcome.status != 0 {
+                    return Err("invalid IPC bloblog receipt".into());
+                }
+                page.entries = bloblog::read_page(reader)?;
+                Ok(Reply::Syscall(outcome))
+            }
+            (Reply::BloblogPageStream(_), None) | (_, Some(_)) => {
+                Err("missing or unexpected IPC bloblog stream".into())
+            }
+            (reply, None) => Ok(reply),
+        }
     }
 }
 
@@ -203,18 +223,18 @@ pub fn verify_peer(stream: &UnixStream) -> Result<()> {
             return Err(std::io::Error::last_os_error().into());
         }
         if size as usize != std::mem::size_of_val(&credentials) {
-            return Err("invalid local peer credentials".into());
+            return Err("Invalid local peer credentials".into());
         }
         credentials.uid
     };
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
-    compile_error!("local peer credential verification is not implemented for this target");
+    compile_error!("This platform can’t verify local peer credentials.");
     // SAFETY: geteuid takes no arguments and returns this process's OS identity.
     require_uid(uid, unsafe { libc::geteuid() })
 }
 fn require_uid(peer: libc::uid_t, expected: libc::uid_t) -> Result<()> {
     if peer != expected {
-        return Err("local endpoint belongs to a different OS account".into());
+        return Err("The local endpoint belongs to another operating system account.".into());
     }
     Ok(())
 }
@@ -239,9 +259,13 @@ impl ChangeWait {
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EALREADY))
                 {
-                    "Local change endpoint is busy; this wait did not start".to_owned()
+                    "The local change endpoint is busy. Playbit didn’t start waiting for changes."
+                        .to_owned()
                 } else {
-                    format!("Local change wait did not start for {}: {e}", profile.display())
+                    format!(
+                        "Playbit couldn’t start waiting for changes to {}: {e}",
+                        profile.display()
+                    )
                 }
             })?;
         let mut stream: UnixStream = socket.into();
@@ -257,7 +281,7 @@ impl ChangeWait {
         // A partial read-only wait can be discarded safely. Do not wait for
         // socket space before the caller can acquire its cancellation handle.
         write(&mut stream, &request).map_err(|e| {
-            format!("Local change request could not be sent; this wait did not start: {e}")
+            format!("Playbit couldn’t send the request for local changes, so it didn’t start waiting: {e}")
         })?;
         stream.set_nonblocking(false)?;
         Ok(Self { stream })
@@ -294,7 +318,7 @@ impl ChangeWait {
         let bytes = codec::read(&mut self.stream, CHANGE_REPLY_CREDIT - codec::PREFIX_LEN)?;
         let response = Response::new(bytes)?;
         if !matches!(response.archived(), ArchivedReply::Changes(_)) {
-            return Err("unexpected local change reply".into());
+            return Err("Unexpected local change reply".into());
         }
         Ok(response)
     }
@@ -314,8 +338,10 @@ pub fn call_archive(profile: &Path, request: &Request) -> Result<Response> {
     if let Request::WaitChanges { after } = request {
         return ChangeWait::connect(profile, *after)?.receive_archive();
     }
-    let mut stream = UnixStream::connect(profile.join(crate::paths::ENGINE_SOCKET))
-        .map_err(|e| format!("start playbit-engine for {}: {e}", profile.display()))?;
+    let mut stream =
+        UnixStream::connect(profile.join(crate::paths::ENGINE_SOCKET)).map_err(|e| {
+            format!("Playbit couldn’t connect to playbit-engine for {}: {e}", profile.display())
+        })?;
     call_stream_archive(&mut stream, request)
 }
 
@@ -334,15 +360,49 @@ pub(crate) fn call_stream_admitted(
     // Preference saves drain during normal quit; a stalled local owner must not
     // retain that drain for the general long-running operation timeout.
     let preference = matches!(request, Request::UiZoom { .. } | Request::BrowserDrafts { .. });
+    // A remote page or append can keep making progress past the control socket timeout.
     let receiving = matches!(request, Request::Syscall { call, .. }
-        if matches!(call.operation, crate::runtime::host::DataOperation::ChannelEvents { .. } | crate::runtime::host::DataOperation::BloblogAppend { .. }));
+        if call.operation.kind().bloblog() || matches!(call.operation, crate::runtime::host::DataOperation::ChannelEvents { .. }));
     stream.set_read_timeout(if receiving {
         None
     } else {
         Some(Duration::from_secs(if preference { 3 } else { 300 }))
     })?;
     stream.set_write_timeout(Some(Duration::from_secs(if preference { 3 } else { 30 })))?;
-    let reply = exchange_archive(stream, request)?;
+    let Request::Syscall { context, operation, mutation, call } = request else {
+        return exchange_archive(stream, request);
+    };
+    if !call.operation.kind().bloblog() {
+        return exchange_archive(stream, request);
+    }
+    if let crate::runtime::host::DataOperation::BloblogAppend { log, append_id, blobs } =
+        &call.operation
+        && bloblog::large(blobs.iter().map(Vec::len))
+    {
+        let header = Request::Syscall {
+            context: *context,
+            operation: *operation,
+            mutation: *mutation,
+            call: Box::new(crate::runtime::host::DataCall {
+                volume: call.volume,
+                operation: crate::runtime::host::DataOperation::BloblogAppend {
+                    log: *log,
+                    append_id: *append_id,
+                    blobs: Vec::new(),
+                },
+            }),
+        };
+        let archive = codec::encode(&header, codec::MAX_ARCHIVE)?;
+        let frame = codec::frame_header(archive.len())?;
+        let (writer, reader) = UnixStream::pair()?;
+        let sent = bloblog::send(stream, &frame, &reader)?;
+        stream.write_all(&frame[sent..])?;
+        stream.write_all(&archive)?;
+        bloblog::write_append(writer, reader, stream, blobs)?;
+    } else {
+        codec::write(stream, &codec::encode(request, codec::MAX_ARCHIVE)?)?;
+    }
+    let reply = receive_bloblog_reply(stream, request)?;
     if matches!(request, Request::Syscall { call, .. } if call.operation.kind() == crate::runtime::host::DataKind::BloblogAppend)
         && matches!(reply.archived(), ArchivedReply::Syscall(outcome) if outcome.status.to_native() == playbit_api::abi::syscall::Error::WouldBlock as i32)
     {
@@ -367,6 +427,20 @@ pub(super) fn exchange_archive(
     receive_reply(stream, request)
 }
 
+fn receive_bloblog_reply(stream: &mut UnixStream, request: &Request) -> Result<Response> {
+    let mut first = [0; 1];
+    let (count, attachment) = bloblog::receive(stream, &mut first)?;
+    if count != 1 {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    let mut response = receive_reply(&mut first.as_slice().chain(stream), request)?;
+    if attachment.is_some() != matches!(response.archived(), ArchivedReply::BloblogPageStream(_)) {
+        return Err("invalid IPC bloblog stream".into());
+    }
+    response.attachment = attachment;
+    Ok(response)
+}
+
 fn receive_reply(stream: &mut impl Read, request: &Request) -> Result<Response> {
     let bytes = {
         let _timing = crate::trace::Span::new("ipc.response_read");
@@ -381,7 +455,7 @@ fn receive_reply(stream: &mut impl Read, request: &Request) -> Result<Response> 
     let response = Response::new(bytes)?;
     if !response.archived().matches_request(request) {
         return Err(
-            "The local engine returned an unexpected reply; do not retry a mutation automatically"
+            "The local engine returned an unexpected response. Don’t automatically repeat an operation that changes data."
                 .into(),
         );
     }
@@ -529,7 +603,9 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(error.contains("unexpected reply") && error.contains("do not retry"));
+        assert!(
+            error.contains("unexpected response") && error.contains("Don’t automatically repeat")
+        );
         worker.join().unwrap();
     }
 
@@ -631,7 +707,7 @@ mod tests {
         drop(listener);
         drop(connected);
         worker.join().unwrap();
-        assert!(result.unwrap().unwrap_err().contains("did not start"));
+        assert!(result.unwrap().unwrap_err().contains("start waiting for changes"));
     }
 
     #[test]
@@ -661,7 +737,7 @@ mod tests {
         let wrong = codec::encode(&Reply::Disconnected { disconnected: true }, 248).unwrap();
         for (reply, expected) in [
             (b"not an archive".as_slice(), None),
-            (&wrong, Some("unexpected")),
+            (&wrong, Some("Unexpected")),
             (&error, Some("waiter limit")),
         ] {
             let (stream, mut server) = UnixStream::pair().unwrap();

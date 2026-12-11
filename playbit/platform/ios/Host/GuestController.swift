@@ -101,7 +101,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         navigationItem.rightBarButtonItem = UIBarButtonItem(title: "App", menu: appMenu())
         scroll.translatesAutoresizingMaskIntoConstraints = false; scroll.delaysContentTouches = false; scroll.canCancelContentTouches = false
         stack.axis = .vertical; stack.spacing = 12; stack.translatesAutoresizingMaskIntoConstraints = false
-        availability.text = "Pending remote availability"
+        availability.text = "Waiting for data to become available online"
         availability.font = .preferredFont(forTextStyle: .footnote); availability.textColor = .secondaryLabel; availability.numberOfLines = 0
         stack.addArrangedSubview(availability)
         openingAction.configuration = .tinted()
@@ -131,11 +131,11 @@ final class GuestController: UIViewController, UITextFieldDelegate {
     }
     private func appMenu() -> UIMenu {
         UIMenu(children: [
-            UIAction(title: "Copy invitation", image: UIImage(systemName: "link"), attributes: invitation == nil ? [.disabled] : []) { [weak self] _ in self?.copyInvitation() },
+            UIAction(title: "Copy Invitation", image: UIImage(systemName: "link"), attributes: invitation == nil ? [.disabled] : []) { [weak self] _ in self?.copyInvitation() },
             UIAction(title: "Personal volumes", image: UIImage(systemName: "externaldrive")) { [weak self] _ in self?.personalVolumes() },
-            UIAction(title: "Check for updates", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in self?.checkUpdates() },
+            UIAction(title: "Check for Updates", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in self?.checkUpdates() },
             UIAction(title: "Logs", image: UIImage(systemName: "text.alignleft")) { [weak self] _ in self?.logs() },
-            UIAction(title: "Quit app", image: UIImage(systemName: "xmark.circle")) { [weak self] _ in self?.quit() }
+            UIAction(title: "Quit App", image: UIImage(systemName: "xmark.circle")) { [weak self] _ in self?.quit() }
         ])
     }
     override func viewDidLayoutSubviews() {
@@ -153,7 +153,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         let height = max(0, scroll.bounds.height - 32 - guest.view.frame.minY)
         guard let value = GuestSurface(width: Double(width), height: Double(height),
             pixelScale: Float(window.screen.scale)) else {
-            availability.text = "The app's display dimensions are unavailable."
+            availability.text = "The app’s display size is unavailable."
             return
         }
         surface.notify(value) { self.enqueue([$0]) }
@@ -247,7 +247,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         let result = Array(instance.utf8).withUnsafeBufferPointer {
             pb_ios_audio_active($0.baseAddress, $0.count, active ? 1 : 0)
         }
-        if result != 0 { availability.text = "The app's sound identity is unavailable." }
+        if result != 0 { availability.text = "Playbit couldn’t identify the app’s audio output." }
     }
     @objc private func audioInterruption(_ notification: Notification) {
         guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -317,7 +317,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
             case .success(let value):
                 guard let instance = value["instance_id"] as? String,
                     let generation = value["generation"] as? UInt64, generation > 0 else {
-                    self.openingFailed("The app's opening result is unavailable.")
+                    self.openingFailed("Playbit couldn’t confirm that the app opened.")
                     return
                 }
                 self.instance = instance; self.generation = generation
@@ -334,8 +334,8 @@ final class GuestController: UIViewController, UITextFieldDelegate {
     private func openingFailed(_ message: String) {
         if instance == nil, Self.selected[session] === self { Self.selected[session] = nil }
         openingPaused = true
-        availability.text = "\(message) Your app and saved data are retained."
-        openingAction.isEnabled = true; openingAction.setTitle("Resume opening", for: .normal)
+        availability.text = "\(message) Your app and saved data are still available."
+        openingAction.isEnabled = true; openingAction.setTitle("Resume Opening", for: .normal)
     }
     @objc private func openingActionPressed() {
         if openingPaused { startOpening(); return }
@@ -345,10 +345,10 @@ final class GuestController: UIViewController, UITextFieldDelegate {
                 switch result {
                 case .failure(let error): self.openingFailed(error.localizedDescription)
                 case .success(let value):
-                    guard value["quit"] as? String == instance else { self.openingFailed("The app's Quit result is unavailable."); return }
+                    guard value["quit"] as? String == instance else { self.openingFailed("Playbit couldn’t confirm that the app quit."); return }
                     self.closedInstance()
                     self.openingFailed(value["drain_failed"] as? Bool == true
-                        ? "The app closed before finishing its work. Committed data is retained; unfinished work will not be repeated."
+                        ? "The app closed before finishing its work. Your saved data is still available. Playbit won’t repeat unfinished actions."
                         : "Opening paused.")
                 }
             }
@@ -379,12 +379,12 @@ final class GuestController: UIViewController, UITextFieldDelegate {
                 switch transfer["kind"] as? String {
                 case "complete": self.openPreparedGuest()
                 case "failed":
-                    self.openingFailed(transfer["message"] as? String ?? "The app could not open yet.")
+                    self.openingFailed(transfer["message"] as? String ?? "The app couldn’t open yet.")
                     self.pendingUpdate = transfer["update"] as? [String: Any]
                     self.updateStack.isHidden = self.pendingUpdate == nil
                     if let update = self.pendingUpdate {
                         self.updateMessage.text = update["message"] as? String
-                        self.updateAction.setTitle("Retry update", for: .normal)
+                        self.updateAction.setTitle("Retry Update", for: .normal)
                     }
                 case "paused": self.openingFailed("Opening paused.")
                 default:
@@ -424,7 +424,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
                     // Completion arrives through EngineHost.backgroundChanged.
                 } else {
                     self.syncPending = false
-                    if transfer["kind"] as? String == "failed" { self.availability.text = transfer["message"] as? String ?? "Waiting to synchronize" }
+                    if transfer["kind"] as? String == "failed" { self.availability.text = transfer["message"] as? String ?? "Waiting to sync" }
                     else { self.refreshScene() }
                 }
             }
@@ -440,7 +440,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         case .success(let value):
             guard value["instance_id"] as? String == instance,
                 let generation = value["generation"] as? UInt64, generation > 0 else {
-                availability.text = "The app's frame belongs to a different session instance."
+                availability.text = "The app sent a view for a different session instance."
                 suspend(); return
             }
             self.generation = generation
@@ -449,7 +449,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
             // Ordinary builds contain neither the injection nor its option.
             if scene != nil, ProcessInfo.processInfo.arguments.contains("--phase1-malformed-scene") {
                 if pb_ios_qualification_malformed_scene() == 0 {
-                    availability.text = "The app scene is invalid. The previous view is retained."
+                    availability.text = "Playbit couldn’t display the app’s new view. You can still see the previous view."
                     timer?.invalidate(); timer = nil
                     return
                 }
@@ -467,9 +467,9 @@ final class GuestController: UIViewController, UITextFieldDelegate {
             updateStack.isHidden = pendingUpdate == nil
             if let update = pendingUpdate {
                 updateMessage.text = update["message"] as? String ?? "An app update needs your attention."
-                updateAction.setTitle("Retry update", for: .normal)
+                updateAction.setTitle("Retry Update", for: .normal)
             }
-            if !quitting { availability.text = runtimeError ?? (value["availability"] as? String ?? "Pending remote availability") }
+            if !quitting { availability.text = runtimeError ?? (value["availability"] as? String ?? "Waiting for data to become available online") }
             guard let next = value["scene"] as? GuestScene else { return }
             if opening { opening = false; openingAction.isHidden = true }
             if next != scene {
@@ -605,7 +605,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
             let current = field.text, let span = Range(range, in: current) else { return false }
         let permitted = current.replacingCharacters(in: span, with: string).utf8.count <= GuestTextEdits.textBytesMax
             && field.edits.willChange(current, range: range, replacement: string)
-        if !permitted { availability.text = "Text is limited to 256 KiB. Your draft is retained." }
+        if !permitted { availability.text = "Text can contain up to 256 KiB. Your draft is still here." }
         return permitted
     }
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -631,7 +631,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
             let data = field.edits.payload(text)
             bytes += data.count + 128
             guard requests.count + Self.inputCount + 2 <= 32, bytes + Self.inputBytes <= 2 * 1024 * 1024 else {
-                availability.text = "The app is busy. Your draft is retained; try again."; return
+                availability.text = "The app is busy. Your draft is still here. Try again."; return
             }
             requests.append(GuestInput(kind: 14, target: UInt32(field.tag), data: data, revision: field.revision.value, requiresPreviousSuccess: !requests.isEmpty))
         }
@@ -648,7 +648,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         let retained = Self.inputReservedBytes + reservedBytes
         guard !quitting, Self.inputCount + requests.count + slots <= 32, Self.inputBytes + bytes + retained <= 2 * 1024 * 1024,
             inputs.admit(requests) else {
-            if requests.contains(where: { $0.kind < 22 }) { availability.text = "The app is busy. Your draft is retained; try again." }
+            if requests.contains(where: { $0.kind < 22 }) { availability.text = "The app is busy. Your draft is still here. Try again." }
             return false
         }
         Self.inputCount += requests.count; Self.inputBytes += bytes
@@ -701,7 +701,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
         suspend(); quitting = true
         scroll.isUserInteractionEnabled = false
         navigationItem.rightBarButtonItem?.isEnabled = false
-        availability.text = "Finishing accepted work…"
+        availability.text = "Finishing work in progress…"
         finishQuit()
     }
     private func finishQuit() {
@@ -718,7 +718,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
                 self.resume()
             case .success(let value):
                 guard value["quit"] as? String == instance else {
-                    self.availability.text = "The app's Quit result is unavailable."
+                    self.availability.text = "Playbit couldn’t confirm that the app quit."
                     return
                 }
                 if Self.selected[self.session] === self { Self.selected[self.session] = nil }
@@ -726,7 +726,7 @@ final class GuestController: UIViewController, UITextFieldDelegate {
                 self.availability.text = "App closed."
                 if value["drain_failed"] as? Bool == true {
                     let alert = UIAlertController(title: "App closed before finishing its work",
-                        message: "Saved data is retained. Some actions may be unfinished; Playbit will not repeat them.", preferredStyle: .alert)
+                        message: "Your saved data is still available. Some actions may be unfinished. Playbit won’t repeat them.", preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
                         self.navigationController?.popViewController(animated: true)
                     })

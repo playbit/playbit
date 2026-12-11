@@ -21,14 +21,18 @@ sibling `.rs` file. Schema files contain JSON.
 You can rename an existing docdb file from `.json` to `.pbdoc-schema`.
 
 To inspect a DocDB append log on macOS, select it in Playbit's volume browser
-and click **Inspect DocDB…**. Playbit looks for `src/schema.pbdoc-schema`
-in the app's registered source folder and opens a file picker if it can't
+and click **Inspect DocDB…** to open the viewer in its own window. Playbit looks for
+`src/schema.pbdoc-schema` in the app's registered source folder and opens a file picker if it can't
 find the schema. Use **Choose Schema…** to select a different `.json` or
 `.pbdoc-schema` file. Playbit replays the history into an in-memory,
 read-only document. Browse the schema's root values, table rows, and anonymous
-records from the type list. Click a record link to open its fields and use
-**Back** to return to the link's page. When the service is unavailable, Playbit labels
-results reconstructed from the local cache.
+records in the left-hand tree. Click a record ID to open its fields. Table and anonymous types show one column per field.
+Drag a header divider to resize its column. Click a header to sort. Use its filter
+button to search or filter that column, or right-click the header for the same commands.
+Wide reports show fewer records per page. Use the page controls to reach the remaining records. The toolbar
+shows the record’s path. Click a breadcrumb to visit an ancestor, or use **Back**
+and **Forward** to revisit selections, including the page containing the link. When the
+service is unavailable, Playbit labels results reconstructed from the local cache.
 
 The schema generator is also available through `pb`, separate from the dependency-free
 document library. From this directory, generate `types.rs` from `types.pbdoc-schema`:

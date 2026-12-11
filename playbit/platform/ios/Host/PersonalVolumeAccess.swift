@@ -14,7 +14,7 @@ struct PersonalVolumeAccess {
         var errorDescription: String? {
             switch self {
             case .invalid: return "The volume access list is invalid. Nothing was changed."
-            case .tooLarge: return "This device can show up to 128 personal volumes. Nothing was changed."
+            case .tooLarge: return "This device can display up to 128 personal volumes. Your volumes haven’t changed."
             }
         }
     }

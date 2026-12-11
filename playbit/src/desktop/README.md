@@ -61,6 +61,31 @@ acknowledgment and the first observed scene containing the committed change.
 These intervals include IPC and scene observation. Physical display timing and
 idle resource use require separate measurements.
 
+## Appearance
+
+Choose System, Light, Dark, Solarized Light, or Solarized Dark from
+View → Appearance. System follows the macOS Light or Dark appearance as it
+changes. The other choices stay fixed. Open Playbit windows, including
+inspectors and editors, update immediately. The sign-in dialog always uses
+Light. Guest apps own their appearance.
+
+macOS preferences retain the choice for the current bundle. The
+`PlaybitAppearance` integers 0 through 3 mean Light, Dark, Solarized Light,
+and Solarized Dark in that order. System uses 5 and is the default
+when no value is stored. An unknown value uses Light. The preference is local
+to the Mac and independent of the current Playbit profile.
+
+```mermaid
+flowchart LR
+    Menu[View → Appearance] --> Choice[Theme choice and menu checkmark]
+    Choice -->|Save| Preference[macOS application preferences]
+    Preference -->|Next launch| Choice
+    Choice -->|Apply or clear override| Native[AppKit appearance]
+    Choice -->|Fixed theme| Palette[Playbit UI palette]
+    Native -->|Appearance changes in System mode| Palette
+    Palette --> Windows[Redraw open Playbit windows]
+```
+
 ## UI scale
 
 View → Zoom In/Out adjusts scale by 25 percentage points; Actual Size restores

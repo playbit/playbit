@@ -10,7 +10,7 @@ use std::{fmt::Write as _, panic::PanicHookInfo, sync::Once};
 
 #[cfg(target_arch = "wasm32")]
 const REPORT_BYTES: usize = 8192;
-pub const MESSAGE: &str = "Playbit stopped unexpectedly. Restart Playbit to continue. The last action may have completed and will not be repeated automatically.";
+pub const MESSAGE: &str = "Playbit stopped unexpectedly. Restart it to continue. Before repeating your last action, check whether it finished.";
 static INSTALL: Once = Once::new();
 #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
 pub(crate) mod reports;

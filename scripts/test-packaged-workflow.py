@@ -333,7 +333,10 @@ try:
         native_identifier = metadata["CFBundleIdentifier"]
         # Match AppIdentity::short_bundle_id using the verified publisher, not a data root.
         publisher_suffix = base64.b32hexencode(decode_identifier(app_identity["publisher"])[:10]).decode().lower()
-        assert native_identifier == "playbit.native." + app_identity["app_id"] + "." + publisher_suffix
+        app_id = app_identity["app_id"]
+        if any(letter.isupper() for letter in app_id):
+            app_id = "id--" + "".join("-" + c.lower() if c.isupper() else c for c in app_id)
+        assert native_identifier == "playbit.native." + app_id + "." + publisher_suffix
         assert metadata["LSMinimumSystemVersion"] == "15.0"
         assert (native_app / "Contents/Resources/app.icns").read_bytes().startswith(b"icns")
         assert {path.name for path in (native_app / "Contents/Resources/licenses").iterdir()} == {

@@ -539,15 +539,16 @@ impl Style {
         &self,
         mut bounds: Bounds<Pixels>,
         rem_size: Pixels,
+        axes: Option<Point<bool>>,
     ) -> Bounds<Pixels> {
         let gutter = self.scrollbar_width.to_pixels(rem_size);
         if gutter.is_zero() {
             return bounds;
         }
-        if self.overflow.y == Overflow::Scroll {
+        if self.overflow.y == Overflow::Scroll && axes.is_none_or(|axes| axes.y) {
             bounds.size.width = (bounds.size.width - gutter).max(Pixels::ZERO);
         }
-        if self.overflow.x == Overflow::Scroll {
+        if self.overflow.x == Overflow::Scroll && axes.is_none_or(|axes| axes.x) {
             bounds.size.height = (bounds.size.height - gutter).max(Pixels::ZERO);
         }
         bounds

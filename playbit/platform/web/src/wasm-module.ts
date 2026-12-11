@@ -14,7 +14,7 @@ export function boundedGuest(bytes: Uint8Array, pixelCanvas = false): Uint8Array
     const u32 = (): number => {
         let value = 0;
         for (let i = 0; i < 5; i++) {
-            if (offset >= bytes.length) throw new Error("Truncated Wasm integer");
+            if (offset >= bytes.length) throw new Error("The Wasm integer is incomplete.");
             const byte = bytes[offset++];
             if (i === 4 && byte > 15) throw new Error("Invalid Wasm integer");
             value |= (byte & 127) << (i * 7);
@@ -29,7 +29,7 @@ export function boundedGuest(bytes: Uint8Array, pixelCanvas = false): Uint8Array
     };
     while (offset < bytes.length) {
         const start = offset, section = bytes[offset++], length = u32(), end = offset + length;
-        if (end > bytes.length) throw new Error("Truncated Wasm section");
+        if (end > bytes.length) throw new Error("The Wasm section is incomplete.");
         if (section === 8) throw new Error("Guest must initialize through pb_main, not a start function");
         if (section === 5) {
             if (memories++ || u32() !== 1) throw new Error("Guest must declare one memory");

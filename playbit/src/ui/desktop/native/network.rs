@@ -125,7 +125,8 @@ impl Network {
                     }
                 };
                 let Some(mut connected) = connected else {
-                    let _ = send.send(Err("Account profile reset did not finish".into()));
+                    let _ = send
+                        .send(Err("Playbit couldn’t finish resetting the account profile.".into()));
                     return;
                 };
                 if launches.is_empty() || launches.len() > crate::engine::native::MAX_APPS {
@@ -301,7 +302,9 @@ fn drive(
             Err(failure) => error = Some(failure.to_string().chars().take(512).collect::<String>()),
         }
         let message = match &error {
-            Some(error) => format!("Sync unavailable: {error}. Local changes are saved."),
+            Some(error) => {
+                format!("Playbit couldn’t sync: {error}. Your changes are saved on this device.")
+            }
             None => connected.availability().to_owned(),
         };
         if message != previous {

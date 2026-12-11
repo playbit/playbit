@@ -1,10 +1,12 @@
 //! The account's trash uses the same entry browser and inspector as a listed volume.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::scrollbar::Scrollbars;
 use crate::ui::desktop::zoom::{length as ui, scaled};
+use playbit_api::ui::ThemeColor;
 
 pub(in crate::desktop) const RETENTION_NOTE: &str =
-    "Volumes in trash are automatically deleted after 30 days";
+    "Playbit automatically deletes volumes after 30 days in the Trash.";
 const PAGE_SIZE: usize = 256;
 
 /// Native menus, prompts and pointer presses can outlive a worker connection.
@@ -68,7 +70,7 @@ impl gpui::RenderOnce for Column {
             .flex()
             .flex_col()
             .horizontal_focus_reveal_scope()
-            .bg(rgb(0xececec))
+            .bg(theme_color_or(ThemeColor::WindowBackground, gpui::rgb(0xececec)))
             .border_r_1()
             .border_color(theme::column_divider_color())
             .child(
@@ -191,8 +193,8 @@ impl Shell {
         }
         let paging = (last > 0).then(|| {
             [
-                ("previous-trash-page", "Previous page", page.checked_sub(1)),
-                ("next-trash-page", "Next page", (page < last).then_some(page + 1)),
+                ("previous-trash-page", "Previous Page", page.checked_sub(1)),
+                ("next-trash-page", "Next Page", (page < last).then_some(page + 1)),
             ]
             .map(|(key, title, target)| {
                 let bars = bars.clone();
@@ -228,7 +230,7 @@ impl Shell {
         let height = browser::upper_height(window, false, cx);
         frame.child(
             panel
-                .bg(rgb(0xececec))
+                .bg(theme_color_or(ThemeColor::WindowBackground, gpui::rgb(0xececec)))
                 .child(div().h(ui(height)).flex_none().flex().child(column))
                 .child(
                     div()
@@ -237,13 +239,16 @@ impl Shell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(rgb(0xf6f6f6))
+                        .bg(theme_color_or(ThemeColor::PanelBackground, gpui::rgb(0xf6f6f6)))
                         .border_t_1()
                         .border_color(theme::column_divider_color())
                         .child(
                             self.application_text("trash-retention", RETENTION_NOTE, cx)
                                 .text_size(ui(14.))
-                                .text_color(rgba(0x00000070)),
+                                .text_color(theme_color_or(
+                                    ThemeColor::TextSecondary,
+                                    gpui::rgba(0x00000070),
+                                )),
                         ),
                 ),
         )

@@ -39,7 +39,7 @@ fn failures_are_typed_bounded_and_do_not_accept_raw_text_or_mixed_fields() {
     mixed.as_object_mut().unwrap().remove("message");
     mixed["account"] = "malformed".into();
     assert!(Failure::decode(&serde_json::to_vec(&mixed).unwrap()).is_err());
-    assert!(Failure::decode(b"access denied: revoked volume participant").is_err());
+    assert!(Failure::decode(b"Access to the volume was revoked for this participant.").is_err());
     assert!(Failure::decode(&vec![b' '; MAX_BYTES + 1]).is_err());
     let too_long = Failure::Operation { message: "x".repeat(MESSAGE_BYTES + 1) };
     assert!(Failure::decode(&serde_json::to_vec(&too_long).unwrap()).is_err());

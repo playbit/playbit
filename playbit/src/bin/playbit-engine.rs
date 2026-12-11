@@ -27,12 +27,11 @@ fn main() {
         }
     };
     let open = || {
-        playbit::engine::testing_profile::from_environment().and_then(|credentials| {
-            match credentials {
-                Some(credentials) => Engine::open_testing(&profile, credentials),
-                None => Engine::open(&profile),
-            }
-        })
+        let offline = playbit::engine::offline_mode::from_environment()?;
+        let testing = playbit::engine::testing_profile::from_environment()?;
+        let engine = Engine::open_process(&profile, testing, offline)?;
+        playbit::engine::offline_mode::record(&profile, offline)?;
+        Ok(engine)
     };
     if let Err(error) = playbit::engine::process::serve_with_ready(&profile, open, || {
         #[cfg(target_os = "macos")]

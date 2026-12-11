@@ -19,18 +19,14 @@ impl Shell {
     pub(super) fn start_volume_creation(&mut self, request: Request, cx: &mut Context<Self>) {
         if self.pending_volume.is_some() {
             self.show_visual_bell(
-                "Wait for the current volume to finish creating.",
+                "Wait for Playbit to finish creating the current volume.",
                 "menu-talk",
                 cx,
             );
             return;
         }
         if self.sidebar_volume_count() >= 256 {
-            self.show_visual_bell(
-                "The 256-volume display limit has been reached.",
-                "menu-talk",
-                cx,
-            );
+            self.show_visual_bell("Playbit can display up to 256 volumes.", "menu-talk", cx);
             return;
         }
         let name = match &request {
@@ -119,6 +115,36 @@ mod tests {
             share_key_with_service: false,
             personal: true,
         }
+    }
+
+    #[gpui::test]
+    fn a_completed_copy_keeps_the_release_notes_open(cx: &mut gpui::TestAppContext) {
+        let (host, _, requests, responses) = test_support::host_with_responses(cx);
+        let source = volume(4, "Archive");
+        let copy = volume(5, "Archive Copy");
+        host.update(cx, |host, cx| {
+            host.offline_mode = true;
+            host.sidebar_volumes = true;
+            host.volumes = vec![source.clone()];
+            host.start_volume_creation(Request::DuplicateVolume { volume: source.id }, cx);
+            host.show_whats_new(cx);
+        });
+        let Message::Request(queued) = requests.try_recv().expect("copy request") else {
+            panic!("expected copy request");
+        };
+        let mut reply = WorkerResponse::from_reply(Ok(Reply::Diagnostic(
+            crate::engine::reply::DiagnosticReply::VolumeDuplicated {
+                source: source.id,
+                volume: copy.clone(),
+            },
+        )));
+        reply.credit = queued.credit;
+        responses.try_send(reply).expect("copy response");
+        cx.run_until_parked();
+        host.read_with(cx, |host, _| {
+            assert!(host.volumes.contains(&copy));
+            assert!(host.whats_new.open && host.volume_rename.is_none());
+        });
     }
 
     #[gpui::test]

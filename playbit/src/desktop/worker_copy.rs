@@ -146,7 +146,8 @@ fn exchange(
         stream.set_nonblocking(false)?;
         Ok(stream)
     };
-    let mut socket = connect().map_err(|error| format!("Copy did not start: {error}"))?;
+    let mut socket =
+        connect().map_err(|error| format!("Playbit couldn’t start copying: {error}"))?;
     {
         let mut state = state.lock().expect("mutex is not poisoned");
         if state.stopped || state.interrupted || !gate.accepts(queued.epoch) {
@@ -159,7 +160,7 @@ fn exchange(
     // read-only size work is cancelled by the engine when its socket closes.
     ipc::call_stream_archive(&mut socket, &queued.request).map_err(|error| {
         if state.lock().expect("mutex is not poisoned").interrupted {
-            return "Size calculation cancelled".into();
+            return "Size calculation canceled".into();
         }
         if error.is::<ipc::RejectedReply>() {
             return error.to_string();

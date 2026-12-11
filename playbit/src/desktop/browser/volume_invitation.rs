@@ -1,6 +1,8 @@
 use super::*;
+use crate::desktop::theme::{color as theme_color, color_or as theme_color_or};
 use crate::desktop::volume_invitations::{Decision, Review};
 use crate::ui::desktop::zoom::length as ui;
+use playbit_api::ui::ThemeColor;
 
 const SUPPORT: &str = "support@playbit.app";
 const MAILTO: &str = "mailto:support@playbit.app";
@@ -21,7 +23,7 @@ impl Browser {
         );
         let mut buttons = div().flex().items_center().gap(ui(8.));
         for (accept, key, label, width, style) in [
-            (false, "decline-volume-invitation", "Decline & Leave", 108., ButtonStyle::Default),
+            (false, "decline-volume-invitation", "Decline and Leave", 124., ButtonStyle::Default),
             (true, "accept-volume-invitation", "Accept", 62., ButtonStyle::Primary),
         ] {
             let button = self.control(
@@ -52,14 +54,17 @@ impl Browser {
             .text_size(ui(11.))
             .line_height(ui(16.))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .child(text.text_center().text_color(gpui::black().alpha(0.9)))
+            .child(
+                text.text_center()
+                    .text_color(theme_color_or(ThemeColor::Text, gpui::black().alpha(0.9))),
+            )
             .child(buttons)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(ui(3.))
-                    .text_color(gpui::black().alpha(0.4))
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::black().alpha(0.4)))
                     .child(self.text("volume-invitation-report", "Report abuse to", cx))
                     .child(self.support_link(cx)),
             )
@@ -75,7 +80,10 @@ impl Browser {
             .track_focus(&focus)
             .underline()
             .cursor_pointer()
-            .focus(|link| link.text_color(gpui::black()))
+            .focus(|link| link.text_color(theme_color_or(ThemeColor::Text, gpui::black())))
+            .when(theme::has_custom_palette(), |v| {
+                v.active(|link| link.bg(theme_color(ThemeColor::Text).alpha(0.16)))
+            })
             .on_click(|_, _, cx| cx.open_url(MAILTO))
             .on_key_down(|event, _, cx| {
                 if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified() {

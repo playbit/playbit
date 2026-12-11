@@ -606,7 +606,7 @@ pub extern "C" fn pb_version() -> i32 {
 pub extern "C" fn pb_output() -> *const u8 {
     crate::platform::failure::guard();
     let output = OUTPUT.lock().expect("mutex is not poisoned");
-    assert!(output.len() <= LIMIT, "exported output respects the shared byte limit");
+    assert!(i32::try_from(output.len()).is_ok(), "exported lengths must fit the host result");
     output.as_ptr()
 }
 #[unsafe(no_mangle)]

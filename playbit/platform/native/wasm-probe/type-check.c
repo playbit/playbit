@@ -217,8 +217,12 @@ PREFIX_ASSERT(sizeof(PBKeyboardInput) == 60);
 PREFIX_ASSERT(sizeof(PBScrollInput) == 44);
 PREFIX_ASSERT(sizeof(PBGestureInput) == 48);
 PREFIX_ASSERT(sizeof(PBGamepadInput) == 36);
+// Deprecated canvas input keeps its released numbers.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 PREFIX_ASSERT(PB_EVENT_POINTER == 11);
 PREFIX_ASSERT(PB_EVENT_KEY == 12);
+#pragma clang diagnostic pop
 PREFIX_ASSERT(PB_EVENT_WINDOW_POINTER == 22);
 PREFIX_ASSERT(PB_EVENT_WINDOW_KEYBOARD == 23);
 PREFIX_ASSERT(PB_EVENT_WINDOW_SCROLL == 24);
@@ -317,22 +321,16 @@ PREFIX_ASSERT(offsetof(PBEngineAppOutput, log) == 12);
 PREFIX_ASSERT(offsetof(PBEngineAppOutput, user_data) == 16);
 #endif
 
-FIELD_TYPE(PBBloblogBlob, size, uint32_t);
-FIELD_TYPE(PBBloblogBlob, written, uint32_t);
+FIELD_TYPE(PBBloblogBlob, size, uint64_t);
+FIELD_TYPE(PBBloblogBlob, written, uint64_t);
 FIELD_TYPE(PBBloblogBlob, data, const uint8_t *);
-FIELD_TYPE(PBBloblogBlob, length, uint32_t);
+FIELD_TYPE(PBBloblogBlob, length, uint64_t);
 PREFIX_ASSERT(offsetof(PBBloblogBlob, size) == 0);
-PREFIX_ASSERT(offsetof(PBBloblogBlob, written) == 4);
-PREFIX_ASSERT(offsetof(PBBloblogBlob, data) == 8);
-#if UINTPTR_MAX == UINT64_MAX
-PREFIX_ASSERT(sizeof(PBBloblogBlob) >= 24);
+PREFIX_ASSERT(offsetof(PBBloblogBlob, written) == 8);
+PREFIX_ASSERT(offsetof(PBBloblogBlob, data) == 16);
+PREFIX_ASSERT(sizeof(PBBloblogBlob) >= 32);
 PREFIX_ASSERT(PREFIX_ALIGN(PBBloblogBlob) == 8);
-PREFIX_ASSERT(offsetof(PBBloblogBlob, length) == 16);
-#else
-PREFIX_ASSERT(sizeof(PBBloblogBlob) >= 16);
-PREFIX_ASSERT(PREFIX_ALIGN(PBBloblogBlob) == 4);
-PREFIX_ASSERT(offsetof(PBBloblogBlob, length) == 12);
-#endif
+PREFIX_ASSERT(offsetof(PBBloblogBlob, length) == 24);
 
 FIELD_TYPE(PBSessionInfo, size, uint32_t);
 FIELD_TYPE(PBSessionInfo, written, uint32_t);

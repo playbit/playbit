@@ -16,7 +16,7 @@ test("malformed, private, duplicate and missing timing metadata is rejected", ()
         [{ ...entry, account: "private" }], [{ ...entry, stage: "private.account" }],
         ...[1, "", "01", "-1", "+1", "1.0", "1e3", "1\n", "18446744073709551616", "9".repeat(21)]
             .map(duration_ns => [{ ...entry, duration_ns }])]) {
-        assert.throws(() => validateApTiming(bad), /Invalid AP timing/);
+        assert.throws(() => validateApTiming(bad), /Invalid sync service timing/);
     }
 });
 
@@ -30,7 +30,7 @@ test("unknown optional stage names remain bounded and never affect reply payload
         [{ stage: "ap." + "x".repeat(62), duration_ns: "1" }],
         [entries[0], entries[0]], Array.from({ length: 9 }, (_, index) => ({ stage: "ap.future" + index, duration_ns: "1" })),
         [{ stage: "ap.futüré", duration_ns: "1" }], [{ stage: "ap.future\n", duration_ns: "1" }], [{ stage: "ap.future", duration_ns: "01" }],
-    ]) assert.throws(() => validateApTiming(bad), /Invalid AP timing/);
+    ]) assert.throws(() => validateApTiming(bad), /Invalid sync service timing/);
     const metadata = new TextEncoder().encode(JSON.stringify(entries));
     for (const [type, flags] of [[0, 0], [1, 1], [5, 2]]) {
         const payload = Uint8Array.of(7, 8, 9);

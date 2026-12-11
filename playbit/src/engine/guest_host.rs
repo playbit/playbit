@@ -18,7 +18,7 @@ mod roots;
 
 const MAX_CALLS: usize = 64;
 const MAX_BYTES: usize = crate::runtime::host::MAX_RETAINED_DATA_BYTES;
-const EXCHANGE_FAILED: &str = "The engine exchange failed. Accepted changes may have persisted. Reopen the app to read current data; this operation was not replayed.";
+const EXCHANGE_FAILED: &str = "Playbit lost contact with its engine. Earlier changes may have been saved. Reopen the app to check your data. Playbit didn’t repeat this action.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
@@ -378,32 +378,9 @@ impl Host for GuestHost {
         cfg!(all(feature = "native-audio", target_vendor = "apple"))
     }
     fn supported_operations(&self) -> &[Opcode] {
-        if self.shared.state.lock().expect("guest completion lock poisoned").roots.enabled {
-            return roots::OPERATIONS;
-        }
-        &[
-            Opcode::ChannelOpen,
-            Opcode::ChannelBegin,
-            Opcode::ChannelTake,
-            Opcode::BloblogAppendBegin,
-            Opcode::BloblogAppendTake,
-            Opcode::BloblogReadBegin,
-            Opcode::BloblogReadTake,
-            Opcode::KvKeysBegin,
-            Opcode::KvKeysTake,
-            Opcode::KvReadBegin,
-            Opcode::KvReadTake,
-            Opcode::KvPutBegin,
-            Opcode::KvPutTake,
-            Opcode::KvDeleteBegin,
-            Opcode::KvDeleteTake,
-            Opcode::EntryResolveBegin,
-            Opcode::EntryResolveTake,
-            Opcode::FileReadBegin,
-            Opcode::FileReadTake,
-            Opcode::FileWriteBegin,
-            Opcode::FileWriteTake,
-        ]
+        super::data_host::guest_operations(
+            self.shared.state.lock().expect("guest completion lock poisoned").roots.enabled,
+        )
     }
     fn begin_data(&mut self, generation: u64, call: Arc<DataCall>) -> HostResult<u64> {
         call.operation.validate()?;
@@ -793,20 +770,24 @@ fn execute_exchange(
             state.frontier = next;
         }
     }
+    let available = MAX_BYTES.saturating_sub(state.bytes);
     if let Some(entry) = state.data_entry_mut(work.token) {
         entry.append_socket = None;
-        let result = result.and_then(|result| {
-            if result.retained_bytes().is_none_or(|bytes| bytes > entry.result_limit) {
-                Err(HostError::LimitExceeded)
-            } else {
-                Ok(Arc::new(result))
-            }
-        });
         if entry.abandoned {
             remove(&mut state, work.token);
         } else {
+            let mut growth = 0;
             entry.revision = revision;
-            entry.result = Some(result);
+            entry.result = Some(result.and_then(|result| {
+                let extra = result.completion_growth(entry.result_limit)?;
+                if extra > available {
+                    return Err(HostError::LimitExceeded);
+                }
+                growth = extra;
+                Ok(Arc::new(result))
+            }));
+            entry.bytes += growth;
+            state.bytes += growth;
         }
     }
     drop(state);

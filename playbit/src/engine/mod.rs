@@ -89,6 +89,7 @@ pub mod launch;
 pub mod launch_agent;
 #[cfg(feature = "native-runtime")]
 pub mod native;
+pub mod offline_mode;
 #[cfg(feature = "connected-engine")]
 pub mod peer;
 /// The `playbit-engine` process: serve local requests until a stop signal.

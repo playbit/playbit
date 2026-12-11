@@ -71,7 +71,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             let recovery = UIViewController()
             recovery.view.backgroundColor = .systemBackground
             let message = UILabel()
-            message.text = "Playbit stopped unexpectedly. Restart Playbit to continue. The last action may have completed and will not be repeated automatically."
+            message.text = "Playbit stopped unexpectedly. Restart it to continue. Before repeating your last action, check whether it finished."
             message.numberOfLines = 0
             message.font = .preferredFont(forTextStyle: .body)
             message.adjustsFontForContentSizeCategory = true
@@ -81,7 +81,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                 do {
                     try FileManager.default.removeItem(at: marker)
                     window?.rootViewController = EnvironmentNavigationController(rootViewController: SessionsController())
-                } catch { message.text = "Playbit could not restart: \(error.localizedDescription). Close and reopen Playbit to try again." }
+                } catch { message.text = "Playbit couldn’t restart: \(error.localizedDescription). Close and reopen Playbit to try again." }
             }, for: .touchUpInside)
             let content = UIStackView(arrangedSubviews: [message, restart])
             content.axis = .vertical; content.spacing = 24
@@ -164,18 +164,18 @@ final class CorruptStoreController: UIViewController {
         title = "Playbit"
         view.backgroundColor = .systemBackground
         let heading = UILabel()
-        heading.text = "Oh no…"
+        heading.text = "Playbit couldn’t open your local data"
         heading.font = .preferredFont(forTextStyle: .title2)
         heading.textColor = .secondaryLabel
         heading.adjustsFontForContentSizeCategory = true
         let detail = UILabel()
-        detail.text = "The local store has become corrupt. Some data may not have been backed up."
+        detail.text = "Some data on this device is damaged and may not have been backed up."
         detail.font = .preferredFont(forTextStyle: .body)
         detail.textColor = .secondaryLabel
         detail.numberOfLines = 0
         detail.adjustsFontForContentSizeCategory = true
         var button = UIButton.Configuration.filled()
-        button.title = "Reset & Sign in"
+        button.title = "Reset Local Data and Sign In"
         button.cornerStyle = .capsule
         button.baseBackgroundColor = .systemBlue
         button.baseForegroundColor = .white
@@ -211,7 +211,7 @@ final class CorruptStoreController: UIViewController {
             case .success:
                 self.navigationController?.setViewControllers([SessionsController()], animated: false)
             case .failure(let failure):
-                self.error.text = "Couldn’t clear the local store: \(failure.localizedDescription)"
+                self.error.text = "Playbit couldn’t clear the data on this device: \(failure.localizedDescription)"
                 self.error.isHidden = false
                 self.reset.isEnabled = true
             }

@@ -25,7 +25,7 @@ pub unsafe extern "C" fn pb_ios_icon_read(
     present: *mut u8,
 ) -> *mut c_char {
     super::native_result(|| {
-        let present = unsafe { present.as_mut() }.ok_or("missing artwork result")?;
+        let present = unsafe { present.as_mut() }.ok_or("Missing artwork result")?;
         *present = 0;
         if profile.is_null()
             || build.is_null()
@@ -33,12 +33,12 @@ pub unsafe extern "C" fn pb_ios_icon_read(
             || capacity != PIXELS
             || published > 1
         {
-            return Err("invalid artwork buffer".into());
+            return Err("Invalid artwork buffer".into());
         }
         let profile = unsafe { CStr::from_ptr(profile) }.to_str().map_err(|e| e.to_string())?;
         let build = unsafe { CStr::from_ptr(build) }.to_str().map_err(|e| e.to_string())?;
         if !valid_id(build, 32) {
-            return Err("invalid build identity".into());
+            return Err("Invalid build identity".into());
         }
         let bytes = {
             let _timing = crate::trace::Span::new("ios.artwork.read");

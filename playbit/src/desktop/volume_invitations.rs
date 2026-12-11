@@ -186,7 +186,7 @@ mod tests {
                 .unwrap();
             click("support@playbit.app", window, cx);
             assert_eq!(cx.opened_url().as_deref(), Some("mailto:support@playbit.app"));
-            click(if accept { "Accept" } else { "Decline & Leave" }, window, cx);
+            click(if accept { "Accept" } else { "Decline and Leave" }, window, cx);
             let queued = loop {
                 if let Message::Request(queued) = requests.try_recv().unwrap()
                     && matches!(queued.request, Request::DecideVolumeInvitation {volume: id, accept: flag} if id == volume.id && flag == accept)
@@ -240,16 +240,16 @@ mod tests {
             assert_eq!(page.invited, 0..1);
             assert_eq!(page.ordinary.len() + page.invited.len(), 256);
         });
-        click("Next page", window, cx);
+        click("Next Page", window, cx);
         click("Volume 255", window, cx);
-        click("Previous page", window, cx);
+        click("Previous Page", window, cx);
         host.update(cx, |host, cx| {
             host.reveal_sidebar_row(255, true);
             cx.notify();
         });
         cx.run_until_parked();
         click(&invitation.name, window, cx);
-        click("Decline & Leave", window, cx);
+        click("Decline and Leave", window, cx);
         let queued = loop {
             if let Message::Request(queued) = requests.try_recv().unwrap()
                 && matches!(queued.request,Request::DecideVolumeInvitation{volume,accept:false} if volume==invitation.id)

@@ -444,32 +444,9 @@ impl Host for InProcessHost {
         cfg!(all(feature = "native-audio", target_vendor = "apple"))
     }
     fn supported_operations(&self) -> &[Opcode] {
-        if self.shared.files.lock().expect("native File adapter lock poisoned").is_some() {
-            return files::OPERATIONS;
-        }
-        &[
-            Opcode::ChannelOpen,
-            Opcode::ChannelBegin,
-            Opcode::ChannelTake,
-            Opcode::BloblogAppendBegin,
-            Opcode::BloblogAppendTake,
-            Opcode::BloblogReadBegin,
-            Opcode::BloblogReadTake,
-            Opcode::KvKeysBegin,
-            Opcode::KvKeysTake,
-            Opcode::KvReadBegin,
-            Opcode::KvReadTake,
-            Opcode::KvPutBegin,
-            Opcode::KvPutTake,
-            Opcode::KvDeleteBegin,
-            Opcode::KvDeleteTake,
-            Opcode::EntryResolveBegin,
-            Opcode::EntryResolveTake,
-            Opcode::FileReadBegin,
-            Opcode::FileReadTake,
-            Opcode::FileWriteBegin,
-            Opcode::FileWriteTake,
-        ]
+        super::data_host::guest_operations(
+            self.shared.files.lock().expect("native File adapter lock poisoned").is_some(),
+        )
     }
     fn begin_data(&mut self, generation: u64, call: Arc<DataCall>) -> HostResult<u64> {
         call.operation.validate()?;
@@ -674,7 +651,7 @@ fn lane(
                             binding.build,
                             work.call.operation.clone(),
                         )
-                        .map_err(|_| HostError::Unavailable)
+                        .map_err(crate::engine::session_channels::host_error)
                 });
                 match (binding, result) {
                     (Some(binding), Ok(future)) => {
@@ -695,25 +672,7 @@ fn lane(
                 continue;
             }
             let (revision, result) = execute_data(host.as_mut(), &shared, &work.call);
-            let mut state = shared.state.lock().expect("local completion lock poisoned");
-            if let Some(entry) = state.data_entry_mut(work.token) {
-                if entry.abandoned {
-                    remove(&mut state, work.token);
-                } else {
-
-                    entry.revision = revision;
-                    entry.result = Some(result.and_then(|result| {
-                        if result.retained_bytes().is_none_or(|bytes| bytes > entry.result_limit) {
-                            Err(HostError::LimitExceeded)
-                        } else {
-                            Ok(Arc::new(result))
-                        }
-                    }));
-
-                }
-            }
-            drop(state);
-            (shared.wake)();
+            complete_data(&shared, work.token, result, |entry| entry.revision = revision);
         }
     })?;
     Ok((send, worker))
@@ -749,24 +708,43 @@ fn execute_data(
 
 #[cfg(feature = "connected-engine")]
 fn complete_channel(shared: &Arc<Shared>, work: Work, result: HostResult<DataResult>) {
-    let mut state = shared.state.lock().expect("channel completion poisoned");
-    if let Some(entry) = state.data_entry_mut(work.token) {
+    complete_data(shared, work.token, result, |entry| {
+        if work.call.operation.kind().bloblog() {
+            entry.revision = (shared.revision)(None, entry.volume).0;
+        }
+    });
+}
+
+fn complete_data(
+    shared: &Shared,
+    token: u64,
+    result: HostResult<DataResult>,
+    revise: impl FnOnce(&mut Entry),
+) {
+    let mut files = shared.files.lock().expect("file completion lock poisoned");
+    let file_bytes = files.as_mut().map_or(0, |files| files.usage().1);
+    let mut state = shared.state.lock().expect("local completion lock poisoned");
+    let available = MAX_BYTES.saturating_sub(state.bytes + file_bytes);
+    if let Some(entry) = state.data_entry_mut(token) {
         if entry.abandoned {
-            remove(&mut state, work.token);
+            remove(&mut state, token);
         } else {
-            if work.call.operation.kind().bloblog() {
-                entry.revision = (shared.revision)(None, entry.volume).0;
-            }
+            revise(entry);
+            let mut growth = 0;
             entry.result = Some(result.and_then(|result| {
-                if result.retained_bytes().is_some_and(|bytes| bytes <= entry.result_limit) {
-                    Ok(Arc::new(result))
-                } else {
-                    Err(HostError::LimitExceeded)
+                let extra = result.completion_growth(entry.result_limit)?;
+                if extra > available {
+                    return Err(HostError::LimitExceeded);
                 }
+                growth = extra;
+                Ok(Arc::new(result))
             }));
+            entry.bytes += growth;
+            state.bytes += growth;
         }
     }
     drop(state);
+    drop(files);
     (shared.wake)();
 }
 

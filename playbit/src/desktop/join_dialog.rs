@@ -1,6 +1,8 @@
 //! Session invitation entry and modal keyboard focus.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::zoom::length as ui;
+use playbit_api::ui::ThemeColor;
 impl Shell {
     pub(super) fn open_join_dialog(&mut self, cx: &mut Context<Self>) {
         if !self.session_dialog_open(cx) {
@@ -228,7 +230,7 @@ impl Shell {
         };
         let valid = !input.is_empty() && validation.is_none();
         let message = message.or_else(|| validation.filter(|_| !input.is_empty()));
-        editor.update(cx, |editor, cx| editor.set_read_only(fetching, &theme(), cx));
+        editor.update(cx, |editor, cx| editor.set_read_only(fetching, theme::light_theme(), cx));
         let panel = session_dialog::panel(window)
             .child(session_dialog::title(self.host_text(
                 HostText::JoinDialogTitle,
@@ -241,7 +243,7 @@ impl Shell {
             let spinner = gpui::svg()
                 .path("progress-spinner")
                 .size(ui(16.))
-                .text_color(rgb(0x000000))
+                .text_color(theme_color_or(ThemeColor::Text, gpui::rgb(0x000000)))
                 .with_animation(
                     "fetch-session-progress",
                     gpui::Animation::new(std::time::Duration::from_secs(1)).repeat(),
@@ -251,12 +253,9 @@ impl Shell {
                         )))
                     },
                 );
-            footer = footer
-                .h(ui(56.))
-                .justify_center()
-                .text_size(ui(11.))
-                .child(spinner)
-                .child(self.host_text(HostText::InvitationStatus, "Fetching session info", cx));
+            footer = footer.h(ui(56.)).justify_center().text_size(ui(11.)).child(spinner).child(
+                self.host_text(HostText::InvitationStatus, "Checking session information…", cx),
+            );
         } else {
             let cancel = self.host_callback(
                 "cancel-join-dialog",
@@ -301,11 +300,14 @@ impl Shell {
             panel
                 .when_some(message, |panel, text| {
                     panel.child(
-                        div().px(ui(16.)).pt(ui(8.)).text_size(ui(11.)).child(self.host_text(
-                            HostText::InvitationError,
-                            text,
-                            cx,
-                        )),
+                        div()
+                            .px(ui(16.))
+                            .pt(ui(8.))
+                            .text_size(ui(11.))
+                            .when(theme::has_custom_palette(), |v| {
+                                v.text_color(theme::error_color(gpui::black()))
+                            })
+                            .child(self.host_text(HostText::InvitationError, text, cx)),
                     )
                 })
                 .child(footer)
@@ -664,6 +666,7 @@ mod tests {
         assert!(requests.is_empty());
         host.update(cx, |host, cx| {
             host.sessions.push(SessionRow {
+                app: test_support::app_identity(),
                 id: id.clone(),
                 reference: String::new(),
                 app_name: Some("Tasks".into()),

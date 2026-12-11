@@ -1,7 +1,9 @@
 //! Upper metadata remains separate from the lower data editor.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::typography::tabular_numerals;
 use crate::ui::desktop::zoom::length as ui;
+use playbit_api::ui::ThemeColor;
 
 impl Browser {
     pub(super) fn inspector_heading(
@@ -206,7 +208,7 @@ impl Browser {
             .text_size(ui(11.))
             .line_height(ui(20.))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(gpui::black().alpha(0.7))
+            .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::black().alpha(0.7)))
             .child(self.text(key, title, cx).flex_1().min_w_0().truncate())
             .child(
                 tabular_numerals(self.text(&format!("{key}-time"), time, cx))
@@ -287,12 +289,15 @@ impl Browser {
             .text_size(ui(11.))
             .line_height(ui(16.))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(gpui::black().alpha(0.9))
+            .text_color(theme_color_or(ThemeColor::Text, gpui::black().alpha(0.9)))
             .child(
                 self.text(&format!("{key}-label"), label.to_owned(), cx)
                     .w(ui(43.))
                     .flex_none()
-                    .text_color(gpui::black().alpha(0.5)),
+                    .text_color(theme_color_or(
+                        ThemeColor::TextSecondary,
+                        gpui::black().alpha(0.5),
+                    )),
             )
             .child(value.min_w_0().flex_1())
     }

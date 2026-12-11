@@ -104,8 +104,9 @@ impl Destination {
         let bytes = encode(schema)?;
         let parent =
             path.parent().ok_or_else(|| io::Error::other("Select a destination folder."))?;
-        let directory =
-            tempfile::Builder::new().prefix("Playbit Schema Save ").tempdir_in(parent)?;
+        let directory = tempfile::Builder::new()
+            .prefix(crate::package::DOCDB_SCHEMA_SAVE_DIRECTORY_PREFIX)
+            .tempdir_in(parent)?;
         let staged_path = directory.path().join("previous.pbdoc-schema");
         let mut staged = File::options()
             .read(true)
@@ -200,7 +201,7 @@ fn read_snapshot(mut file: &File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(docdb_schema::MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > docdb_schema::MAX_BYTES {
-        return Err(io::Error::other("Schema exceeds 1 MiB."));
+        return Err(io::Error::other("The schema exceeds the 1 MiB limit."));
     }
     Ok(bytes)
 }
@@ -225,13 +226,13 @@ fn replace_existing(
         .and_then(|()| File::open(parent)?.sync_all());
     if let Err(error) = sync {
         return Err(io::Error::other(format!(
-            "Could not flush the saved file. The previous version is at {}. {error}",
+            "Playbit couldn’t finish saving the file. The previous version is at {}. {error}",
             previous.display()
         )));
     }
     if !original.was_displaced(&previous).unwrap_or(false) {
         return Err(io::Error::other(format!(
-            "The file changed during Save. The other version is at {}.",
+            "The file changed while Playbit was saving it. The other version is at {}.",
             previous.display()
         )));
     }
@@ -284,7 +285,7 @@ fn encode(schema: &Schema) -> io::Result<Vec<u8>> {
             output.0.clear();
             serde_json::to_writer(&mut output, schema).map_err(|error| {
                 if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
-                    io::Error::other("Schema exceeds 1 MiB.")
+                    io::Error::other("The schema exceeds the 1 MiB limit.")
                 } else {
                     error.into()
                 }
@@ -343,7 +344,9 @@ mod tests {
         fs::write(&other, b"external version").expect("stage external edit");
         fs::rename(other, &path).expect("publish external edit");
         let result = replace_existing(directory, parent.path(), &path, &original);
-        assert!(result.expect_err("conflict").to_string().contains("changed during Save"));
+        assert!(
+            result.expect_err("conflict").to_string().contains("changed while Playbit was saving")
+        );
         assert_eq!(fs::read(&path).expect("editor version"), b"editor version");
         assert_eq!(fs::read(previous).expect("recover external version"), b"external version");
     }

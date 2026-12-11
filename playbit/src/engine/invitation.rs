@@ -77,7 +77,7 @@ impl Watch {
                             .await
                             .map_err(|error| error.to_string())
                             .and_then(|response| {
-                                response.data.ok_or_else(|| "missing invitation envelope".into())
+                                response.data.ok_or_else(|| "The invitation envelope is missing.".into())
                             }) {
                             Ok(data) => match (
                                 data["envelope"].as_str(),
@@ -88,13 +88,13 @@ impl Watch {
                                     Event::Envelope { envelope: text.into(), registered }
                                 }
                                 _ => Event::State(InvitationState::Failed {
-                                    message: "The invitation could not be read: \
-                                        missing or invalid invitation registration"
+                                    message: "Playbit couldn’t read the invitation because its registration \
+                                        is missing or invalid."
                                         .into(),
                                 }),
                             },
                             Err(error) => Event::State(InvitationState::Failed {
-                                message: format!("The invitation could not be read: {error}"),
+                                message: format!("Playbit couldn’t read the invitation: {error}"),
                             }),
                         };
                         assert!(send.capacity() <= WATCH_LIMIT);

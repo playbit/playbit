@@ -78,7 +78,7 @@ pub(super) fn storage(node: &ViewNode) -> Result<usize, String> {
             }
             bytes
         }
-        _ => return Err("This iPhone renderer does not support the submitted control".into()),
+        _ => return Err("This iPhone can’t display the control the app requested.".into()),
     };
     Ok(std::mem::size_of::<ViewNode>().saturating_add(extra))
 }

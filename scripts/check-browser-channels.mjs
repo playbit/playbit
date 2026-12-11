@@ -54,7 +54,7 @@ try{
  await evaluate(`new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('app readiness')),20000);const inspect=()=>{if(window.playbit){clearTimeout(timer);resolve(true);observer.disconnect();}};const observer=new MutationObserver(inspect);observer.observe(document.body,{subtree:true,childList:true,characterData:true});inspect();})`);
  await evaluate('window.playbit.ready');
  const value=await evaluate(`({origin:location.origin,channel:document.querySelector('#environment').value,badge:!document.querySelector('#testing').hidden,status:document.querySelector('#status').textContent,error:document.querySelector('#error').textContent,handoff:document.querySelector('#open-installed').getAttribute('href'),asset:document.querySelector('link[rel="modulepreload"][href="./playbit.js"]').href,install:!document.querySelector('#install-playbit').hidden,form:document.querySelector('#onboarding').textContent})`);
- assert.equal(value.channel,channel);assert.equal(value.badge,channel==='testing');assert.ok(value.form.includes('Email')||value.form.includes('Sign in')||value.form.includes('Join in web browser'),JSON.stringify(value));
+ assert.equal(value.channel,channel);assert.equal(value.badge,channel==='testing');assert.ok(value.form.includes('Email')||value.form.includes('Sign In')||value.form.includes('Join in web browser'),JSON.stringify(value));
  return value;};
  const report={boundary:'isolated Chrome HTTPS origins and staged Go shell; AP DNS unavailable; synthetic immutable installer feeds; no sign-in or live deployment',pages:[]};
  report.pages.push(await page('public'));assert.match(report.pages[0].handoff,/^playbit:session:public:/);

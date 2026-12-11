@@ -69,6 +69,30 @@ fn offline_startup_retains_enrollment_and_local_work_without_connection_attempts
 }
 
 #[test]
+fn offline_mode_process_never_connects_or_leaves_offline() {
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let mut engine = Engine::open(directory.path()).unwrap();
+        let remote = engine.remote.as_mut().unwrap();
+        remote.identity = preissued_identity(&engine.services.store);
+        remote.identity.save(&remote.identity_path).unwrap();
+    }
+    let mut engine = Engine::open_process(directory.path(), None, true).unwrap();
+    assert!(engine.enrolled());
+    assert!(!engine.bootstrap_pending);
+    assert_eq!(
+        engine.status_snapshot().unwrap().ap_connection.state,
+        ApConnectionState::OfflineMode
+    );
+    let error = engine.dispatch_reply(Request::WorkOffline { enabled: false }).unwrap_err();
+    assert_eq!(error.to_string(), crate::engine::offline_mode::ERROR);
+    assert!(!engine.services.store.work_offline().unwrap());
+    engine.start_network_work();
+    assert!(engine.background.is_none());
+    assert!(engine.remote.as_ref().unwrap().connection.is_none());
+}
+
+#[test]
 fn offline_session_creation_uses_a_cached_build() {
     let directory = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(directory.path()).unwrap();

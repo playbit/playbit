@@ -1,7 +1,9 @@
 //! Passive AP transport status. Animation is driven only by rendered frames.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::engine::reply::{ApConnectionState, ApConnectionStatus};
 use crate::ui::desktop::zoom;
+use playbit_api::ui::ThemeColor;
 use std::time::Instant;
 
 mod spinner;
@@ -60,9 +62,7 @@ impl Indicator {
             ApConnectionState::Live => format!("Connected to {}", status.hostname),
             ApConnectionState::Connecting => format!("Connecting to {}", status.hostname),
             ApConnectionState::Offline => format!("Offline — can’t reach {}", status.hostname),
-            ApConnectionState::OfflineMode => {
-                "Offline mode. Turn off Work Offline to connect.".into()
-            }
+            ApConnectionState::OfflineMode => "Work Offline is on. Turn it off to connect.".into(),
         });
         self.status = status;
         self.tooltip_dirty = true;
@@ -141,7 +141,10 @@ impl Render for Indicator {
                         .text_size(sp(11.))
                         .line_height(sp(16.))
                         .letter_spacing(zoom::scaled(window, 0.11))
-                        .text_color(rgba(0x00000080))
+                        .text_color(theme_color_or(
+                            ThemeColor::TextSecondary,
+                            gpui::rgba(0x00000080),
+                        ))
                         .whitespace_nowrap()
                         .debug_selector(|| "ap-status-label".into())
                         .child(label),

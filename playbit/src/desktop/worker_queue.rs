@@ -82,7 +82,7 @@ pub enum Message {
 pub const RESTARTING: &str =
     "Playbit is restarting its background process. Wait a moment, then try again.";
 pub const RETIRED: &str = "Playbit restarted before this action began. Try again.";
-pub const INTERRUPTED: &str = "Playbit’s background process stopped during this action. Your change may already have been saved; check before trying again.";
+pub const INTERRUPTED: &str = "Playbit’s background process stopped. Check whether your change was saved before trying again.";
 
 /// An admission belongs to one connection lifetime, even if delivery is delayed.
 pub struct Gate {
@@ -308,7 +308,7 @@ impl RequestSender {
                 .0
                 .send
                 .try_send(Message::Request(QueuedRequest::internal(request)))
-                .map_err(|_| "Playbit's launch request could not be queued");
+                .map_err(|_| "Playbit couldn’t queue the request to open the app.");
         }
         self.enqueue(request).map(|_| ())
     }
@@ -362,7 +362,7 @@ impl RequestSender {
                 Some(source) => source
                     .retained_bytes(&call)
                     .and_then(|extra| bytes.checked_add(extra))
-                    .ok_or("This KV rename exceeds the app window's limits")?,
+                    .ok_or("This rename is too large for the app window to handle.")?,
                 None => bytes,
             };
             // The selected ID can coexist in the tool request and its wire frame.
@@ -370,7 +370,7 @@ impl RequestSender {
             let credit = self.reserve(
                 bytes
                     .checked_add(session_bytes)
-                    .ok_or("KV session exceeds the app window's limits")?,
+                    .ok_or("The key-value session exceeds the app window’s limits.")?,
             )?;
             self.0
                 .send
@@ -382,7 +382,7 @@ impl RequestSender {
                     epoch,
                     _credit: credit,
                 }))
-                .map_err(|_| "Playbit's worker is unavailable; this action did not start")
+                .map_err(|_| "Playbit couldn’t start this action because its background worker is unavailable.")
         })();
         if let Err(error) = result {
             let _ = self.0.errors.try_send(error);
@@ -408,7 +408,7 @@ impl RequestSender {
                 credit,
                 reply,
             }))
-            .map_err(|_| "Playbit’s worker is unavailable; this session did not start")?;
+            .map_err(|_| "Playbit couldn’t start this session because its background worker is unavailable.")?;
         Ok(receive)
     }
     fn reserve(&self, bytes: usize) -> Result<Credit, &'static str> {
@@ -418,7 +418,7 @@ impl RequestSender {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_REQUESTS).then_some(n + 1)
             })
-            .map_err(|_| "Playbit is busy; this action did not start")?;
+            .map_err(|_| "Playbit is busy. This action didn’t start.")?;
         if budget
             .bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -427,7 +427,9 @@ impl RequestSender {
             .is_err()
         {
             budget.count.fetch_sub(1, Ordering::AcqRel);
-            return Err("Playbit request memory is full; this action did not start");
+            return Err(
+                "Playbit doesn’t have enough memory for this request. The action didn’t start.",
+            );
         }
         let admission = budget.next_admission.fetch_add(1, Ordering::Relaxed);
         assert!(admission < u64::MAX, "management admission identity must not wrap");
@@ -503,7 +505,7 @@ impl RequestSender {
                     epoch,
                 }))
                 .map(|()| admission)
-                .map_err(|_| "Playbit's worker is unavailable; this action did not start")
+                .map_err(|_| "Playbit couldn’t start this action because its background worker is unavailable.")
         })();
         if !optional_read
             && !join_dialog
@@ -726,7 +728,7 @@ mod tests {
             })
             .is_err()
         );
-        assert!(errors.try_recv().unwrap().contains("did not start"));
+        assert!(errors.try_recv().unwrap().contains("didn’t start"));
         drop(deferred);
         send.send(Request::Status).unwrap();
         while let Ok(message) = receive.try_recv() {
@@ -820,9 +822,9 @@ mod tests {
                 label: String::with_capacity(MAX_BYTES),
             },
         ] {
-            assert!(send.send(request).unwrap_err().contains("memory is full"));
+            assert!(send.send(request).unwrap_err().contains("enough memory"));
             assert!(receive.try_recv().is_err());
-            assert!(errors.try_recv().unwrap().contains("memory is full"));
+            assert!(errors.try_recv().unwrap().contains("enough memory"));
             assert_eq!(send.0.budget.count.load(Ordering::Acquire), 0);
             assert_eq!(send.0.budget.bytes.load(Ordering::Acquire), 0);
         }

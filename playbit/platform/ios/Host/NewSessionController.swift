@@ -49,10 +49,10 @@ final class NewSessionController: UIViewController, UITableViewDataSource, UITab
         navigationItem.leftBarButtonItem?.accessibilityLabel = "Close New Session"
         if enrolled {
             navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .refresh, target: self, action: #selector(refresh))
-            navigationItem.rightBarButtonItem?.accessibilityLabel = "Refresh apps"
+            navigationItem.rightBarButtonItem?.accessibilityLabel = "Refresh Apps"
             navigationItem.rightBarButtonItem?.accessibilityIdentifier = "new-session-refresh"
         }
-        instruction.text = "Try a shared example or select an app to launch"
+        instruction.text = "Try a shared example or choose an app to open."
         instruction.font = .preferredFont(forTextStyle: .body)
         instruction.adjustsFontForContentSizeCategory = true
         instruction.textAlignment = .center
@@ -191,9 +191,9 @@ final class NewSessionController: UIViewController, UITableViewDataSource, UITab
                        !name.isEmpty, name.utf8.count <= 256 {
                         self.displayNames[build] = name
                         self.artwork.reconcile(builds: self.page.rows.map(\.build).filter { self.displayNames[$0] != nil })
-                    } else { self.displayErrors[build] = "App details are invalid. Refresh to retry." }
+                    } else { self.displayErrors[build] = "Playbit couldn’t read the app details. Refresh to try again." }
                 case .failure:
-                    self.displayErrors[build] = "App details unavailable. Refresh to retry."
+                    self.displayErrors[build] = "App details are unavailable. Refresh to try again."
                 }
                 self.updateDisplayRows(build)
             }
@@ -203,7 +203,7 @@ final class NewSessionController: UIViewController, UITableViewDataSource, UITab
     private func create(_ row: AppPage.Row) {
         guard !pending && !closed && !openingExample && row.unavailable == nil else { return }
         pending = true; creating = true
-        message = "Creating a session for \(row.label)… You can close this sheet; a created session will remain in Sessions."
+        message = "Creating a session for \(row.label)… You can close this sheet. If the session is created, you’ll find it in Sessions."
         update()
         EngineHost.shared.request(.createAppSession(publisher: row.publisher, appID: row.appID)) { [weak self] result in
             guard let self else { return }
@@ -212,7 +212,7 @@ final class NewSessionController: UIViewController, UITableViewDataSource, UITab
             switch result {
             case .success(let value):
                 guard let id = value["id"] as? String, Identifier.valid(id, bytes: 32) else {
-                    self.message = "The session result is invalid. Check Sessions before trying again."
+                    self.message = "Playbit couldn’t confirm that the session was created. Check Sessions before trying again."
                     self.update(); return
                 }
                 self.closed = true
@@ -305,7 +305,7 @@ final class NewSessionController: UIViewController, UITableViewDataSource, UITab
             sourceStyle.title = "Source"
             sourceStyle.subtitle = "GitHub access"
             source.configuration = sourceStyle
-            source.accessibilityLabel = "Source and build instructions for \(example.name); GitHub repository access required"
+            source.accessibilityLabel = "Source and build instructions for \(example.name). Requires access to the GitHub repository."
             source.accessibilityIdentifier = "example-source:" + example.id
             source.frame = CGRect(x: 0, y: 0, width: 108, height: 54)
             source.addAction(UIAction { [weak self] _ in
@@ -317,7 +317,7 @@ final class NewSessionController: UIViewController, UITableViewDataSource, UITab
             }, for: .touchUpInside)
             cell.accessoryView = source
         } else if path.section == 1 && !enrolled {
-            content.text = "Sign in"
+            content.text = "Sign In"
             cell.accessoryType = .disclosureIndicator
             cell.accessibilityIdentifier = "new-session-sign-in"
         } else if path.section == 1 {
@@ -338,7 +338,7 @@ final class NewSessionController: UIViewController, UITableViewDataSource, UITab
             cell.isUserInteractionEnabled = !pending && !openingExample && row.unavailable == nil
             if row.unavailable != nil { cell.selectionStyle = .none }
         } else {
-            let title = path.row == 0 && page.next != nil ? "Next page" : "First page"
+            let title = path.row == 0 && page.next != nil ? "Next Page" : "First Page"
             content.text = title
             cell.accessibilityIdentifier = "app-page-" + title
         }

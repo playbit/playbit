@@ -43,7 +43,7 @@ impl Default for Gallery {
                 "Typing".into(),
                 "Value entered".into(),
                 "Disabled".into(),
-                "Read only".into(),
+                "Read Only".into(),
             ],
             selected_region: 2,
             selected_speed: 122,
@@ -200,7 +200,7 @@ fn encode(view: &mut ViewEncoder, state: &mut Gallery) {
                 MenuItem::Action {
                     icon: Some(MenuIcon::OpenBook),
                     id: 114,
-                    label: "Nested action",
+                    label: "Nested Action",
                     checked: Some(state.last_action == "Context menu: Nested action"),
                     disabled: false,
                     destructive: false,
@@ -246,7 +246,7 @@ fn encode(view: &mut ViewEncoder, state: &mut Gallery) {
         view.row_end();
     }
     view.text(TextStyle::Muted, "Segmented control");
-    view.text(TextStyle::Label, "Tab to focus; use ← and → to change selection");
+    view.text(TextStyle::Label, "Press Tab to focus the control, then use the Left and Right Arrow keys to change the selection.");
     view.segmented_control(
         120,
         &[
@@ -260,7 +260,7 @@ fn encode(view: &mut ViewEncoder, state: &mut Gallery) {
     view.segmented_control(
         130,
         &[
-            Segment { id: 131, label: "Turtoise", disabled: false },
+            Segment { id: 131, label: "Tortoise", disabled: false },
             Segment { id: 132, label: "Slow", disabled: true },
             Segment { id: 133, label: "Medium", disabled: false },
             Segment { id: 134, label: "Fast", disabled: false },
@@ -285,7 +285,7 @@ fn encode(view: &mut ViewEncoder, state: &mut Gallery) {
         512,
         341,
         include_bytes!("../assets/scroll-photo.jpg"),
-        "Passenger beside a car window; scroll horizontally and vertically",
+        "Passenger beside a car window. Scroll horizontally or vertically to explore the photo.",
     );
     view.text(TextStyle::Muted, "Display P3 gamut");
     view.canvas_static(

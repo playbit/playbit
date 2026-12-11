@@ -9,8 +9,18 @@
 use crate::store::{EntryId, Error, Id, Result};
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_arch = "wasm32", feature = "local-store"))]
+pub(crate) mod parts;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local-store"))]
 mod receipts;
+#[cfg(all(not(target_arch = "wasm32"), feature = "local-store", any(feature = "network", test)))]
+mod staged;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "local-store",
+    any(feature = "network", test)
+))]
+pub use staged::StagedEntry;
 #[cfg(any(target_arch = "wasm32", feature = "local-store"))]
 mod storage;
 #[cfg(all(
@@ -22,7 +32,11 @@ pub(crate) use receipts::ApReceipt;
 #[cfg(any(target_arch = "wasm32", feature = "local-store"))]
 pub use storage::Log;
 
-pub use playbit_api::abi::bloblog::{MAX_BLOB_BYTES, MAX_BLOBS, MAX_BYTES};
+pub use playbit_api::abi::bloblog::{MAX_BLOB_BYTES, MAX_BLOBS, PAGE_BYTES, PAGE_ENTRIES};
+/// Released batch encoding uses a u32 payload length.
+pub const ENTRY_HEADER_BYTES: usize = 59;
+pub const MAX_BYTES: usize =
+    MAX_BLOB_BYTES.saturating_add(ENTRY_HEADER_BYTES).saturating_mul(MAX_BLOBS).saturating_add(4);
 pub const INLINE_BYTES: usize = 2048;
 pub const MAX_CONCURRENT_UPLOADS: usize = 16;
 
@@ -38,16 +52,31 @@ pub fn append_entries(
     let entries = blobs
         .iter()
         .zip(append_nonces(account, volume, log, append_id))
-        .map(|(data, nonce)| {
-            // Arrival clocks provide ordering; the canonical origin clock is fixed.
-            let clock = 1;
-            Entry { log, id: identity(log, clock, nonce, data), clock, nonce, data: data.clone() }
-        })
+        .map(|(data, nonce)| Entry::canonical(log, nonce, data.clone()))
         .collect();
     Ok(entries)
 }
 
-pub(crate) fn append_nonces(
+/// AP owns the origin metadata. Reuse the already received payloads.
+pub fn canonicalize_append(
+    account: Id,
+    volume: Id,
+    log: EntryId,
+    append_id: Id,
+    entries: &mut [Entry],
+) -> Result<()> {
+    playbit_api::abi::bloblog::validate_lengths(entries.iter().map(|entry| entry.data.len()))
+        .map_err(|_| Error::InvalidInput("invalid bloblog publication"))?;
+    if entries.iter().any(|entry| entry.log != log) {
+        return Err(Error::InvalidInput("invalid bloblog publication"));
+    }
+    for (entry, nonce) in entries.iter_mut().zip(append_nonces(account, volume, log, append_id)) {
+        *entry = Entry::canonical(log, nonce, std::mem::take(&mut entry.data));
+    }
+    Ok(())
+}
+
+pub fn append_nonces(
     account: Id,
     volume: Id,
     log: EntryId,
@@ -65,11 +94,16 @@ pub(crate) fn append_nonces(
     })
 }
 
+pub fn append_hasher(count: u32) -> blake3::Hasher {
+    let mut hash = blake3::Hasher::new_derive_key("app.playbit.bloblog.payload.v1");
+    hash.update(&count.to_le_bytes());
+    hash
+}
+
 pub fn append_identity(entries: &[Entry]) -> Result<[u8; 32]> {
     playbit_api::abi::bloblog::validate_lengths(entries.iter().map(|entry| entry.data.len()))
         .map_err(|_| Error::LimitExceeded)?;
-    let mut hash = blake3::Hasher::new_derive_key("app.playbit.bloblog.payload.v1");
-    hash.update(&(entries.len() as u32).to_le_bytes());
+    let mut hash = append_hasher(entries.len() as u32);
     for entry in entries {
         hash.update(&(entry.data.len() as u32).to_le_bytes());
         hash.update(&entry.data);
@@ -88,6 +122,11 @@ pub struct Entry {
     pub data: Vec<u8>,
 }
 impl Entry {
+    fn canonical(log: EntryId, nonce: Id, data: Vec<u8>) -> Self {
+        // Arrival clocks provide ordering. The canonical origin clock is fixed.
+        Self { log, id: identity(log, 1, nonce, &data), clock: 1, nonce, data }
+    }
+
     /// Recovery creates a new log domain, preserving source payload and origin.
     /// The resulting append needs its own first durable hosted publication.
     #[cfg(any(target_arch = "wasm32", feature = "local-store"))]
@@ -110,26 +149,33 @@ impl Cursor {
     pub(crate) fn validate(text: &str) -> Result<()> {
         Self::fields(text).map(|_| ())
     }
-    fn fields(text: &str) -> Result<(Id, EntryId, u64, u64, Id)> {
+    pub(crate) fn fields(text: &str) -> Result<(Id, EntryId, u64, u64, Id)> {
         if text.len() > playbit_api::abi::bloblog::MAX_CURSOR_BYTES {
             return Err(Error::InvalidInput("invalid bloblog cursor"));
         }
-        let fields = text.split('/').collect::<Vec<_>>();
-        if fields.len() != 6 || fields[0] != "1" {
+        let mut fields = text.split('/');
+        let (Some("1"), Some(volume), Some(log), Some(replica), Some(clock), Some(id), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             return Err(Error::InvalidInput("invalid bloblog cursor version or fields"));
-        }
-        let replica = crate::identifier::decode::<8>(fields[3]).map_err(Error::InvalidInput)?;
-        let clock: u64 =
-            fields[4].parse().map_err(|_| Error::InvalidInput("invalid cursor clock"))?;
-        if clock.to_string() != fields[4] {
-            return Err(Error::InvalidInput("invalid cursor clock"));
+        };
+        let replica = crate::identifier::decode::<8>(replica).map_err(Error::InvalidInput)?;
+        let value: u64 = clock.parse().map_err(|_| Error::InvalidInput("invalid cursor clock"))?;
+        if value.to_string() != clock {
+            return Err(Error::InvalidInput("noncanonical cursor clock"));
         }
         Ok((
-            Id::parse(fields[1])?,
-            EntryId::parse(fields[2])?,
+            Id::parse(volume)?,
+            EntryId::parse(log)?,
             u64::from_be_bytes(replica),
-            clock,
-            Id::parse(fields[5])?,
+            value,
+            Id::parse(id)?,
         ))
     }
     pub fn as_str(&self) -> &str {
@@ -148,14 +194,8 @@ impl Cursor {
     }
 }
 
-#[cfg(any(
-    target_arch = "wasm32",
-    feature = "wasm-runtime",
-    feature = "native-runtime",
-    feature = "desktop-ui"
-))]
+#[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
 impl Cursor {
-    #[cfg(any(feature = "wasm-runtime", feature = "native-runtime"))]
     pub(crate) fn matches_log(&self, volume: Id, log: EntryId) -> bool {
         Self::fields(self.as_str()).is_ok_and(|(v, l, ..)| v == volume && l == log)
     }
@@ -191,6 +231,36 @@ pub struct Page {
     pub entries: Vec<Entry>,
     pub cursor: Cursor,
     pub more: bool,
+}
+
+impl Page {
+    /// Encode a page of complete entries that fits one guest read.
+    pub fn guest_frame(&self) -> Result<Vec<u8>> {
+        let entries = self.entries.iter().map(|e| playbit_api::abi::bloblog::Entry {
+            log: *e.log.as_bytes(),
+            id: *e.id.as_bytes(),
+            clock: e.clock,
+            nonce: *e.nonce.as_bytes(),
+            total_length: e.data.len() as u64,
+            offset: 0,
+            data: &e.data,
+        });
+        guest_frame(entries, &self.cursor, self.more)
+    }
+}
+
+fn guest_frame<'a>(
+    entries: impl Iterator<Item = playbit_api::abi::bloblog::Entry<'a>> + Clone,
+    cursor: &Cursor,
+    more: bool,
+) -> Result<Vec<u8>> {
+    use playbit_api::abi::bloblog as abi;
+    let length = abi::page_bytes(entries.clone(), cursor.as_str(), more)
+        .map_err(|_| Error::LimitExceeded)?;
+    let mut frame = vec![0; length as usize];
+    abi::encode_page(&mut frame, entries, cursor.as_str(), more)
+        .map_err(|_| Error::corrupt("invalid guest log page"))?;
+    Ok(frame)
 }
 
 /// Source qualification is independent of append identity and grants no access
@@ -229,94 +299,122 @@ impl ReplicaPage {
     }
 }
 
-pub fn validate_blobs(blobs: &[Vec<u8>]) -> Result<()> {
-    if blobs.is_empty()
-        || blobs.len() > MAX_BLOBS
-        || blobs.iter().any(|b| b.len() > MAX_BLOB_BYTES)
-        || 4 + blobs.iter().map(|b| 59 + b.len()).sum::<usize>() > MAX_BYTES
-    {
-        return Err(Error::InvalidInput(
-            "bloblog batch requires 1–128 blobs, at most 32 KiB each and 64 KiB encoded",
-        ));
-    }
-    Ok(())
+/// Limits understood by the released inline AP protocol and its records readers.
+pub fn fits_released_batch(entries: &[Entry]) -> bool {
+    (1..=128).contains(&entries.len())
+        && entries.iter().all(|entry| entry.data.len() <= 32 * 1024)
+        && 4 + entries.iter().map(|entry| ENTRY_HEADER_BYTES + entry.data.len()).sum::<usize>()
+            <= 64 * 1024
 }
-pub fn encode(entries: &[Entry]) -> Result<Vec<u8>> {
+
+pub fn validate_blobs(blobs: &[Vec<u8>]) -> Result<()> {
+    playbit_api::abi::bloblog::validate_lengths(blobs.iter().map(Vec::len)).map_err(|_| {
+        Error::InvalidInput("bloblog append requires 1–65,535 blobs with u32 payload lengths")
+    })
+}
+
+/// Validate a batch without making a second copy of its payloads.
+pub fn encoded_len(entries: &[Entry]) -> Result<usize> {
     if entries.len() > MAX_BLOBS {
         return Err(Error::LimitExceeded);
     }
-    let size = entries
-        .iter()
-        .try_fold(4usize, |size, entry| size.checked_add(59)?.checked_add(entry.data.len()))
-        .filter(|size| *size <= MAX_BYTES)
-        .ok_or(Error::LimitExceeded)?;
-    let mut out = Vec::with_capacity(size);
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for entry in entries {
-        if entry.data.len() > MAX_BLOB_BYTES || entry.clock == 0 || entry.clock > u64::MAX - 2 {
+    entries.iter().try_fold(4usize, |size, entry| {
+        if u32::try_from(entry.data.len()).is_err()
+            || entry.clock == 0
+            || entry.clock > u64::MAX - 2
+        {
             return Err(Error::InvalidInput("invalid bloblog entry"));
         }
-        out.extend_from_slice(entry.log.as_bytes());
-        out.extend_from_slice(entry.id.as_bytes());
-        out.extend_from_slice(&entry.clock.to_be_bytes());
         if entry.id != identity(entry.log, entry.clock, entry.nonce, &entry.data) {
             return Err(Error::corrupt("bloblog entry digest does not match its identity"));
         }
-        out.extend_from_slice(&(entry.data.len() as u32).to_le_bytes());
-        out.extend_from_slice(entry.nonce.as_bytes());
+        size.checked_add(ENTRY_HEADER_BYTES)
+            .and_then(|size| size.checked_add(entry.data.len()))
+            .ok_or(Error::LimitExceeded)
+    })
+}
+
+pub fn encode(entries: &[Entry]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(encoded_len(entries)?).map_err(|_| Error::LimitExceeded)?;
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        out.extend_from_slice(&EntryHeader::from_entry(entry)?.encode());
         out.extend_from_slice(&entry.data);
     }
     Ok(out)
 }
-pub fn decode(mut bytes: &[u8]) -> Result<Vec<Entry>> {
-    if bytes.len() < 4 || bytes.len() > MAX_BYTES {
-        return Err(Error::InvalidInput("invalid bloblog batch size"));
+#[derive(Clone, Copy)]
+pub struct EntryHeader {
+    pub log: EntryId,
+    pub id: Id,
+    pub clock: u64,
+    pub nonce: Id,
+    pub length: u32,
+}
+
+impl EntryHeader {
+    pub fn from_entry(entry: &Entry) -> Result<Self> {
+        Ok(Self {
+            log: entry.log,
+            id: entry.id,
+            clock: entry.clock,
+            nonce: entry.nonce,
+            length: u32::try_from(entry.data.len()).map_err(|_| Error::LimitExceeded)?,
+        })
     }
-    let count = u32::from_le_bytes(
-        bytes[..4].try_into().expect("checked fixed-width field has the destination width"),
-    ) as usize;
-    bytes = &bytes[4..];
+
+    pub fn decode(bytes: &[u8; ENTRY_HEADER_BYTES]) -> Result<Self> {
+        let clock = u64::from_be_bytes(bytes[31..39].try_into().expect("clock width"));
+        if clock == 0 || clock > u64::MAX - 2 {
+            return Err(Error::corrupt("invalid bloblog entry clock"));
+        }
+        Ok(Self {
+            log: EntryId::from_bytes(bytes[..15].try_into().expect("log ID width"))?,
+            id: Id::from_bytes(bytes[15..31].try_into().expect("entry ID width")),
+            clock,
+            length: u32::from_le_bytes(bytes[39..43].try_into().expect("length width")),
+            nonce: Id::from_bytes(bytes[43..].try_into().expect("nonce width")),
+        })
+    }
+
+    pub fn encode(&self) -> [u8; ENTRY_HEADER_BYTES] {
+        let mut bytes = [0; ENTRY_HEADER_BYTES];
+        bytes[..15].copy_from_slice(self.log.as_bytes());
+        bytes[15..31].copy_from_slice(self.id.as_bytes());
+        bytes[31..39].copy_from_slice(&self.clock.to_be_bytes());
+        bytes[39..43].copy_from_slice(&self.length.to_le_bytes());
+        bytes[43..].copy_from_slice(self.nonce.as_bytes());
+        bytes
+    }
+
+    pub fn entry(self, data: Vec<u8>) -> Entry {
+        Entry { log: self.log, id: self.id, clock: self.clock, nonce: self.nonce, data }
+    }
+}
+
+pub fn decode(mut bytes: &[u8]) -> Result<Vec<Entry>> {
+    let (count, rest) =
+        bytes.split_first_chunk::<4>().ok_or(Error::corrupt("missing bloblog count"))?;
+    let count = u32::from_le_bytes(*count) as usize;
+    bytes = rest;
     if count > MAX_BLOBS {
         return Err(Error::LimitExceeded);
     }
+    if count > bytes.len() / ENTRY_HEADER_BYTES {
+        return Err(Error::corrupt("bloblog entry header is truncated"));
+    }
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
-        if bytes.len() < 59 {
-            return Err(Error::corrupt("bloblog entry header is truncated"));
-        }
-        let length = u32::from_le_bytes(
-            bytes[39..43].try_into().expect("checked fixed-width field has the destination width"),
-        ) as usize;
-        let clock = u64::from_be_bytes(
-            bytes[31..39].try_into().expect("checked fixed-width field has the destination width"),
-        );
-        if length > MAX_BLOB_BYTES
-            || bytes.len() < 59 + length
-            || clock == 0
-            || clock > u64::MAX - 2
-        {
-            return Err(Error::corrupt("bloblog entry has an invalid length or clock"));
-        }
-        entries.push(Entry {
-            log: EntryId::from_bytes(
-                bytes[..15]
-                    .try_into()
-                    .expect("checked fixed-width field has the destination width"),
-            )?,
-            id: Id::from_bytes(
-                bytes[15..31]
-                    .try_into()
-                    .expect("checked fixed-width field has the destination width"),
-            ),
-            clock,
-            nonce: Id::from_bytes(
-                bytes[43..59]
-                    .try_into()
-                    .expect("checked fixed-width field has the destination width"),
-            ),
-            data: bytes[59..59 + length].to_vec(),
-        });
-        bytes = &bytes[59 + length..];
+        let (header, rest) = bytes
+            .split_first_chunk::<ENTRY_HEADER_BYTES>()
+            .ok_or(Error::corrupt("truncated bloblog header"))?;
+        let header = EntryHeader::decode(header)?;
+        let (data, rest) = rest
+            .split_at_checked(header.length as usize)
+            .ok_or(Error::corrupt("truncated bloblog payload"))?;
+        entries.push(header.entry(data.to_vec()));
+        bytes = rest;
     }
     if !bytes.is_empty() {
         return Err(Error::corrupt("bloblog has trailing bytes"));
@@ -329,11 +427,16 @@ pub fn decode(mut bytes: &[u8]) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn identity(log: EntryId, clock: u64, nonce: Id, data: &[u8]) -> Id {
+pub fn entry_hasher(log: EntryId, clock: u64, nonce: Id) -> blake3::Hasher {
     let mut hash = blake3::Hasher::new_derive_key("app.playbit.bloblog.identity.v1");
     hash.update(log.as_bytes());
     hash.update(&clock.to_be_bytes());
     hash.update(nonce.as_bytes());
+    hash
+}
+
+fn identity(log: EntryId, clock: u64, nonce: Id, data: &[u8]) -> Id {
+    let mut hash = entry_hasher(log, clock, nonce);
     hash.update(data);
     Id::from_bytes(
         hash.finalize().as_bytes()[..16]
@@ -467,6 +570,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn encrypted_entry_spanning_kvdb_values_survives_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let log_id = EntryId::from_bytes([1; 15]).unwrap();
+        let volume = Id::from_bytes([2; 16]);
+        let data = vec![0x91; kvdb::VALUE_SIZE_MAX + 1];
+        let entry = Entry::canonical(log_id, volume, data);
+        {
+            let db = database(directory.path(), "parts");
+            let log = Log {
+                database: &db,
+                volume,
+                entry: log_id,
+                encryption_key: Some([7; 32]),
+                now: 1000,
+            };
+            log.apply(std::slice::from_ref(&entry), false).unwrap();
+        }
+        let db = crate::store::open_replica(&directory.path().join("parts"), 512 * 1024).unwrap();
+        let log =
+            Log { database: &db, volume, entry: log_id, encryption_key: Some([7; 32]), now: 1001 };
+        assert_eq!(log.get(None).unwrap().entries.as_slice(), std::slice::from_ref(&entry));
+        let mut tx = db.begin_write(1002).unwrap();
+        tx.del(parts::part_key(&entry_key(&entry), 1).as_bytes()).unwrap();
+        tx.commit().unwrap();
+        assert!(log.get(None).is_err());
+    }
+
     // A detached publication cannot accept orphaned arrival/pending pointers
     // or records for a different log. Walk storage with bounded row state.
     #[test]
@@ -586,6 +717,13 @@ mod tests {
         // Cursor originated on B: A replays its own complete log, even though
         // B's observed clock is an hour ahead of A's offline clock.
         assert_eq!(a.get(Some(&late.cursor)).unwrap().entries, old);
+        a.acknowledge(&old).unwrap();
+        let frame = a.guest_read(Some(&late.cursor), 3).unwrap();
+        let replay = playbit_api::abi::bloblog::decode_page(&frame).unwrap();
+        assert_eq!(replay.next_offset, 0);
+        let entry = replay.entries.clone().next().unwrap();
+        assert_eq!((entry.offset, entry.data), (0, b"offline".as_slice()));
+        assert!(Log { volume: id(3), ..a }.guest_read(Some(&late.cursor), 3).is_err());
         assert!(Log { volume: id(3), ..a }.get(Some(&late.cursor)).is_err());
         assert!(Log { entry: lid(3), ..b }.get(Some(&late.cursor)).is_err());
     }
@@ -634,7 +772,7 @@ mod tests {
             vec![],
             vec![0, 255, 0],
             ciphertext.clone(),
-            vec![0xAB; MAX_BLOB_BYTES],
+            vec![0xAB; 65_537],
         ];
         let entries;
         {
@@ -683,11 +821,21 @@ mod tests {
             encryption_key: None,
             now: crate::store::now_unix_secs(),
         };
-        assert_eq!(log.get(None).unwrap().entries, entries);
+        let mut stored_entries = Vec::new();
+        let mut after = None;
+        loop {
+            let page = log.get(after.as_ref()).unwrap();
+            stored_entries.extend(page.entries);
+            if !page.more {
+                break;
+            }
+            after = Some(page.cursor);
+        }
+        assert_eq!(stored_entries, entries);
         let pending = log.pending().unwrap();
         assert_eq!(pending.len(), entries.len());
         assert!(entries.iter().all(|entry| pending.contains(entry)));
-        let mut stored = log.get(None).unwrap().entries[3].data.clone();
+        let mut stored = stored_entries[3].data.clone();
         assert_eq!(stored, ciphertext);
         let plain = key
             .open_in_place(
@@ -762,9 +910,7 @@ mod tests {
     #[test]
     fn bounds_empty_blobs_and_cursor_validation() {
         assert!(validate_blobs(&[]).is_err());
-        assert!(validate_blobs(&vec![vec![]; 129]).is_err());
-        assert!(validate_blobs(&[vec![0; MAX_BLOB_BYTES + 1]]).is_err());
-        assert!(validate_blobs(&vec![vec![0; MAX_BLOB_BYTES]; 2]).is_err());
+        assert!(validate_blobs(&vec![vec![]; MAX_BLOBS + 1]).is_err());
         assert!(validate_blobs(&[vec![]]).is_ok());
         let dir = tempfile::tempdir().unwrap();
         let db = database(dir.path(), "bounds");
@@ -775,11 +921,13 @@ mod tests {
             encryption_key: None,
             now: crate::store::now_unix_secs(),
         };
-        log.put(&[vec![1; MAX_BLOB_BYTES]]).unwrap();
-        log.put(&[vec![2; MAX_BLOB_BYTES]]).unwrap();
+        log.put(&[vec![1; 65_536], vec![2; 65_536]]).unwrap();
         let page = log.get(None).unwrap();
         assert_eq!(page.entries.len(), 1);
         assert!(page.more);
+        let last = log.get(Some(&page.cursor)).unwrap();
+        assert_eq!(last.entries.len(), 1);
+        assert!(!last.more);
         assert_eq!(Cursor::parse(page.cursor.as_str()).unwrap(), page.cursor);
         assert!(Log { entry: lid(3), ..log }.get(Some(&page.cursor)).is_err());
         assert!(Cursor::parse("").is_err());

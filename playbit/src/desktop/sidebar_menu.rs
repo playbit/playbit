@@ -99,14 +99,14 @@ impl Shell {
                     });
                 });
                 let mut items = vec![
-                    item(3, "Check for updates", false),
-                    item(2, "Personal volume access…", false),
-                    item(4, "Folder access…", false),
-                    item(5, "Open another window…", false),
+                    item(3, "Check for Updates", false),
+                    item(2, "Personal Volume Access…", false),
+                    item(4, "Folder Access…", false),
+                    item(5, "Open Another Window…", false),
                     item(1, "Leave", false),
                 ];
                 if retry {
-                    items.insert(0, item(6, "Retry app info", false));
+                    items.insert(0, item(6, "Reload App Information", false));
                 }
                 let request = popup::Request::context(window, event.position, items, activate, cx);
                 cx.defer(move |cx| popup::open(request, cx));
@@ -193,9 +193,9 @@ impl Shell {
         }
         let Some(row) = host.read(cx).volumes.iter().find(|row| row.id == volume) else { return };
         let title = format!("Move “{}” to Trash?", row.name);
-        let detail = "Apps using this volume keep access until collection. After at least \
-             30 days in Trash, the engine can permanently remove it from your account. \
-             Until then, you can restore it from Trash.";
+        let detail = "Apps can keep using this volume while it’s in the Trash. You can restore it until \
+             Playbit permanently removes it from your account, which can happen after at least 30 \
+             days.";
         let response = owner.update(cx, |_, window, cx| {
             window.prompt(
                 gpui::PromptLevel::Warning,
@@ -240,6 +240,7 @@ mod tests {
         let failed = BuildState::DownloadFailed { error: "Connection lost".into() };
         host.update(cx, |host, cx| {
             host.sessions = vec![SessionRow {
+                app: test_support::app_identity(),
                 reference: String::new(),
                 id: id.clone(),
                 resolved_build_id: crate::identifier::encode(&[0x42; 32]),

@@ -30,7 +30,7 @@
 </dict>
 </dict><dict>
 <key>UTTypeIdentifier</key><string>app.playbit.docdb-schema</string>
-<key>UTTypeDescription</key><string>Playbit docdb Schema</string>
+<key>UTTypeDescription</key><string>Playbit DocDB Schema</string>
 <key>UTTypeConformsTo</key><array><string>public.json</string><string>public.content</string></array>
 <key>UTTypeTagSpecification</key><dict>
 <key>public.filename-extension</key><array><string>pbdoc-schema</string></array>
@@ -48,7 +48,7 @@
 <key>LSHandlerRank</key><string>Owner</string>
 <key>LSItemContentTypes</key><array><string>app.playbit.app</string></array>
 </dict><dict>
-<key>CFBundleTypeName</key><string>Playbit docdb Schema</string>
+<key>CFBundleTypeName</key><string>Playbit DocDB Schema</string>
 <key>CFBundleTypeRole</key><string>Editor</string>
 <key>LSHandlerRank</key><string>Owner</string>
 <key>LSItemContentTypes</key><array><string>app.playbit.docdb-schema</string></array>

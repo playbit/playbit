@@ -1,0 +1,42 @@
+[
+  {
+    "name": "Survey",
+    "mode": "root",
+    "fields": [
+      {"key": "title", "type": "utf8-string"},
+      {"key": "notes", "type": "rich-text-document"},
+      {"key": "signature", "type": "bytes"},
+      {"key": "related", "type": "list-of-links"}
+    ]
+  },
+  {
+    "name": "Instrument",
+    "mode": "anon",
+    "fields": [
+      {"key": "name", "type": "utf8-string"},
+      {"key": "trim", "type": "i8"},
+      {"key": "altitude", "type": "i16"},
+      {"key": "offset", "type": "i32"},
+      {"key": "epoch", "type": "i64"},
+      {"key": "channel", "type": "u8"},
+      {"key": "rate", "type": "u16"},
+      {"key": "samples", "type": "u32"},
+      {"key": "serial", "type": "u64"}
+    ]
+  },
+  {
+    "name": "Observation",
+    "mode": "table",
+    "fields": [
+      {"key": "site", "type": "utf8-string"},
+      {"key": "temperature", "type": "list-of-i8"},
+      {"key": "elevation", "type": "list-of-i16"},
+      {"key": "drift", "type": "list-of-i32"},
+      {"key": "time_delta", "type": "list-of-i64"},
+      {"key": "humidity", "type": "list-of-u8"},
+      {"key": "pressure", "type": "list-of-u16"},
+      {"key": "counts", "type": "list-of-u32"},
+      {"key": "ticks", "type": "list-of-u64"}
+    ]
+  }
+]

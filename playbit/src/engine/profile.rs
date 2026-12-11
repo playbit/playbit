@@ -971,6 +971,7 @@ fn profile_from_environment() -> Result<Option<PathBuf>> {
 pub fn resolve_environment() -> Result<(PathBuf, ReleaseChannel)> {
     let explicit = channel_from_environment()?;
     let profile = profile_from_environment()?;
+    super::offline_mode::for_profile(profile.as_deref())?;
     let home = dirs::home_dir().ok_or("Home directory is unavailable")?.canonicalize()?;
     let executable = std::env::current_exe()?;
     let state = selection_state(&home, &executable, profile.as_deref())?;

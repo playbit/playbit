@@ -39,7 +39,13 @@ import Foundation
         rejects(page([], next: app(1)), after: app(1))
         rejects(page([entry(1)]), after: app(1))
         rejects(page([entry(1, state: "unknown")]))
-        for invalid in ["", "Notes", "notes..dev", "notes_1", String(repeating: "a", count: 65)] {
+        let generated = Identifier.encode([UInt8](repeating: 255, count: 16))
+        var namespaced = entry(1)
+        namespaced["identity"] = ["publisher": publisher, "app_id": generated + ".qa-2.dev"]
+        let generatedPage = try AppPage(page([namespaced]), after: generated)
+        precondition(generatedPage.rows[0].appID == generated + ".qa-2.dev")
+        for invalid in ["", "Notes", "notes..dev", "notes_1", String(repeating: "a", count: 65),
+                        generated + ".DEV", generated + "A"] {
             var malformed = entry(1); malformed["identity"] = ["publisher": publisher, "app_id": invalid]
             rejects(page([malformed]))
         }

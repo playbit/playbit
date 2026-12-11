@@ -107,7 +107,7 @@ fn response_checks_service_identity_correlation_and_failure_before_returning_dat
         response(reply(true, &id, None), &crate::identifier::encode(&[0x34; 16]))
             .unwrap_err()
             .to_string(),
-        "AP response operation identity differs"
+        "The ID in the sync service response doesn’t match the operation."
     );
     for error in [None, Some("access denied")] {
         assert_eq!(
@@ -458,7 +458,10 @@ fn unsupported_service_failures_require_correlation_and_preserve_the_code() {
         value["code"] = code.into();
         frame.body = serde_json::to_vec(&value).unwrap();
         let unrelated = response(frame.clone(), &crate::identifier::encode(&[3; 16])).unwrap_err();
-        assert_eq!(unrelated.to_string(), "AP response operation identity differs");
+        assert_eq!(
+            unrelated.to_string(),
+            "The ID in the sync service response doesn’t match the operation."
+        );
         assert!(unrelated.downcast_ref::<ServiceFailure>().is_none());
         let error = response(frame, &id).unwrap_err();
         let failure = error.downcast_ref::<ServiceFailure>().unwrap();

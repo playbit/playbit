@@ -20,20 +20,20 @@ export interface RegistrationResponse { status: number; authToken: Uint8Array; i
 function validate(frame: FrameInput): void {
     const { type, flags = 0, source = new Uint8Array(), destination = new Uint8Array() } = frame;
     if (!Number.isInteger(type) || !((type >= 0 && type <= AP.AGREEMENT) || (type >= 200 && type <= 255))) {
-        throw new Error("Invalid AP frame type");
+        throw new Error("The sync protocol frame has an invalid type.");
     }
-    if (!Number.isInteger(flags) || flags < 0 || flags > 255) throw new Error("Invalid AP flags");
+    if (!Number.isInteger(flags) || flags < 0 || flags > 255) throw new Error("The sync protocol flags are invalid.");
     if (!(source instanceof Uint8Array) || !(destination instanceof Uint8Array)
-        || source.length > 255 || destination.length > 255) throw new Error("Invalid AP name");
-    if (type >= 2 && type <= 4 && !destination.length) throw new Error("Missing AP destination");
+        || source.length > 255 || destination.length > 255) throw new Error("The sync service name is invalid.");
+    if (type >= 2 && type <= 4 && !destination.length) throw new Error("The sync request has no destination.");
 }
 
 export function encodeFrame(frame: FrameInput): Uint8Array<ArrayBuffer> {
     validate(frame);
     const { type, flags = 0, source = new Uint8Array(), destination = new Uint8Array(), body = new Uint8Array() } = frame;
-    if (!(body instanceof Uint8Array)) throw new Error("Invalid AP body");
+    if (!(body instanceof Uint8Array)) throw new Error("The sync message has an invalid body.");
     const offset = (8 + source.length + destination.length + 15) & ~15;
-    if (offset + body.length > MAX_FRAME_LENGTH) throw new Error("AP frame exceeds limit");
+    if (offset + body.length > MAX_FRAME_LENGTH) throw new Error("The sync protocol frame is too large.");
     const bytes = new Uint8Array(offset + body.length);
     new DataView(bytes.buffer).setUint32(0, bytes.length, true);
     bytes.set([type, flags, source.length, destination.length], 4);
@@ -44,13 +44,13 @@ export function encodeFrame(frame: FrameInput): Uint8Array<ArrayBuffer> {
 }
 
 export function decodeFrame(bytes: Uint8Array): Frame {
-    if (bytes.length < 8) throw new Error("Truncated AP header");
+    if (bytes.length < 8) throw new Error("The sync protocol header is incomplete.");
     const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true);
-    if (length !== bytes.length || length > MAX_FRAME_LENGTH) throw new Error("Invalid AP frame length");
+    if (length !== bytes.length || length > MAX_FRAME_LENGTH) throw new Error("The sync protocol frame has an invalid length.");
     const namesEnd = 8 + bytes[6] + bytes[7];
     const offset = (namesEnd + 15) & ~15;
-    if (offset > length) throw new Error("Invalid AP header");
-    if (bytes.subarray(namesEnd, offset).some(byte => byte !== 0)) throw new Error("Invalid AP padding");
+    if (offset > length) throw new Error("The sync protocol header is invalid.");
+    if (bytes.subarray(namesEnd, offset).some(byte => byte !== 0)) throw new Error("The sync protocol padding is invalid.");
     const frame = { type: bytes[4], flags: bytes[5], source: bytes.slice(8, 8 + bytes[6]),
         destination: bytes.slice(8 + bytes[6], namesEnd), body: bytes.slice(offset) };
     validate(frame);
@@ -74,7 +74,7 @@ export class FrameReader {
         while (written < length) {
             if (this.offset === this.chunk.length) {
                 const { value, done } = await this.reader.read().catch(error => { throw transportFailure(error); });
-                if (done) throw failure("ap-transport", "AP stream ended early");
+                if (done) throw failure("ap-transport", "The sync service stream ended early.");
                 this.chunk = value;
                 this.offset = 0;
             }
@@ -89,9 +89,9 @@ export class FrameReader {
     async frame(maxBody: number = MAX_FRAME_LENGTH): Promise<Frame> {
         const header = await this.exact(8);
         const length = new DataView(header.buffer).getUint32(0, true);
-        if (length < 16 || length > MAX_FRAME_LENGTH) throw new Error("Invalid AP frame length");
+        if (length < 16 || length > MAX_FRAME_LENGTH) throw new Error("The sync protocol frame has an invalid length.");
         const bodyOffset = (8 + header[6] + header[7] + 15) & ~15;
-        if (length - bodyOffset > maxBody) throw new Error("AP frame body exceeds limit");
+        if (length - bodyOffset > maxBody) throw new Error("The body of the sync protocol frame is too large.");
         const bytes = new Uint8Array(length);
         bytes.set(header);
         bytes.set(await this.exact(length - 8), 8);
@@ -122,7 +122,7 @@ export function registrationResponse(frame: Frame): RegistrationResponse {
     const tokenEnd = 4 + body[0];
     const idEnd = tokenEnd + body[1];
     const caEnd = idEnd + new DataView(body.buffer, body.byteOffset).getUint16(2, true);
-    if (caEnd > body.length) throw new Error("Truncated registration response");
+    if (caEnd > body.length) throw new Error("The registration response is incomplete.");
     return { status: frame.flags, authToken: body.slice(4, tokenEnd), instanceId: body.slice(tokenEnd, idEnd),
         caCertificate: body.slice(idEnd, caEnd), instanceCertificate: body.slice(caEnd) };
 }

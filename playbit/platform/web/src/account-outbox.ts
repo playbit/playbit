@@ -61,15 +61,15 @@ function control(value: Partial<AccountMetadataControl> | null | undefined): Acc
     return value as AccountMetadataControl;
 }
 function metadataChanged(): AccountMetadataChangedError {
-    const error = Error('Account state changed while preparing this update. Review and try again') as AccountMetadataChangedError;
+    const error = Error('Your account changed while Playbit was preparing the update. Review the changes and try again.') as AccountMetadataChangedError;
     error.code = 'account-metadata-changed';
     return error;
 }
 export function nextAccountClock(previous: bigint, seconds: number = Math.floor(Date.now() / 1000)): bigint {
-    if (typeof previous !== 'bigint' || previous < 0n || previous >= maximumClock || !Number.isSafeInteger(seconds)) throw Error('Account clock exhausted or invalid');
+    if (typeof previous !== 'bigint' || previous < 0n || previous >= maximumClock || !Number.isSafeInteger(seconds)) throw Error('The account clock is invalid or has reached its limit.');
     const physical = BigInt(Math.max(1, Math.min(0xffffffff, seconds - 1728000000))) << 32n;
     const next = physical > previous ? physical : previous + 1n;
-    if (next > maximumClock) throw Error('Account clock exhausted');
+    if (next > maximumClock) throw Error('The account clock has reached its limit.');
     return next;
 }
 export async function openAccountMetadata<S = unknown>(kind: AccountMetadataKind): Promise<AccountMetadata<S>> {

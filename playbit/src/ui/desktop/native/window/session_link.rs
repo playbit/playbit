@@ -7,7 +7,7 @@ use std::{os::unix::net::UnixStream, sync::Mutex};
 mod tests;
 
 const COPY_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(2);
-const COPY_LABEL: &str = "Copy session link";
+const COPY_LABEL: &str = "Copy Session Link";
 // Let the guest color show through while keeping dark artwork legible on black.
 const BUTTON_BACKING: u32 = 0xecececbf;
 

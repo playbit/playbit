@@ -165,14 +165,16 @@ enum {
     PB_EVENT_FILE_COPY_READY = 8,
     PB_EVENT_FILE_SELECTION_READY = 9,
     PB_EVENT_WAKE = 10,
-    // Original named-canvas pointer. Four little-endian u32 values (16 bytes)
-    // for canvas x, canvas y, phase (move=0, down=1, up=2, cancel=3), and
+    // Deprecated canvas pointer; use PB_EVENT_WINDOW_POINTER. Hosts keep delivering
+    // it to apps that never set a window input mask. Four little-endian u32 values
+    // (16 bytes) for canvas x, canvas y, phase (move=0, down=1, up=2, cancel=3), and
     // primary button state (0 or 1). Target is the canvas ID.
-    PB_EVENT_POINTER = 11,
-    // Original named-canvas key. Two little-endian u32 values (8 bytes)
-    // for physical key (left=1, right=2, up=3, down=4, space=5) and pressed
+    PB_EVENT_POINTER __attribute__((deprecated("use PB_EVENT_WINDOW_POINTER"))) = 11,
+    // Deprecated canvas key; use PB_EVENT_WINDOW_KEYBOARD. Hosts keep delivering
+    // it to apps that never set a window input mask. Two little-endian u32 values
+    // (8 bytes) for physical key (left=1, right=2, up=3, down=4, space=5) and pressed
     // state (0 or 1). Target is the canvas ID.
-    PB_EVENT_KEY = 12,
+    PB_EVENT_KEY __attribute__((deprecated("use PB_EVENT_WINDOW_KEYBOARD"))) = 12,
     PB_EVENT_FRAME = 13,
     // Payload: u32 edit_count, packed {u32 start,end,inserted_len} edits, UTF-8 value.
     // Offsets and lengths are bytes. Count UINT32_MAX means unavailable ranges.
@@ -810,44 +812,47 @@ typedef struct PBFileListEntry {
     uint32_t name_capacity;
     uint32_t name_count;
 } PBFileListEntry;
-// Append copies 1–128 blobs, at most 32 KiB each and 64 KiB including 59-byte
-// entry headers and a four-byte count. Empty individual blobs are allowed.
+// Append copies 1–65,535 blobs. Each uint64_t length admits 0 through UINT32_MAX bytes.
 // Blob records use caller size and stride; initialize written to zero.
 // Unknown input tails must be zero; stride padding has no meaning.
-// Read uses a replica-local opaque cursor; length zero starts at the beginning.
+// Read from the beginning with an empty cursor and offset zero. A nonzero
+// offset resumes within the entry identified by the previous page's cursor.
 // Append take returns UTF-8 cursor bytes without a terminator. Read take returns
-// a little-endian page: cursor_length:u32, cursor bytes, more:u8, count:u32,
-// repeated { log[15], id[16], clock:u64, nonce[16], length:u32, payload bytes }.
-// Short output publishes count and retains the completion. Never replay an
-// append to recover a lost receipt. Resolve logs with pb_entry_resolve_begin.
-enum { PB_BLOBLOG_MAX_BYTES = 65536, PB_BLOBLOG_MAX_BLOBS = 128,
-       PB_BLOBLOG_MAX_BLOB_BYTES = 32768, PB_BLOBLOG_MAX_CURSOR_BYTES = 104,
-       PB_BLOBLOG_MAX_PAGE_BYTES = 65645 };
+// a little-endian page with cursor_length:u64, cursor bytes, more:u8, count:u64,
+// then { log[15], id[16], clock:u64, nonce[16], total:u64, offset:u64,
+// length:u64, data[length] } for each entry. Continue with offset + length
+// while it is below total. At total, use zero to advance past the entry.
+// Short output publishes the required byte count and retains the completion.
+enum { PB_BLOBLOG_MAX_BLOBS = UINT16_MAX, PB_BLOBLOG_MAX_CURSOR_BYTES = 104,
+       PB_BLOBLOG_PAGE_ENTRIES = 128, PB_BLOBLOG_PAGE_BYTES = 64 * 1024,
+       PB_BLOBLOG_MAX_PAGE_BYTES = 17 + PB_BLOBLOG_MAX_CURSOR_BYTES
+           + 79 * PB_BLOBLOG_PAGE_ENTRIES + PB_BLOBLOG_PAGE_BYTES };
+#define PB_BLOBLOG_MAX_BLOB_BYTES UINT32_MAX
 typedef struct PBBloblogBlob {
-    uint32_t size;
-    uint32_t written;
+    uint64_t size;
+    uint64_t written;
     const uint8_t* data;
-    uint32_t length;
+    uint64_t length;
 } PBBloblogBlob;
 static inline PBSysResult pb_bloblog_append_begin(PBContext* context, PBVolumeHandle volume,
-    const uint8_t log[15], const PBBloblogBlob* blobs, uint32_t count, uint32_t stride,
+    const uint8_t log[15], const PBBloblogBlob* blobs, uint64_t count, uint64_t stride,
     const uint8_t append_id[16]) {
-    return pb_syscall_invoke(context, 0x170, volume, (uint64_t)(uintptr_t)log,
+    return pb_syscall_invoke(context, 0x178, volume, (uint64_t)(uintptr_t)log,
         (uint64_t)(uintptr_t)blobs, count, stride, (uint64_t)(uintptr_t)append_id);
 }
 static inline PBSysResult pb_bloblog_append_take(PBContext* context, PBOperationHandle handle,
-    uint8_t* data, uint32_t capacity, uint32_t* count) {
-    return pb_syscall_invoke(context, 0x171, handle, (uint64_t)(uintptr_t)data, capacity,
+    uint8_t* data, uint64_t capacity, uint64_t* count) {
+    return pb_syscall_invoke(context, 0x179, handle, (uint64_t)(uintptr_t)data, capacity,
         (uint64_t)(uintptr_t)count, 0, 0);
 }
 static inline PBSysResult pb_bloblog_read_begin(PBContext* context, PBVolumeHandle volume,
-    const uint8_t log[15], const uint8_t* cursor, uint32_t length) {
-    return pb_syscall_invoke(context, 0x172, volume, (uint64_t)(uintptr_t)log,
-        (uint64_t)(uintptr_t)cursor, length, 0, 0);
+    const uint8_t log[15], const uint8_t* cursor, uint64_t length, uint64_t offset) {
+    return pb_syscall_invoke(context, 0x17a, volume, (uint64_t)(uintptr_t)log,
+        (uint64_t)(uintptr_t)cursor, length, offset, 0);
 }
 static inline PBSysResult pb_bloblog_read_take(PBContext* context, PBOperationHandle handle,
-    uint8_t* data, uint32_t capacity, uint32_t* count) {
-    return pb_syscall_invoke(context, 0x173, handle, (uint64_t)(uintptr_t)data, capacity,
+    uint8_t* data, uint64_t capacity, uint64_t* count) {
+    return pb_syscall_invoke(context, 0x17b, handle, (uint64_t)(uintptr_t)data, capacity,
         (uint64_t)(uintptr_t)count, 0, 0);
 }
 // Ordinary named KV uses stable entry identity and current entry permissions.

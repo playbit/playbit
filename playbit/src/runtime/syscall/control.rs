@@ -262,6 +262,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated, reason = "Tests cover released canvas input.")]
     fn window_input_release_survives_a_turn_that_omits_the_subscription() {
         // Present a named canvas, opt in, then omit the mask on a later turn.
         use playbit_api::abi::input::{self, Input, Key, Keyboard, Source};

@@ -854,6 +854,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "canvas-starter"
+version = "0.1.0"
+dependencies = [
+ "playbit",
+ "playbit-api",
+]
+
+[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1850,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "docdb"
-version = "0.1.7-beta"
+version = "0.1.8-beta"
 dependencies = [
  "libc",
 ]
@@ -3524,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "kvdb"
-version = "0.1.7-beta"
+version = "0.1.8-beta"
 dependencies = [
  "blake3",
  "libc",
@@ -3891,6 +3899,14 @@ checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "multiplayer-starter"
+version = "0.1.0"
+dependencies = [
+ "playbit",
+ "playbit-api",
 ]
 
 [[package]]
@@ -4610,7 +4626,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "playbit"
-version = "0.1.7-beta"
+version = "0.1.8-beta"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -4681,7 +4697,7 @@ dependencies = [
 
 [[package]]
 name = "playbit-api"
-version = "0.1.7-beta"
+version = "0.1.8-beta"
 dependencies = [
  "docdb",
 ]
@@ -4697,21 +4713,21 @@ dependencies = [
 
 [[package]]
 name = "playbit-macos-runtime"
-version = "0.1.7-beta"
+version = "0.1.8-beta"
 dependencies = [
  "playbit",
 ]
 
 [[package]]
 name = "playbit-test-fixtures"
-version = "0.1.7-beta"
+version = "0.1.8-beta"
 dependencies = [
  "playbit-api",
 ]
 
 [[package]]
 name = "playbit-trace"
-version = "0.1.7-beta"
+version = "0.1.8-beta"
 dependencies = [
  "libc",
  "mach2",

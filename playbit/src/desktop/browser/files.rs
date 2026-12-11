@@ -74,7 +74,7 @@ impl Browser {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import file".into()),
+            prompt: Some("Import File".into()),
         });
         cx.spawn(async move |this, cx| {
             let result = paths.await;
@@ -86,7 +86,7 @@ impl Browser {
                         let name = {
                             let Some(component) = path.file_name().and_then(|name| name.to_str())
                             else {
-                                this.error = "The selected file has no UTF-8 name.".into();
+                                this.error = "The selected filename isn’t valid UTF-8.".into();
                                 return;
                             };
                             component.to_owned()
@@ -94,7 +94,7 @@ impl Browser {
                         this.import_selected(volume, parent, &name, path);
                     }
                     Ok(Ok(None)) => {}
-                    _ => this.error = "Could not select a file.".into(),
+                    _ => this.error = "Playbit couldn’t select a file.".into(),
                 }
                 cx.notify();
             });

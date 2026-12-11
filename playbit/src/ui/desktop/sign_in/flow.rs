@@ -61,7 +61,7 @@ impl ProfileChange {
                 "Playbit was reset, but couldn’t reopen the sign-in form. Choose Retry."
             }
             (Self::Replace(true), true) => {
-                "Your account was changed, but Playbit couldn’t reopen it. Choose Replace to try again."
+                "Your account changed, but Playbit couldn’t reopen it. Choose Replace to try again."
             }
         }
     }
@@ -243,6 +243,11 @@ impl Flow {
         self.prefill = Some(ticket);
         Some(Work { ticket, command: Command::SavedAccount })
     }
+    /// An account supplied at launch replaces saved-account form fill, which
+    /// would otherwise overwrite it after a failed attempt.
+    pub fn skip_prefill(&mut self) {
+        self.prefill_attempted = true;
+    }
     pub fn submit(&mut self, email: &str, key: &str, code: &str, name: &str) -> Option<Work> {
         if self.busy() || self.key_rejected() {
             return None;
@@ -387,7 +392,7 @@ impl Flow {
                         self.step = Step::Entry;
                     }
                     self.field_error = Some(if operation == Operation::SignIn {
-                        "Incorrect or expired code. Try again."
+                        "The code is incorrect or has expired. Try again."
                     } else {
                         "Invalid account key"
                     });
@@ -396,7 +401,7 @@ impl Flow {
                 } else if error.contains("AP authentication timing envelope is invalid") {
                     // Keep protocol diagnostics out of the form. A malformed reply
                     // remains an operation failure, never a credential rejection.
-                    self.error = "Unexpected sign-in service response.\nTry again later.".into();
+                    self.error = "Playbit received an unexpected response while signing in.\nTry again later.".into();
                 } else {
                     self.error = error.chars().take(1024).collect();
                 }
@@ -424,7 +429,7 @@ impl Flow {
                 | (Reply::Initialized, Operation::Initialize)
         );
         if !expected {
-            self.error = "Account operation returned an unexpected response".into();
+            self.error = "Playbit received an unexpected response to the account request.".into();
             self.failed_operation = Some(operation);
             return None;
         }
@@ -533,7 +538,7 @@ impl Flow {
                 return self.admit(Command::Profile);
             }
             RecoveryStatus::Canceled => {
-                self.error = "Recovery did not complete. Your data remains locked. Retry.".into();
+                self.error = "Your data is still locked. Try recovery again.".into();
                 self.failed_operation = Some(Operation::Recovery);
             }
         }

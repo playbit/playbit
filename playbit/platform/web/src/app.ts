@@ -108,7 +108,7 @@ async function recoveredDeletions(account: string, secret: Uint8Array): Promise<
                 if (data.engineFailure || data.error) reject(new Error(data.engineFailure ?? data.error));
                 else if (data.id === 1) {
                     if (Array.isArray(data.result)) resolve(data.result);
-                    else reject(Error('Invalid account recovery result'));
+                    else reject(Error('Playbit couldn’t verify the account recovery result.'));
                 }
             };
             reader.postMessage({ id: 1, method: 'recovery_fences', args: { account, secret } });
@@ -144,7 +144,7 @@ function createWorker() {
         if (data.replication) {
             if (recoveryListAccount) {
                 if (data.replication.kind === 'failed' || data.replication.kind === 'action_required')
-                    error.textContent = data.replication.message ?? 'Could not synchronize recovered apps';
+                    error.textContent = data.replication.message ?? 'Playbit couldn’t sync your recovered apps.';
             } else showReplication(data.replication);
             return;
         }
@@ -179,7 +179,7 @@ function call<M extends RuntimeMethod>(method: M, args?: RuntimeMethods[M]["args
     const id = ++sequence;
     return new Promise<RuntimeMethods[M]["result"]>((resolve, reject) => {
         const timer = method === "close" || (method === "input" && appClosing) ? undefined : setTimeout(() => {
-            engineFailure = "The app stopped responding. Reload to reopen retained data.";
+            engineFailure = "The app stopped responding. Reload the page to reopen your saved data.";
             updateFrames(); pending.delete(id); worker.terminate(); retireSurfaceInput(); reject(new Error(engineFailure));
         }, method === "open" || invitation ? 300000 : 5000);
         pending.set(id, { method, resolve, reject, timer }); worker.postMessage({ id, method, args });
@@ -193,7 +193,7 @@ let appClosing = false, appClosed = false, closeTask: Promise<{ closed: true }> 
 let inputFailure: { target: number; message: string } | undefined;
 type MenuSelection = { owner: HTMLElement; revision: number };
 async function input(kind: number, target: number, data: Uint8Array, menu?: MenuSelection): Promise<RuntimePresentation> {
-    if (appClosing || appClosed) throw new Error("The app is finishing accepted work. This input was not accepted.");
+    if (appClosing || appClosed) throw new Error("The app is finishing work it already started. Your input didn’t go through.");
     if (kind === 3 && submissions.has(target)) return submissions.get(target)!;
     const current = worker;
     const retrying = inputFailure;
@@ -215,13 +215,13 @@ async function input(kind: number, target: number, data: Uint8Array, menu?: Menu
 function queueInput(kind: number, target: number, data: Uint8Array, retrying = inputFailure,
     failures = draftFailures, reservation = 0, menu?: MenuSelection): Promise<RuntimePresentation> {
     // Admission happens before chaining: retained closures and payloads are bounded.
-    if (appClosing || appClosed) throw new Error("The app is finishing accepted work. This input was not accepted.");
+    if (appClosing || appClosed) throw new Error("The app is finishing work it already started. Your input didn’t go through.");
     // A started sequence reserves admission for its terminal event.
     const reserved = reservedInputCount + reservation;
     const reservedBytes = reservedInputBytes + reservation * data.length;
     if (data.length > MAX_TEXT_EVENT_BYTES || inputCount + reserved >= 32
         || inputBytes + data.length + reservedBytes > 2 * 1024 * 1024) {
-        const failure = new Error("The app is busy. Your text is retained; try again.");
+        const failure = new Error("The app is busy. Your text is still here. Try again.");
         if (kind < 22) {
             inputFailure = { target, message: failure.message };
             error.textContent = failure.message;
@@ -289,17 +289,17 @@ function closeApp(): Promise<{ closed: true }> {
     for (const item of pending.values()) if (item.method === "input") { clearTimeout(item.timer); item.timer = undefined; }
     lockGuestControls();
     const button = document.querySelector("#close-app") as HTMLButtonElement;
-    button.disabled = true; status("Finishing accepted work…");
+    button.disabled = true; status("Finishing work in progress…");
     // Wait outside the worker queue. Every input already accepted by the page
     // is sent exactly once before the worker deactivates its finite roots.
     closeTask = inputTail.catch(() => {}).then(() => call("close")).then(result => {
         appClosed = true; worker.terminate(); button.hidden = true;
-        status("App closed · Saved on this web browser");
-        error.after(action("Reopen app", () => location.reload()));
+        status("App closed · Saved in this browser");
+        error.after(action("Reopen App", () => location.reload()));
         return result;
     }, failure => {
         error.textContent = failure.message; status("App needs attention");
-        error.after(action("Reopen app", () => location.reload()));
+        error.after(action("Reopen App", () => location.reload()));
         throw failure;
     });
     return closeTask;
@@ -390,7 +390,7 @@ function element(node: SceneNode): HTMLElement {
         canvas.setAttribute("aria-label", "Game canvas"); canvas.dataset.control = String(node.id);
         paintCanvas(canvas, node); return canvas;
     }
-    throw new Error(`Unsupported control ${node.kind}`);
+    throw new Error(`This browser can’t display the ${node.kind} control.`);
 }
 const canvasScenes = new WeakMap<HTMLCanvasElement, SceneCanvas>();
 const menus = new WeakMap<HTMLElement, SceneMenu>();
@@ -714,7 +714,7 @@ function textElement<K extends keyof HTMLElementTagNameMap>(tag: K, text: string
 function action(label: string, callback: (event: MouseEvent) => unknown): HTMLButtonElement { const node = textElement("button", label); node.type = "button"; node.onclick = callback; return node; }
 function storageResetAction(label: string, incompatible: boolean): HTMLButtonElement {
     const reset = action(label, async () => {
-        if (incompatible && !window.confirm("Clear Playbit’s saved account and app data from this browser? Unsynced edits will be permanently lost.")) return;
+        if (incompatible && !window.confirm("Clear Playbit’s saved account and app data from this browser? This permanently deletes any edits that haven’t synced.")) return;
         const retainInvitation = incompatible && invitation?.url;
         if (retainInvitation) history.replaceState(null, '', `/s${new URL(invitation.url).hash}`);
         reset.disabled = true;
@@ -735,9 +735,9 @@ function showStorageProblem(failure: unknown): boolean {
     if (code !== "incompatible-installation-format" && code !== "incompatible-storage-format" && code !== "corrupt_store") return false;
     document.body.classList.remove("invited");
     if (code === "incompatible-installation-format") {
-        status("This browser’s Playbit installation needs a different version");
+        status("This browser needs a different version of Playbit");
         error.textContent = "";
-        onboarding.replaceChildren(textElement("p", "Open the invitation in a new browser profile to keep this installation and its offline edits. To start over here, remove this site’s data in your browser settings. This erases the saved sign-in, installation identity and unsynced edits."));
+        onboarding.replaceChildren(textElement("p", "To keep this installation and its offline edits, open the invitation in another browser profile. To start over here, remove Playbit’s site data in your browser settings. This deletes your saved sign-in, installation identity, and unsynced edits."));
         return true;
     }
     if (code === "incompatible-storage-format") {
@@ -745,7 +745,7 @@ function showStorageProblem(failure: unknown): boolean {
         error.textContent = "";
         onboarding.replaceChildren(
             textElement("p", "To keep this data, open the invitation in another browser profile. To sign in again here, clear the saved account and app data. Any edits saved only in this browser will be lost."),
-            storageResetAction("Clear local account data and sign in", true),
+            storageResetAction("Clear Local Account Data and Sign In", true),
         );
         return true;
     }
@@ -757,9 +757,9 @@ function showStorageProblem(failure: unknown): boolean {
     status("");
     error.textContent = "";
     onboarding.replaceChildren(
-        textElement("h1", "Oh no…"),
-        textElement("p", "The local store has become corrupt. Some data may not have been backed up."),
-        storageResetAction("Reset & Sign in", false),
+        textElement("h1", "Playbit couldn’t open your local data"),
+        textElement("p", "Some data on this device is damaged and may not have been backed up."),
+        storageResetAction("Reset Local Data and Sign In", false),
     );
     return true;
 }
@@ -771,7 +771,7 @@ function showUpdate(state: RuntimeUpdateState | null): void {
     updateNotice.replaceChildren();
     if (!state) return;
     updateNotice.append(textElement("p", state.message));
-    if (state.kind === "failed") updateNotice.append(action("Retry update", () => {
+    if (state.kind === "failed") updateNotice.append(action("Retry Update", () => {
         showUpdate({ kind: "checking", build_id: state.build_id, message: "Checking for the app update…" });
         call("retry_update").catch(failure => { showUpdate(state); error.textContent = failure.message; });
     }));
@@ -784,7 +784,7 @@ async function showPersonal(session: string, container: HTMLElement = onboarding
     personalCatalog = (await personalVolumes(await recoveryClient.catalog())).filter(item => item.volume.id !== active);
     const selected = selections[session] ?? [];
     const form = document.createElement("form");
-    form.append(textElement("p", "Choose personal volumes for this session. Access is retained across app updates."));
+    form.append(textElement("p", "Choose the personal volumes this session can use. Your choices still apply after an app update."));
     const message = textElement("p", ""); message.setAttribute("aria-live", "polite"); message.hidden = true;
     let pending = false, canceled = false;
     const progress = (text: string) => { message.hidden = false; message.textContent = text; };
@@ -800,7 +800,7 @@ async function showPersonal(session: string, container: HTMLElement = onboarding
         label.append(access); form.append(label); controls.push({ volume: entry.volume.id, access });
     }
     if (!controls.length) form.append(textElement("p", "No personal volumes are available on this account. Recover your private credentials to use volumes from another device."));
-    const save = textElement("button", "Save access"), without = action("Continue without personal volumes", () => submit([]));
+    const save = textElement("button", "Save Access"), without = action("Continue Without Personal Volumes", () => submit([]));
     save.type = "submit";
     const leave = () => recoveryAction();
     const cancel = action("Cancel", async () => {
@@ -808,8 +808,8 @@ async function showPersonal(session: string, container: HTMLElement = onboarding
         cancel.disabled = true; progress("Canceling the connection…");
         try {
             const result = await call("cancel_personal");
-            if (result.canceled) { canceled = true; leave(); status("Connection canceled. Removed access stays removed"); }
-            else progress("Finishing saving access…");
+            if (result.canceled) { canceled = true; leave(); status("Connection canceled. Access you removed is still off."); }
+            else progress("Saving access changes…");
         } catch (failure) { error.textContent = (failure as Error).message; cancel.disabled = false; }
     });
     async function submit(grants: PersonalGrant[]) {
@@ -824,7 +824,7 @@ async function showPersonal(session: string, container: HTMLElement = onboarding
             if (result.scene) render(result);
             if (container === onboarding) recoveryAction();
         } catch (failure) {
-            if (!canceled) { error.textContent = (failure as Error).message; progress("The connection could not finish. Review access and try again"); }
+            if (!canceled) { error.textContent = (failure as Error).message; progress("Playbit couldn’t finish connecting. Review access and try again."); }
         } finally {
             if (personalProgress === progress) personalProgress = undefined;
             pending = false; save.disabled = without.disabled = cancel.disabled = false;
@@ -859,13 +859,13 @@ function replaceWorker(reason: string): void {
 }
 function cancelJoin(): void {
     paused = true; joining = false; attempt++; persistInvitation(false);
-    replaceWorker("Joining paused"); status("Joining paused. Your invitation is saved");
-    onboarding.replaceChildren(action("Resume joining", () => { paused = false; join(); }));
+    replaceWorker("Joining paused"); status("Joining paused. Your invitation is saved.");
+    onboarding.replaceChildren(action("Resume Joining", () => { paused = false; join(); }));
 }
 function showJoin(): void {
     error.textContent = "";
-    status(paused ? "Joining paused. Your invitation is saved" : "Ready to join. Only this app’s shared volumes will be connected");
-    onboarding.replaceChildren(action(paused ? "Resume joining" : "Join", () => { paused = false; join(); }));
+    status(paused ? "Joining paused. Your invitation is saved." : "Ready to join. This app will connect only to its shared volumes.");
+    onboarding.replaceChildren(action(paused ? "Resume Joining" : "Join", () => { paused = false; join(); }));
 }
 async function afterAuthentication(): Promise<boolean> {
     (document.querySelector('#sign-out') as HTMLButtonElement).hidden = false;
@@ -877,7 +877,7 @@ async function afterAuthentication(): Promise<boolean> {
         if (showStorageProblem(failure)) return false;
         status("Couldn’t check your agreement");
         error.textContent = (failure as Error).message;
-        onboarding.replaceChildren(action("Try again", useWeb));
+        onboarding.replaceChildren(action("Try Again", useWeb));
         return false;
     }
     error.textContent = "";
@@ -887,7 +887,7 @@ async function afterAuthentication(): Promise<boolean> {
         link.href = `/help/user-agreement/${AGREEMENT.revision}/`;
         link.target = "_blank";
         link.rel = "noopener";
-        const accept = action("Agree and continue", async () => {
+        const accept = action("Agree and Continue", async () => {
             accept.disabled = true;
             error.textContent = "";
             try {
@@ -899,7 +899,7 @@ async function afterAuthentication(): Promise<boolean> {
                 accept.disabled = false;
             }
         });
-        onboarding.replaceChildren(link, textElement("p", "Choose Agree and continue to accept this agreement."), accept);
+        onboarding.replaceChildren(link, textElement("p", "To accept the agreement, choose Agree and Continue."), accept);
         return false;
     }
     return afterAgreement();
@@ -930,26 +930,26 @@ async function showRecovery(known?: RecoveryStatus): Promise<void> {
         const secret = await recoveryClient.prepare(), field = document.createElement("textarea");
         field.readOnly = true; field.rows = 3; field.value = secret; field.setAttribute("aria-label", "Account key");
         field.style.cssText = "font:inherit;width:100%;box-sizing:border-box;padding:12px";
-        const copy = action("Copy account key", async () => {
+        const copy = action("Copy Account Key", async () => {
             try { await navigator.clipboard.writeText(secret); copy.textContent = "Copied"; }
-            catch { error.textContent = "Select and copy the account key above"; }
+            catch { error.textContent = "Select and copy the account key above."; }
         });
         const label = document.createElement("label"), acknowledgment = document.createElement("input");
         acknowledgment.type = "checkbox"; acknowledgment.name = "recovery-saved";
         label.append(acknowledgment, textElement("span", "I’ve saved my account key"));
-        const save = action("Save and continue", async () => {
+        const save = action("Save and Continue", async () => {
             save.disabled = true;
             try { await recoveryClient.save(); void apClient.onboarding(5).catch(() => {}); canJoin = true; if (invitation) showJoin(); else await showRecoveredApps(); }
             catch (failure) { error.textContent = (failure as Error).message; save.disabled = !acknowledgment.checked; }
         });
         save.disabled = true; acknowledgment.onchange = () => { save.disabled = !acknowledgment.checked; };
-        onboarding.replaceChildren(textElement("p", "Keep this secret somewhere safe. Playbit never receives your account key. If you lose every copy of this key, signing in alone cannot recover your private data."), field, copy, label, save);
+        onboarding.replaceChildren(textElement("p", "Save your account key somewhere safe. Playbit never receives it. If you lose every copy, signing in alone won’t recover your private data."), field, copy, label, save);
         return;
     }
     if (recovery.kind === "ready") {
         await showRecoveredApps();
-        status(recovery.pending_save ? "Private credentials are available. Their backup needs to finish saving" : "Recovery is set up. Keep your account key somewhere safe.");
-        if (recovery.pending_save) onboarding.prepend(action("Retry backup", async () => {
+        status(recovery.pending_save ? "Your private credentials are available. Their backup hasn’t finished saving." : "Recovery is set up. Keep your account key somewhere safe.");
+        if (recovery.pending_save) onboarding.prepend(action("Retry Backup", async () => {
             try { await recoveryClient.backup(); await showRecovery(); } catch (failure) { error.textContent = (failure as Error).message; }
         }));
         return;
@@ -957,7 +957,7 @@ async function showRecovery(known?: RecoveryStatus): Promise<void> {
     status("Recover your private data");
     const form = document.createElement("form"), label = textElement("label", "Account key"), secret = document.createElement("input");
     secret.type = "text"; secret.autocomplete = "off"; secret.spellcheck = false; secret.name = "recovery-secret"; secret.required = true; secret.placeholder = "a…"; label.append(secret);
-    const submit = textElement("button", "Recover private data"); submit.type = "submit"; form.append(label, submit);
+    const submit = textElement("button", "Recover Private Data"); submit.type = "submit"; form.append(label, submit);
     form.onsubmit = async event => {
         event.preventDefault(); submit.disabled = true; error.textContent = "";
         try {
@@ -967,9 +967,9 @@ async function showRecovery(known?: RecoveryStatus): Promise<void> {
         }
         catch (failure) { error.textContent = (failure as Error).message; submit.disabled = false; }
     };
-    onboarding.replaceChildren(textElement("p", "You’re signed in. Your saved account key is also needed to unlock existing private data."), form);
-    if (invitation && !opened) onboarding.append(textElement("p", "This invitation can unlock its shared data. Your other private data will stay locked, and your existing backup will be preserved."), action("Join this invitation", () => { canJoin = true; showJoin(); }));
-    if (opened) onboarding.append(action("Return to app", () => { recoveryAction(); }));
+    onboarding.replaceChildren(textElement("p", "You’re signed in. Enter your saved account key to unlock your existing private data."), form);
+    if (invitation && !opened) onboarding.append(textElement("p", "This invitation can unlock its shared data. Your other private data will stay locked, and your existing backup will be preserved."), action("Join This Invitation", () => { canJoin = true; showJoin(); }));
+    if (opened) onboarding.append(action("Return to App", () => { recoveryAction(); }));
 }
 
 let recoveryRender = 0;
@@ -978,7 +978,7 @@ async function showRecoveredApps(): Promise<void> {
     if (!opened) {
         status("Your private credentials are available");
         if (recoveryListAccount !== enrollment.account) {
-            if (recoveryListAccount) replaceWorker("Recovery account changed");
+            if (recoveryListAccount) replaceWorker("The account you’re recovering has changed");
             recoveryListAccount = enrollment.account;
             await call("watch_recovery", { account: enrollment.account });
         }
@@ -990,8 +990,8 @@ async function showRecoveredApps(): Promise<void> {
     onboarding.replaceChildren(message, controls);
     await refreshRecoveredAppVisibility();
     if (!message.isConnected) return;
-    if (invitation && !opened) onboarding.append(action("Continue invitation", showJoin));
-    if (opened) onboarding.append(action("Return to app", () => { recoveryAction(); }));
+    if (invitation && !opened) onboarding.append(action("Continue Invitation", showJoin));
+    if (opened) onboarding.append(action("Return to App", () => { recoveryAction(); }));
 }
 async function refreshRecoveredAppVisibility(): Promise<void> {
     const controls = onboarding.querySelector("#recovered-app-list"), message = onboarding.querySelector("#recovered-app-message");
@@ -1001,10 +1001,10 @@ async function refreshRecoveredAppVisibility(): Promise<void> {
     const removed = await removedAppsIn(account, catalog.invitations.map(retained => retained.session.app));
     if (!controls.isConnected || generation !== recoveryRender || enrollment.account !== account) return;
     const visible = catalog.invitations.filter(({ session: { app } }) => !removed.has(`${app.publisher}/${app.app_id}`));
-    message.textContent = visible.length ? "Open a recovered app. Its shared data will be restored through Playbit."
+    message.textContent = visible.length ? "Open a recovered app to restore its shared data through Playbit."
         : "Your account key is ready. Open an invitation to join an app.";
     const buttons = Array.from(controls.querySelectorAll("button"));
-    const label = (retained: Invitation) => replicaCapability(retained).volume.name || "Open shared app";
+    const label = (retained: Invitation) => replicaCapability(retained).volume.name || "Open Shared App";
     if (buttons.length === visible.length && visible.every((entry, i) =>
         buttons[i].dataset.session === entry.session.id && buttons[i].textContent === label(entry))) return;
     controls.replaceChildren(...visible.map(retained => {
@@ -1039,7 +1039,7 @@ function showEmail(): void {
     accountKey.type = "password"; accountKey.autocomplete = "current-password"; accountKey.name = "account-key"; accountKey.spellcheck = false; accountKey.maxLength = 1024; keyLabel.append(accountKey);
     const submit = textElement("button", "Continue"); submit.type = "submit";
     const disclosure = textElement("p", "We use your email for sign-in and account notices. ");
-    const privacy = textElement("a", "Privacy policy");
+    const privacy = textElement("a", "Privacy Policy");
     privacy.href = "https://playbit.app/help/privacy"; privacy.target = "_blank"; privacy.rel = "noopener";
     disclosure.append(privacy);
     form.append(label, keyLabel, textElement("p", "Leave the account key blank to get a code by email."),
@@ -1061,7 +1061,7 @@ function showEmail(): void {
             // Closing the old AP port rejects pending requests during the reset
             // reload. Its successor still needs this one-use sign-in form.
             if (pageClosing) return;
-            sessionStorage.removeItem(SIGN_IN_HANDOFF); status("Sign-in could not start. Try again"); error.textContent = (failure as Error).message; submit.disabled = false;
+            sessionStorage.removeItem(SIGN_IN_HANDOFF); status("Playbit couldn’t start sign-in. Try again."); error.textContent = (failure as Error).message; submit.disabled = false;
         }
     };
     onboarding.replaceChildren(form); email.focus();
@@ -1069,18 +1069,18 @@ function showEmail(): void {
 function showCode(email: string): void {
     status(`Enter the six-digit code sent to ${email}`);
     const form = document.createElement("form"), label = textElement("label", "Sign-in code"), code = document.createElement("input");
-    code.type = "text"; code.autocomplete = "one-time-code"; code.name = "code"; code.required = true; code.inputMode = "numeric"; code.pattern = "[0-9]{6}"; code.placeholder = "6-digit code"; label.append(code);
-    const submit = textElement("button", "Sign in"); submit.type = "submit"; form.append(label, submit);
+    code.type = "text"; code.autocomplete = "one-time-code"; code.name = "code"; code.required = true; code.inputMode = "numeric"; code.pattern = "[0-9]{6}"; code.placeholder = "Six-digit code"; label.append(code);
+    const submit = textElement("button", "Sign In"); submit.type = "submit"; form.append(label, submit);
     form.onsubmit = async event => {
         event.preventDefault(); submit.disabled = resend.disabled = true; error.textContent = "";
         status("Signing in…");
         try { enrollment = await apClient.finishCode(code.value) as Enrollment; status("Signed in. Checking private access…"); await afterAuthentication(); }
-        catch (failure) { status("Sign-in needs attention. Try again"); error.textContent = (failure as Error).message; submit.disabled = resend.disabled = false; }
+        catch (failure) { status("Playbit couldn’t finish signing you in. Try again."); error.textContent = (failure as Error).message; submit.disabled = resend.disabled = false; }
     };
-    const resend = action("Send another code", async () => {
+    const resend = action("Send Another Code", async () => {
         submit.disabled = resend.disabled = true; error.textContent = ""; status("Sending code…");
         try { await apClient.requestCode({ email }); status(`A new code was sent to ${email}`); }
-        catch (failure) { status("Code could not be sent. Try again"); error.textContent = (failure as Error).message; }
+        catch (failure) { status("Playbit couldn’t send the code. Try again."); error.textContent = (failure as Error).message; }
         finally { submit.disabled = resend.disabled = false; }
     });
     onboarding.replaceChildren(form, resend); code.focus();
@@ -1104,7 +1104,7 @@ async function useWeb(): Promise<boolean | undefined> {
                     status("Your saved sign-in has expired");
                     error.textContent = "";
                     onboarding.replaceChildren(textElement("p", "A new sign-in clears this browser’s saved account data, including unsynced edits."),
-                        storageResetAction("Clear local account data and sign in", true));
+                        storageResetAction("Clear Local Account Data and Sign In", true));
                 } else {
                     showEmail();
                 }
@@ -1113,13 +1113,13 @@ async function useWeb(): Promise<boolean | undefined> {
         }
         status("Couldn’t connect to Playbit");
         error.textContent = (failure as Error).message;
-        onboarding.replaceChildren(action("Try again", useWeb));
+        onboarding.replaceChildren(action("Try Again", useWeb));
         return false;
     }
     if (enrollment) {
         try { return await afterAuthentication(); }
         catch (failure) {
-            if (!showStorageProblem(failure)) { error.textContent = (failure as Error).message; onboarding.replaceChildren(action("Try again", useWeb)); }
+            if (!showStorageProblem(failure)) { error.textContent = (failure as Error).message; onboarding.replaceChildren(action("Try Again", useWeb)); }
         }
     }
     return false;
@@ -1138,37 +1138,43 @@ function showJoinProblem(kind: string, message = ""): void {
     if (kind === "waiting_peer") {
         const needsPeer = invitation.invitation !== null
             && !replicaCapability(invitation.invitation).volume.share_key_with_service;
-        status(needsPeer ? "This session needs an online peer" : "Waiting for shared data to become available");
-        const explanation = needsPeer
-            ? "A volume’s key has not been shared with Playbit’s servers, so an authorized device must supply its data. Web peer catch-up is not available yet."
-            : "Ask the sender to bring an authorized device online and finish sharing this session.";
-        const handoff = !invitation.uri ? "" : needsPeer
-            ? " Open this session in installed Playbit while a participant’s device is online."
-            : " If its data is available only from a peer, open it in installed Playbit; Playbit cannot download peer-based data on the web.";
-        onboarding.replaceChildren(textElement("p", explanation + handoff + " Your invitation is saved."),
-            ...nativeInvitationActions(), action("Check again", join), action("Cancel for now", cancelJoin));
+        status(needsPeer ? "This session needs another device online" : "Waiting for shared data to become available");
+        let explanation: string;
+        if (needsPeer) {
+            explanation = invitation.uri
+                ? "The key for a shared volume hasn’t been shared with Playbit’s servers. Open this session in the Playbit app while an authorized participant’s device is online. The browser can’t get the data directly from that device. Your invitation is saved."
+                : "The key for a shared volume hasn’t been shared with Playbit’s servers. Only an authorized device can provide the data, and this browser can’t get it directly from that device. Your invitation is saved.";
+        } else {
+            explanation = invitation.uri
+                ? "Ask the sender to bring an authorized device online and finish sharing. If the data is available only from that device, open the session in the Playbit app. The browser can’t get the data directly from another device. Your invitation is saved."
+                : "Ask the sender to bring an authorized device online and finish sharing this session. Your invitation is saved.";
+        }
+        onboarding.replaceChildren(textElement("p", explanation),
+            ...nativeInvitationActions(), action("Check Again", join), action("Cancel for Now", cancelJoin));
     } else if (kind === "unsupported") {
         status("This app cannot run on the web");
-        const handoff = invitation.uri ? " You can also try installed Playbit; support depends on the app." : "";
-        onboarding.replaceChildren(textElement("p", "Ask the app’s author for a web-compatible version." + handoff + " Your invitation is saved."),
-            ...nativeInvitationActions("Try in Playbit"), action("Check for an updated app", join), action("Cancel for now", cancelJoin));
+        const explanation = invitation.uri
+            ? "Ask the author for a version that works in a browser. You can also try opening it in the Playbit app. Support depends on the app. Your invitation is saved."
+            : "Ask the app’s author for a web-compatible version. Your invitation is saved.";
+        onboarding.replaceChildren(textElement("p", explanation),
+            ...nativeInvitationActions("Try in Playbit"), action("Check for an Updated App", join), action("Cancel for Now", cancelJoin));
     } else if (kind === "denied") {
         status("Access to this session is unavailable");
-        const copy = action("Copy account ID", async () => {
+        const copy = action("Copy Account ID", async () => {
             try { await navigator.clipboard.writeText(enrollment.account); copy.textContent = "Account ID copied"; }
-            catch { error.textContent = `Give the sender this account ID: ${enrollment.account}`; }
+            catch { error.textContent = `Share this account ID with the sender: ${enrollment.account}`; }
         });
-        onboarding.replaceChildren(textElement("p", "Ask the sender to check access for your signed-in account and this app version. Share your account ID so they can identify it. Your invitation is saved."),
-            copy, action("Check access again", join), action("Cancel for now", cancelJoin));
+        onboarding.replaceChildren(textElement("p", "Give the sender your account ID and ask them to check your access to this version of the app. Your invitation is saved."),
+            copy, action("Check Access Again", join), action("Cancel for Now", cancelJoin));
     } else {
-        status("Could not join yet. Your invitation is saved");
-        onboarding.replaceChildren(action("Try again", join), action("Cancel", cancelJoin));
+        status("Playbit couldn’t join the session yet. Your invitation is saved.");
+        onboarding.replaceChildren(action("Try Again", join), action("Cancel", cancelJoin));
     }
 }
 async function join(): Promise<void> {
     if (joining || paused) return;
     if (!canJoin) { await afterAuthentication(); return; }
-    if (recoveryListAccount) replaceWorker("Opening invitation");
+    if (recoveryListAccount) replaceWorker("Opening invitation…");
     joining = true; persistInvitation(false); error.textContent = "";
     const current = ++attempt;
     status("Checking invitation…");
@@ -1207,7 +1213,7 @@ async function join(): Promise<void> {
                 if (state.kind === "denied" || state.kind === "waiting_peer") {
                     joining = false; showJoinProblem(state.kind, state.message as string | undefined); return;
                 }
-                if (!(state.kind in waiting)) throw new Error("Invalid invitation readiness state");
+                if (!(state.kind in waiting)) throw new Error("Playbit couldn’t tell whether the invitation is ready.");
                 status(waiting[state.kind as keyof typeof waiting]);
             }
         } finally {
@@ -1231,16 +1237,16 @@ async function join(): Promise<void> {
         opened = true; joining = false; persistInvitation();
         // An account notice may have arrived between the worker's opening snapshot and this receipt.
         void refreshAccountPending().catch(accountNoticeFailed);
-        recoveryAction(); render(result); status("Changes saved on this web browser · Connecting live updates…");
+        recoveryAction(); render(result); status("Changes saved in this browser · Connecting to live updates…");
         (document.querySelector("#identity") as HTMLElement).textContent = JSON.stringify(result.identity, null, 2);
         try { await recoveryClient.rememberInvitation(invitation.invitation!); }
-        catch (failure) { error.textContent = `The app opened, but its credential backup needs retrying: ${(failure as Error).message}`; }
+        catch (failure) { error.textContent = `The app is open, but its credential backup hasn’t finished. Try the backup again. ${(failure as Error).message}`; }
         void call("reconnect");
     } catch (failure) {
         if (current !== attempt) return;
         console.error("Could not join invitation", failure);
         joining = false;
-        replaceWorker("Invitation opening failed");
+        replaceWorker("Playbit couldn’t open the invitation");
         if (showStorageProblem(failure)) return;
         const kind = (failure as { code?: string }).code === "unsupported" || /^Unsupported guest view operation \d+$/.test((failure as Error).message) ? "unsupported"
             : /access denied|participant revoked|root version provisioning/i.test((failure as Error).message) ? "denied" : "failed";
@@ -1259,8 +1265,8 @@ function accountNoticeFailed(): void {
     if (!guestFailure && replicationState?.kind === 'live' && !recoveryVisible) status(liveReplicationMessage());
 }
 function liveReplicationMessage(): string {
-    return accountPending === true ? "App changes up to date · Personal access saved locally; account synchronization pending"
-        : accountPending === undefined ? "App changes up to date · Account synchronization status unavailable"
+    return accountPending === true ? "App changes up to date · Personal access saved locally and waiting to sync with your account"
+        : accountPending === undefined ? "App changes up to date · Account sync status unavailable"
         : "Up to date · Shared changes received and saved";
 }
 function showReplication(state: ReplicationState): void {
@@ -1272,9 +1278,9 @@ function showReplication(state: ReplicationState): void {
     if (state.kind === "live") {
         status(liveReplicationMessage()); error.textContent = "";
     } else {
-        status(state.kind === "catching_up" ? "Changes saved on this web browser · Synchronizing…"
-            : state.kind === "reconnecting" ? "Changes saved on this web browser · Reconnecting…"
-            : "Changes saved on this web browser · Synchronization needs attention");
+        status(state.kind === "catching_up" ? "Changes saved in this browser · Syncing…"
+            : state.kind === "reconnecting" ? "Changes saved in this browser · Reconnecting…"
+            : "Changes saved in this browser · Sync needs attention");
         error.textContent = state.kind === "catching_up" || state.kind === "reconnecting" ? "" : state.message ?? "";
     }
 }
@@ -1283,15 +1289,15 @@ document.addEventListener("visibilitychange", () => { updateFrames(); if ((opene
 window.addEventListener("pageshow", () => { if (opened || recoveryListAccount) void call("reconnect"); });
 window.addEventListener('pagehide', event => { if (!event.persisted) { pageClosing = true; updateFrames(); if (recoveryListAccount) worker.terminate(); accountSignal.close(); apClient?.close(); } });
 function showInvitationHeader(): void {
-    (document.querySelector("#invitation-title") as HTMLElement).textContent = "You're invited";
+    (document.querySelector("#invitation-title") as HTMLElement).textContent = "You’re invited";
     (document.querySelector("#invitation-detail") as HTMLElement).textContent = `Join ${(invitation.invitation && replicaCapability(invitation.invitation).volume.name) || "a shared app"}. Your personal data stays separate unless you choose to connect it.`;
     const installed = document.querySelector("#open-installed") as HTMLAnchorElement;
     installed.hidden = !invitation.uri;
     if (invitation.uri) installed.href = invitation.uri;
 }
 (document.querySelector('#sign-out') as HTMLButtonElement).onclick = async event => {
-    if (!window.confirm("Sign out and clear Playbit’s saved account and app data from this browser? Unsynced edits will be permanently lost.")) return;
-    (event.target as HTMLButtonElement).disabled = true; error.textContent = ''; status('Signing out and clearing web browser data…');
+    if (!window.confirm("Sign out and clear Playbit’s saved account and app data from this browser? This permanently deletes any edits that haven’t synced.")) return;
+    (event.target as HTMLButtonElement).disabled = true; error.textContent = ''; status('Signing out and clearing Playbit data from this browser…');
     sessionStorage.removeItem(SIGN_IN_HANDOFF);
     try { await beginWebReset(apClient, webTab); }
     catch (failure) { error.textContent = (failure as Error).message; (event.target as HTMLButtonElement).disabled = false; }
@@ -1306,8 +1312,8 @@ async function start(): Promise<RuntimeOpenResult | undefined> {
     if (reset.error) {
         sessionStorage.removeItem(SIGN_IN_HANDOFF);
         if (showStorageProblem(reset)) return;
-        error.textContent = reset.error; status('Web browser data could not be cleared');
-        onboarding.replaceChildren(action('Clear web browser data and try again', () => beginWebReset(apClient, webTab)));
+        error.textContent = reset.error; status('Playbit couldn’t clear its data from this browser');
+        onboarding.replaceChildren(action('Clear Playbit Data and Try Again', () => beginWebReset(apClient, webTab)));
         return;
     }
     const signIn = sessionStorage.getItem(SIGN_IN_AFTER_RESET);
@@ -1345,7 +1351,7 @@ async function start(): Promise<RuntimeOpenResult | undefined> {
     }));
     if (parameters.has("app")) {
         const result = await call("open", { app, profile });
-        render(result); status("Saved on this web browser · Local execution");
+        render(result); status("Saved in this browser · Running locally");
         showOfflineEdits(document.querySelector('#offline-edits') as HTMLElement, result.identity, [], call);
         (document.querySelector("#identity") as HTMLElement).textContent = JSON.stringify({ ...result.identity, ...result.timing, storageBytes: result.storageBytes }, null, 2);
         return result;
@@ -1356,11 +1362,11 @@ async function start(): Promise<RuntimeOpenResult | undefined> {
     const url = isSessionPath(location.pathname) && location.hash ? `${configuration(selectedChannel).website}/s${location.hash}` : saved?.url;
     if (!url) {
         status("Open an invitation to use an app with others");
-        const form = document.createElement("form"), field = document.createElement("input"), button = textElement("button", "Open invitation");
+        const form = document.createElement("form"), field = document.createElement("input"), button = textElement("button", "Open Invitation");
         field.type = "url"; field.placeholder = "Paste invitation link"; field.required = true; field.setAttribute("aria-label", "Invitation link");
         button.type = "submit"; form.append(field, button);
         form.onsubmit = async event => { event.preventDefault(); try { const parsed = await parseInvitation(field.value, selectedChannel); localStorage.setItem("playbit-invitation", JSON.stringify({ url: parsed.url })); location.reload(); } catch (failure) { error.textContent = (failure as Error).message; } };
-        onboarding.replaceChildren(form, action("Sign in to recover apps", useWeb)); return;
+        onboarding.replaceChildren(form, action("Sign in to Recover Apps", useWeb)); return;
     }
     invitation = await parseInvitation(url, selectedChannel);
     const remembered = saved?.url === invitation.url;
@@ -1369,7 +1375,7 @@ async function start(): Promise<RuntimeOpenResult | undefined> {
     }
     paused = Boolean(remembered && saved!.paused); persistInvitation(Boolean(remembered && saved!.joined));
     showInvitationHeader();
-    const browser = action("Join in web browser (experimental)", async () => {
+    const browser = action("Join in Browser (Experimental)", async () => {
         browser.disabled = true;
         document.body.classList.remove("invited");
         status("Connecting…");

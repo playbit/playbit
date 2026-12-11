@@ -10,7 +10,17 @@
 __attribute__((used, section("__TEXT,__pb_runtime")))
 static const char runtime_path[4096] = PLAYBIT_RUNTIME_PATH;
 
+#ifdef PLAYBIT_DISTRIBUTION
+#include <stdbool.h>
+bool playbit_check_install_location(void);
+#endif
+
 int main(void) {
+#ifdef PLAYBIT_DISTRIBUTION
+    if (!playbit_check_install_location()) {
+        return 1;
+    }
+#endif
     void *runtime = dlopen(runtime_path, RTLD_NOW | RTLD_LOCAL);
     if (!runtime) {
         fprintf(stderr, "Cannot load Playbit runtime: %s\n", dlerror());

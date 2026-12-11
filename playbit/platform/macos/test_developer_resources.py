@@ -63,38 +63,54 @@ class DeveloperResourcesTests(unittest.TestCase):
             docdb_manifest = tomllib.loads((docdb / "Cargo.toml").read_text())
             self.assertEqual(docdb_manifest["package"]["version"], version)
             self.assertTrue((docdb / docdb_manifest["lib"]["path"]).is_file())
-            template = resources / "project-template"
             target = next(line for line in (repo / ".cargo/config.toml").read_text().splitlines()
                           if line.startswith("MACOSX_DEPLOYMENT_TARGET = "))
-            self.assertIn("[env]\n" + target + "\n", (template / ".cargo/config.toml").read_text())
-            guest_src = repo / "guests/little-list/src"
-            sources = {path.relative_to(guest_src): path.read_bytes()
-                       for path in guest_src.rglob("*") if path.is_file()}
-            entry = sources.pop(Path("lib.rs")).decode().removeprefix(
-                '#[cfg(not(target_arch = "wasm32"))]\nextern crate playbit;\n\n')
-            sources[Path("app.rs")] = entry.encode()
-            self.assertEqual(
-                {path.relative_to(template / "src"): path.read_bytes()
-                 for path in (template / "src").rglob("*") if path.is_file()}, sources)
-            app = (template / "src/app.rs").read_text()
-            self.assertIn("pub fn playbit_app()", app)
-            files = [path for path in template.rglob("*") if path.is_file()]
-            self.assertEqual(sorted(str(path.relative_to(template)) for path in files), sorted([
-                ".cargo/config.toml", ".gitignore", "Cargo.toml", "icon.png",
-                "playbit-volumes.json", "playbit.toml"] + [f"src/{path}" for path in sources]))
-            self.assertEqual((template / "playbit-volumes.json").read_bytes(),
-                             (repo / "guests/little-list/playbit-volumes.json").read_bytes())
-            self.assertNotIn("root", tomllib.loads((template / "playbit.toml").read_text()))
-            self.assertLess(sum(path.stat().st_size for path in files), 512 * 1024)
-            self.assertEqual((template / "playbit.toml").read_bytes(), (repo / "guests/little-list/playbit.toml").read_bytes())
-            icon = tomllib.loads((template / "playbit.toml").read_text())["icon"]
-            self.assertEqual((template / icon).read_bytes(), (repo / "guests/little-list" / icon).read_bytes())
+            templates = []
+            for directory, guest_name in (("project-template", "little-list"),
+                                          ("project-template-canvas", "canvas-starter"),
+                                          ("project-template-multiplayer", "multiplayer-starter")):
+                with self.subTest(template=directory):
+                    template = resources / directory
+                    templates.append(template)
+                    guest = repo / "guests" / guest_name
+                    self.assertIn("[env]\n" + target + "\n", (template / ".cargo/config.toml").read_text())
+                    sources = {path.relative_to(guest / "src"): path.read_bytes()
+                               for path in (guest / "src").rglob("*") if path.is_file()}
+                    entry = sources.pop(Path("lib.rs")).decode().removeprefix(
+                        '#[cfg(not(target_arch = "wasm32"))]\nextern crate playbit;\n\n')
+                    sources[Path("app.rs")] = entry.encode()
+                    self.assertEqual(
+                        {path.relative_to(template / "src"): path.read_bytes()
+                         for path in (template / "src").rglob("*") if path.is_file()}, sources)
+                    app = (template / "src/app.rs").read_text()
+                    self.assertIn("pub fn playbit_app()", app)
+                    self.assertNotIn("extern crate playbit;", app)
+                    files = [path for path in template.rglob("*") if path.is_file()]
+                    self.assertEqual(sorted(str(path.relative_to(template)) for path in files), sorted([
+                        ".cargo/config.toml", ".gitignore", "Cargo.toml",
+                        "playbit-volumes.json", "playbit.toml"] + [f"src/{path}" for path in sources]))
+                    self.assertEqual((template / "playbit-volumes.json").read_bytes(),
+                                     (guest / "playbit-volumes.json").read_bytes())
+                    manifest = tomllib.loads((template / "playbit.toml").read_text())
+                    self.assertNotIn("root", manifest)
+                    # New Rust projects use the built-in app icon.
+                    guest_manifest = tomllib.loads((guest / "playbit.toml").read_text())
+                    guest_manifest.pop("icon", None)
+                    self.assertEqual(manifest, guest_manifest)
+                    self.assertLess(sum(path.stat().st_size for path in files), 512 * 1024)
+                    self.assertFalse((template / "build.rs").exists())
+                    cargo = tomllib.loads((template / "Cargo.toml").read_text())
+                    self.assertEqual(list(cargo["dependencies"]), ["playbit-api"])
+                    self.assertNotIn("build-dependencies", cargo)
+            # Only the list starter declares stored data; the canvas starters draw and message.
+            self.assertEqual(sorted(path.name for path in (templates[0] / "src").iterdir()),
+                             ["app.rs", "schema.pbdoc-schema", "schema.rs"])
+            # The room's channel publishes its session through the per-session Shared volume.
+            for template, role in zip(templates[1:], ("root", "session")):
+                self.assertEqual(list(json.loads((template / "playbit-volumes.json").read_text())), [role])
+            self.assertTrue((templates[2] / "src/room.rs").is_file())
             self.assertTrue((resources / "native-sdk/rust/main.rs").is_file())
             self.assertFalse((resources / "native-sdk/rust/build.rs").exists())
-            self.assertFalse((template / "build.rs").exists())
-            manifest = tomllib.loads((template / "Cargo.toml").read_text())
-            self.assertEqual(list(manifest["dependencies"]), ["playbit-api"])
-            self.assertNotIn("build-dependencies", manifest)
             ocaml = resources / "ocaml-template"
             for name in ("src/app.ml", "playbit.toml", "playbit-volumes.json"):
                 self.assertEqual((ocaml / name).read_bytes(),
@@ -102,7 +118,7 @@ class DeveloperResourcesTests(unittest.TestCase):
             self.assertEqual(sorted(str(path.relative_to(ocaml)) for path in ocaml.rglob("*") if path.is_file()),
                              [".gitignore", "icon.svg", "playbit-volumes.json", "playbit.toml", "src/app.ml"])
 
-            # Compile the default API and starter without any registry cache or network access.
+            # Compile the default API and every starter without any registry cache or network access.
             probe = resources / "api-probe"
             probe.mkdir()
             (probe / "Cargo.toml").write_text(
@@ -112,12 +128,13 @@ class DeveloperResourcesTests(unittest.TestCase):
             (probe / "probe.rs").write_text(
                 '#[unsafe(no_mangle)]\npub fn playbit_app() -> playbit_api::App {\n'
                 '    playbit_api::app(playbit_api::docdb::Doc::new(), |_, _, _| {}, true)\n}\n')
-            shutil.copytree(api, template / "target/playbit/sdk/playbit-api")
-            shutil.copyfile(resources / "native-sdk/rust/main.rs", template / "target/playbit/sdk/native-main.rs")
-            cargo = template / "Cargo.toml"
-            cargo.write_text(cargo.read_text()
-                             .replace("@PLAYBIT_API@", "target/playbit/sdk/playbit-api")
-                             .replace("@PLAYBIT_NATIVE_MAIN@", "target/playbit/sdk/native-main.rs"))
+            for template in templates:
+                shutil.copytree(api, template / "target/playbit/sdk/playbit-api")
+                shutil.copyfile(resources / "native-sdk/rust/main.rs", template / "target/playbit/sdk/native-main.rs")
+                cargo = template / "Cargo.toml"
+                cargo.write_text(cargo.read_text()
+                                 .replace("@PLAYBIT_API@", "target/playbit/sdk/playbit-api")
+                                 .replace("@PLAYBIT_NATIVE_MAIN@", "target/playbit/sdk/native-main.rs"))
             launcher = shutil.which("rustc")
             self.assertIsNotNone(launcher, "the staged SDK test requires Rust")
             launcher = os.path.abspath(launcher)
@@ -130,7 +147,7 @@ class DeveloperResourcesTests(unittest.TestCase):
                                CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0",
                                CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS="true",
                                CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS="true")
-            for project in (probe, template):
+            for project in (probe, *templates):
                 with self.subTest(project=project.name):
                     result = subprocess.run(
                         [str(sysroot / "bin/cargo"), "rustc", "--offline", "--release", "--lib",

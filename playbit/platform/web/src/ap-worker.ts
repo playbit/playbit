@@ -83,7 +83,7 @@ self.onconnect = ({ ports: [port] }) => {
         }
         const advisory = advisoryOperation(method, method === 'begin' || method === 'request' ? args?.operation : undefined);
         if (advisory && advisoryInFlight.has(advisory)) {
-            port.postMessage({ id, code: 'ap-capacity', error: 'An advisory AP request is already pending' }); return;
+            port.postMessage({ id, code: 'ap-capacity', error: 'An advisory sync service request is already pending' }); return;
         }
         if (!advisory && inFlight.size - advisoryInFlight.size >= 128 && method !== "channelConsumed") {
             port.postMessage({ id, error: 'Playbit is busy. Try again after the current operation finishes' }); return;
@@ -94,13 +94,13 @@ self.onconnect = ({ ports: [port] }) => {
         try {
             if (!['streamClose', 'channelConsumed', 'detach', 'status'].includes(method)) requireStorageFormat();
             let result;
-            if (data.account && connection.account && data.account !== connection.account) throw new Error("AP worker belongs to another account");
+            if (data.account && connection.account && data.account !== connection.account) throw new Error("Sync service worker belongs to another account");
             if (["watchAccount", "accountChanged", "ackAccountNotice"].includes(method)
                 && (!connection.account || args!.account !== connection.account)) throw new Error("Account notice belongs to another account");
             // The account-notice methods above and every stream*/checkpointReplica
             // method send object args with the field each guard reads.
             if ((method.startsWith("stream") || method === "checkpointReplica" || method === "channelRead"
-                || method === "channelDisplayName") && !handles.has(args!.handle!)) throw new Error("AP stream belongs to another tab");
+                || method === "channelDisplayName") && !handles.has(args!.handle!)) throw new Error("Sync service stream belongs to another tab");
             switch (method) {
                 case "describe": result = await connection.describe(); break;
                 case "onboarding": await connection.onboarding(args.stage); break;
@@ -159,11 +159,13 @@ self.onconnect = ({ ports: [port] }) => {
                 case "subscribe": result = await connection.subscribe(args.channel, receive); break;
                 case "publish": result = await connection.publish(args.channel, new Uint8Array(args.bytes)); break;
                 case "detach": detached = true; releaseChannels(); accountNotices.detach(port); for (const handle of handles) connection.streamClose(handle); connection.detach(receive); port.close(); return;
-                default: throw new Error("Unknown AP worker operation");
+                default: throw new Error("Unknown sync service worker operation");
             }
             if (!detached) {
                 if (method === 'streamRead' && result instanceof Uint8Array && result.buffer instanceof ArrayBuffer) {
                     port.postMessage({ id, result }, [result.buffer]);
+                } else if (result && typeof result === 'object' && 'bloblogBatch' in result && result.bloblogBatch instanceof Uint8Array) {
+                    port.postMessage({ id, result }, [result.bloblogBatch.buffer]);
                 } else port.postMessage({ id, result });
             }
         } catch (error) {

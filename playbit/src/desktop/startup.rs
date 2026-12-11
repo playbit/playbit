@@ -3,20 +3,37 @@ use super::*;
 use crate::engine::launch;
 
 pub(super) fn main_with_focus(focus_window: bool) {
+    let profile = std::env::var_os("PLAYBIT_PROFILE").map(std::path::PathBuf::from);
+    let offline = match crate::engine::offline_mode::for_profile(profile.as_deref()) {
+        Ok(offline) => offline,
+        Err(error) => {
+            super::update::launch_error(&error.to_string());
+            return;
+        }
+    };
     let args = match guest_app::main(focus_window) {
         Ok(None) => return,
         Ok(Some(args)) => args,
         Err(error) => {
-            super::update::launch_error(&format!("Cannot open this app.\n\n{error}"));
+            super::update::launch_error(&format!("Playbit couldn’t open this app.\n\n{error}"));
             return;
         }
     };
+    // Only Playbit itself signs in. App wrappers may inherit this environment.
+    let sign_in_automation =
+        match crate::ui::desktop::sign_in::automation::from_environment(offline) {
+            Ok(automation) => automation,
+            Err(error) => {
+                super::update::launch_error(&error);
+                return;
+            }
+        };
     if let Err(error) = crate::engine::profile::initialize_gui_with_arguments(&args) {
         super::update::launch_error(&error.to_string());
         return;
     }
     if let Err(error) = process_log::initialize(&crate::engine::profile_path()) {
-        super::update::launch_error(&format!("Cannot open Playbit GUI log: {error}"));
+        super::update::launch_error(&format!("Playbit couldn’t open its interface log: {error}"));
         return;
     }
     crate::platform::failure::startup(&crate::engine::profile_path());
@@ -36,18 +53,25 @@ pub(super) fn main_with_focus(focus_window: bool) {
             let url = if invitation.len() <= 64 * 1024 {
                 Ok(invitation)
             } else {
-                Err("Open request exceeds 64 KiB")
+                Err("The request to open this item exceeds 64 KiB.")
             };
             if send_url.try_send(url).is_err() {
                 // Keep the queue bounded and reserve one visible rejection.
                 let _ = url_overflow.try_recv();
-                let _ = send_url.try_send(Err("Too many open requests; reopen the intended item"));
+                let _ = send_url.try_send(Err("Too many items are opening. Open this item again."));
             }
         }
     });
     application.on_reopen(|cx| cx.dispatch_action(&menus::ShowSessions));
     application.run(move |cx: &mut App| {
-        finish_launch(worker, receive_urls, cx.should_open_initial_window(), focus_window, cx);
+        finish_launch(
+            worker,
+            receive_urls,
+            cx.should_open_initial_window(),
+            focus_window,
+            sign_in_automation,
+            cx,
+        );
     });
 }
 
@@ -60,12 +84,11 @@ fn finish_launch(
     receive_urls: async_channel::Receiver<Result<String, &'static str>>,
     open_initial: bool,
     focus_window: bool,
+    sign_in_automation: crate::ui::desktop::sign_in::automation::Automation,
     cx: &mut App,
 ) {
     let _launch = crate::trace::Span::new("ui.finish_launching");
     cx.background_executor().spawn(async { agent_skill::install() }).detach();
-    #[cfg(target_os = "macos")]
-    crate::ui::desktop::appearance::set_light_appearance();
     {
         let _font = crate::trace::Span::new("ui.register_control_font");
         cx.text_system()
@@ -84,6 +107,7 @@ fn finish_launch(
     })
     .detach();
     text_editor::install_keybindings(cx);
+    theme::install(cx);
     menus::install(cx);
     let window_timing = crate::trace::Span::new("ui.open_window");
     let host = if focus_window {
@@ -92,6 +116,7 @@ fn finish_launch(
         Shell::launch_with_focus(worker, receive_urls, open_initial, false, cx)
     };
     host.update(cx, |host, _| {
+        host.sign_in_automation = sign_in_automation;
         if focus_window {
             host.crash_report_profile = Some(profile_path());
         }
@@ -128,7 +153,7 @@ pub(super) fn start_local_engine(
     let _timing = crate::trace::Span::new("ui.start_local_engine");
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let engine = launch::executable_for(&executable).map_err(|e| e.to_string())?;
-    launch::retain(launch::start_for_desktop(profile, &engine, recovering), child)
+    launch::retain(launch::start_for_desktop(profile, &engine, recovering, true), child)
         .inspect(|_| {
             if let Err(error) = crate::trace::attach(profile) {
                 crate::platform::failure::log(profile, "trace attachment", &format!("{error:?}"));

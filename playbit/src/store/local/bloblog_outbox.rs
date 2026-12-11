@@ -16,14 +16,34 @@ pub(crate) struct Append {
 
 impl Append {
     fn encode_batch(&self, blobs: &[Vec<u8>]) -> Result<Vec<u8>> {
-        let entries = bloblog::append_entries(
-            self.access.account,
-            self.volume,
-            self.log,
-            self.append,
-            blobs,
-        )?;
-        bloblog::encode(&entries)
+        bloblog::validate_blobs(blobs)?;
+        let mut bytes = Vec::new();
+        let size = blobs
+            .iter()
+            .try_fold(4usize, |n, blob| {
+                n.checked_add(bloblog::ENTRY_HEADER_BYTES)?.checked_add(blob.len())
+            })
+            .ok_or(Error::LimitExceeded)?;
+        bytes.try_reserve_exact(size).map_err(|_| Error::LimitExceeded)?;
+        bytes.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+        let nonces =
+            bloblog::append_nonces(self.access.account, self.volume, self.log, self.append);
+        for (data, nonce) in blobs.iter().zip(nonces) {
+            let hash = bloblog::entry_hasher(self.log, 1, nonce).update(data).finalize();
+            let id = Id::from_bytes(hash.as_bytes()[..16].try_into().expect("ID width"));
+            bytes.extend_from_slice(
+                &bloblog::EntryHeader {
+                    log: self.log,
+                    id,
+                    clock: 1,
+                    nonce,
+                    length: data.len() as u32,
+                }
+                .encode(),
+            );
+            bytes.extend_from_slice(data);
+        }
+        Ok(bytes)
     }
 }
 
@@ -126,16 +146,11 @@ impl LocalStore {
             true,
             |log, _| {
                 let cursor = log.start_cursor();
-                if let Some(session) = intent.access.session_id()
-                    && let Some(grant) = self
-                        .personal_volume_selections(session)?
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|grant| grant.volume == intent.volume)
-                {
-                    intent.access.personal_incarnation = Some((intent.volume, grant.incarnation));
-                }
+                self.bind_bloblog_selection(&mut intent)?;
                 let _guard = self.lock_profile()?;
+                if bytes.len() > kvdb::VALUE_SIZE_MAX {
+                    profile_format::enable_app_scopes(self, profile::format::BLOBLOG_PARTS)?;
+                }
                 let mut tx = self.metadata.begin_write(now_unix_secs())?;
                 if let Some(previous) = tx.get(identity.as_bytes())? {
                     let (sequence, saved_hash, refusal) = receipt(previous.as_ref())?;
@@ -164,13 +179,28 @@ impl LocalStore {
                 value[8..].copy_from_slice(hash.as_bytes());
                 tx.put(identity.as_bytes(), &value)?;
                 tx.put(format!("bloblog-queue/{account}/{seq:020}").as_bytes(), &encode(&intent)?)?;
-                tx.put(format!("bloblog-payload/{account}/{seq:020}").as_bytes(), &bytes)?;
+                let key = format!("bloblog-payload/{account}/{seq:020}");
+                let root = bloblog::parts::prepare(&mut tx, &key, &bytes)?;
+                tx.put(key.as_bytes(), &root)?;
                 tx.put(control.as_bytes(), &count_bytes(seq, count + 1))?;
                 tx.commit()?;
                 self.changes.bloblog_queued();
                 Ok((cursor, seq))
             },
         )
+    }
+
+    fn bind_bloblog_selection(&self, intent: &mut Append) -> Result<()> {
+        if let Some(session) = intent.access.session_id()
+            && let Some(grant) = self
+                .personal_volume_selections(session)?
+                .unwrap_or_default()
+                .into_iter()
+                .find(|grant| grant.volume == intent.volume)
+        {
+            intent.access.personal_incarnation = Some((intent.volume, grant.incarnation));
+        }
+        Ok(())
     }
 
     pub(crate) fn bloblog_uploads(
@@ -197,11 +227,15 @@ impl LocalStore {
             if !eligible(sequence, intent.volume, intent.log) {
                 continue;
             }
-            let bytes = tx
-                .get(format!("bloblog-payload/{account}/{sequence:020}").as_bytes())?
-                .ok_or(Error::corrupt("missing append payload"))?
-                .as_ref()
-                .to_vec();
+            let key = format!("bloblog-payload/{account}/{sequence:020}");
+            let root = tx.get(key.as_bytes())?.ok_or(Error::corrupt("missing append payload"))?;
+            let bytes = bloblog::parts::read(&key, root.as_ref(), |part, output| {
+                output.extend_from_slice(
+                    tx.get(part.as_bytes())?.ok_or(Error::corrupt("missing append part"))?.as_ref(),
+                );
+                Ok(())
+            })?
+            .into_owned();
             let saved = tx
                 .get(identity(account, intent.volume, intent.log, intent.append).as_bytes())?
                 .ok_or(Error::corrupt("missing append identity"))?;
@@ -277,7 +311,10 @@ impl LocalStore {
             let (next, count) = counters(tx.get(control.as_bytes())?.as_ref().map(|v| v.as_ref()))?;
             if count == 0
                 || !tx.del(format!("bloblog-queue/{account}/{sequence:020}").as_bytes())?
-                || !tx.del(format!("bloblog-payload/{account}/{sequence:020}").as_bytes())?
+                || !bloblog::parts::remove(
+                    &mut tx,
+                    &format!("bloblog-payload/{account}/{sequence:020}"),
+                )?
             {
                 return Err(Error::corrupt("missing queued append"));
             }
@@ -290,7 +327,8 @@ impl LocalStore {
                 if tx.get(recovery.as_bytes())?.is_some() {
                     return Err(Error::corrupt("append conflict already archived"));
                 }
-                tx.put(recovery.as_bytes(), &upload.bytes)?;
+                let root = bloblog::parts::prepare(&mut tx, &recovery, &upload.bytes)?;
+                tx.put(recovery.as_bytes(), &root)?;
             }
             tx.put(control.as_bytes(), &count_bytes(next, count - 1))?;
         } else {

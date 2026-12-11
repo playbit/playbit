@@ -1,8 +1,10 @@
 //! The inspector follows the active column. Session activity uses only known account observations.
 use super::super::session_log_view::formatted_time;
-use super::{scrolling::vertical_viewport, *};
+use super::{scrolling::vertical_viewport, view::inspector_column, *};
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::typography::tabular_numerals;
 use crate::ui::desktop::zoom::length as ui;
+use playbit_api::ui::ThemeColor;
 
 #[derive(Clone, Default)]
 pub(super) struct Activity {
@@ -171,15 +173,11 @@ impl Shell {
         } else {
             body.child(self.session_participants(session, cx))
         };
-        div()
-            .flex_1()
-            .min_w(ui(260.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0xececec))
-            .child(heading)
-            .child(vertical_viewport(body, &mut self.applications.inspector_scrolling, cx))
+        inspector_column().child(heading).child(vertical_viewport(
+            body,
+            &mut self.applications.inspector_scrolling,
+            cx,
+        ))
     }
 
     fn session_participants(&mut self, session: &Session, cx: &mut Context<Self>) -> gpui::Div {
@@ -197,7 +195,7 @@ impl Shell {
         for person in people {
             let me = person.account == self.account.id;
             let name = if me && person.name != "You" {
-                format!("{} (You)", person.name)
+                format!("{} (you)", person.name)
             } else {
                 person.name.clone()
             };
@@ -235,7 +233,7 @@ impl Shell {
                     ))
                     .w(ui(119.))
                     .truncate()
-                    .text_color(rgba(0x000000b3)),
+                    .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000b3))),
                 );
             table = table.child(row);
         }
@@ -285,7 +283,7 @@ impl Shell {
                     .child(
                         self.application_text(
                             &format!("mount-permissions-{}", mount.id),
-                            if mount.write { "Read + Write" } else { "Read-only" },
+                            if mount.write { "Read and Write" } else { "Read Only" },
                             cx,
                         )
                         .w(ui(83.))
@@ -295,10 +293,10 @@ impl Shell {
         }
         if owner.instance.host_mounts.is_empty() {
             table = table.child(
-                self.application_text("application-no-mounts", "No local folders granted", cx)
+                self.application_text("application-no-mounts", "No local folders shared", cx)
                     .px(ui(12.))
                     .text_size(ui(11.))
-                    .text_color(rgba(0x00000080)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000080))),
             );
         }
         table
@@ -331,7 +329,7 @@ impl Shell {
                             .path("table-sort-ascending")
                             .size(ui(16.))
                             .flex_none()
-                            .text_color(rgba(0x000000b3)),
+                            .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000b3))),
                     );
             } else {
                 cell = cell
@@ -342,7 +340,7 @@ impl Shell {
                     } else {
                         83.
                     }))
-                    .text_color(rgba(0x000000b3));
+                    .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000b3)));
             }
             if i + 1 < columns.len() {
                 cell = cell.border_r_1().border_color(theme::column_divider_color());
@@ -364,7 +362,7 @@ fn table_row() -> gpui::Div {
         .gap(ui(8.))
         .text_size(ui(11.))
         .line_height(ui(16.))
-        .text_color(rgba(0x000000e6))
+        .text_color(theme_color_or(ThemeColor::Text, gpui::rgba(0x000000e6)))
 }
 
 pub(super) fn initial(name: &str, filled: bool) -> gpui::Div {
@@ -373,12 +371,15 @@ pub(super) fn initial(name: &str, filled: bool) -> gpui::Div {
         .flex_none()
         .rounded_full()
         .border_1()
-        .border_color(gpui::black())
+        .border_color(theme_color_or(ThemeColor::TextSecondary, gpui::black()))
         .flex()
         .justify_center()
         .items_center()
         .text_size(ui(10.))
         .line_height(ui(14.))
-        .when(filled, |v| v.bg(gpui::black()).text_color(gpui::white()))
+        .when(filled, |v| {
+            v.bg(theme_color_or(ThemeColor::PrimaryBackground, gpui::black()))
+                .text_color(theme_color_or(ThemeColor::PrimaryText, gpui::white()))
+        })
         .child(name.chars().next().unwrap_or('?').to_uppercase().to_string())
 }

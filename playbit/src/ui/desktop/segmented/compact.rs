@@ -28,6 +28,7 @@ impl Segmented {
             .expect("compact selection belongs to its choices");
         let focused = !self.disabled && self.show_focus && self.focus.is_focused(window);
         let weak = cx.weak_entity();
+        let custom = super::super::has_custom_management_theme();
         let root =
             div()
                 .id("compact-segmented-control")
@@ -47,9 +48,19 @@ impl Segmented {
                         .alpha(if target.is_some() { 0.7 } else { 0.3 }),
                 )
                 .when(self.pressed.is_some() && self.hovered == self.pressed, |button| {
-                    button.bg(rgba(0x00000014))
+                    button.bg(rgba(if custom {
+                        self.theme.color(ThemeColor::ControlPressed).0
+                    } else {
+                        0x00000014
+                    }))
                 })
-                .when(focused, |button| button.border(sp(2.)).border_color(rgba(0x000000ff)))
+                .when(focused, |button| {
+                    button.border(sp(2.)).border_color(rgba(if custom {
+                        self.theme.color(ThemeColor::FocusRing).0
+                    } else {
+                        0x000000ff
+                    }))
+                })
                 .track_focus(&self.focus)
                 .child(labels[index]);
         self.compact_input(root, cx).child(

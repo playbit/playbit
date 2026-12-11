@@ -14,9 +14,8 @@ impl Shell {
         let imported: Vec<_> = self
             .sessions
             .iter()
-            .zip(["micro-kart", "pinball", "banana-bingo", "corkboard", "social-importer"])
-            .map(|(row, id)| crate::store::ImportedApp {
-                app: AppIdentity { publisher: self.account.id, app_id: id.into() },
+            .map(|row| crate::store::ImportedApp {
+                app: row.app.clone(),
                 build_id: row.resolved_build_id.clone(),
                 name: row.app_name.clone().expect("fixture app name"),
             })
@@ -32,6 +31,7 @@ impl Shell {
                     .expect("fixture session reference");
                 let id = reference.internal_id().to_owned();
                 self.sessions.push(SessionRow {
+                    app: selected.app.clone(),
                     id: id.clone(),
                     reference: reference.code(),
                     resolved_build_id: selected.build_id.clone(),

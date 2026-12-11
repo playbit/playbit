@@ -4,11 +4,12 @@ use super::super::theme::{column_divider_color, section_title_color};
 use super::*;
 use crate::{
     runtime::MenuEntry,
-    ui::desktop::{UI_FONT_FAMILY, zoom},
+    ui::desktop::{UI_FONT_FAMILY, table, zoom},
 };
 use gpui::prelude::*;
 use gpui::{
-    Div, InteractiveElement, IntoElement, ParentElement, Render, Styled, canvas, div, rgba,
+    Div, Focusable, InteractiveElement, IntoElement, Modifiers, ParentElement, Render, Styled,
+    canvas, div, rgba,
 };
 use playbit_api::ui::{ButtonStyle, CheckState, ThemeColor as Role};
 // The editor reserves these IDs for its two lists and two status labels.
@@ -23,20 +24,23 @@ impl Render for Editor {
         div()
             .track_focus(&self.focus)
             .key_context("DocdbSchemaEditor")
-            .on_action(
-                cx.listener(|this, _: &New, window, cx| this.navigate(Navigation::New, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &Open, window, cx| {
-                this.navigate(Navigation::Open(None), window, cx)
-            }))
-            .on_action(
-                cx.listener(|this, _: &Save, window, cx| this.review_save(false, None, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &SaveAs, window, cx| {
-                    this.review_save(true, None, window, cx)
-                }),
-            )
+            .when(self.activity.is_none(), |editor| {
+                editor
+                    .on_action(cx.listener(|this, _: &New, window, cx| {
+                        this.navigate(Navigation::New, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &Open, window, cx| {
+                        this.navigate(Navigation::Open(None), window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &SaveAs, window, cx| {
+                        this.review_save(true, None, window, cx)
+                    }))
+            })
+            .when(self.action_available(Action::Save), |editor| {
+                editor.on_action(cx.listener(|this, _: &Save, window, cx| {
+                    this.activate(Action::Save, 0, window, cx)
+                }))
+            })
             .when(self.activity.is_none() && self.history.can_undo(), |editor| {
                 editor.on_action(
                     cx.listener(|this, _: &TextUndo, window, cx| this.replay(false, window, cx)),
@@ -47,12 +51,17 @@ impl Render for Editor {
                     cx.listener(|this, _: &TextRedo, window, cx| this.replay(true, window, cx)),
                 )
             })
-            .capture_key_down(cx.listener(Self::review_key_down))
+            .capture_key_down(cx.listener(Self::key_down))
             .size_full()
+            .flex()
+            .flex_col()
             .font_family(UI_FONT_FAMILY)
             .text_size(zoom::length(13.))
             .text_color(color(Role::Text))
             .bg(color(Role::ControlBackground))
+            .when(self.review.is_none() || cfg!(target_os = "macos"), |editor| {
+                editor.child(self.toolbar(window, cx))
+            })
             .child(if self.review.is_some() {
                 self.review_view(cx)
             } else {
@@ -62,7 +71,7 @@ impl Render for Editor {
 }
 
 impl Editor {
-    fn filename(&self) -> String {
+    pub(super) fn filename(&self) -> String {
         self.source
             .as_ref()
             .and_then(|source| source.path.file_name())
@@ -70,43 +79,32 @@ impl Editor {
             .unwrap_or_else(|| "Untitled Schema".into())
     }
 
-    fn editor_view(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let filename = self.filename();
-        let state = self.activity.unwrap_or(if self.history.is_dirty() {
-            "Unsaved changes"
-        } else if self.source.is_some() {
-            "Saved JSON"
-        } else {
-            "New JSON schema"
-        });
+    fn toolbar(&mut self, _window: &Window, cx: &mut Context<Self>) -> Div {
         let toolbar = row()
+            .flex_none()
             .px(zoom::length(20.))
             .py(zoom::length(12.))
             .bg(color(Role::WindowBackground))
             .border_b_1()
-            .border_color(column_divider_color())
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(filename))
-                    .child(
-                        super::super::host_text::element(
-                            state.into(),
-                            gpui::accesskit::NodeId(ACCESSIBILITY_BASE),
-                            false,
-                            true,
-                        )
-                        .text_size(zoom::length(11.))
-                        .text_color(section_title_color(true)),
-                    ),
+            .border_color(column_divider_color());
+        #[cfg(target_os = "macos")]
+        let toolbar = super::super::docdb_titlebar::integrate(toolbar, _window, 1.);
+        toolbar.when(self.review.is_none(), |toolbar| {
+            toolbar.child(
+                row()
+                    .ml_auto()
+                    .flex_none()
+                    .child(self.button(Action::New, "New", false, cx))
+                    .child(self.button(Action::Open, "Open…", false, cx))
+                    .child(self.button(Action::SaveAs, "Save As…", false, cx))
+                    .child(self.button(Action::Save, "Review and Save…", false, cx)),
             )
-            .child(self.button(Action::New, "New", false, cx))
-            .child(self.button(Action::Open, "Open…", false, cx))
-            .child(self.button(Action::SaveAs, "Save As…", false, cx))
-            .child(self.button(Action::Save, "Review and Save", false, cx));
+        })
+    }
+
+    fn editor_view(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let sidebar = div()
-            .w(zoom::length(210.))
+            .w(zoom::length(240.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -120,7 +118,7 @@ impl Editor {
                     .child(heading("Types").flex_1())
                     .child(self.button(Action::AddType, "Add Type", false, cx)),
             )
-            .child(self.list(List::Types, cx).mx(zoom::length(8.)).mb(zoom::length(8.)));
+            .child(self.list(List::Types, cx).my(zoom::length(8.)));
         let content = if self.selected_type.is_some() {
             self.details(window, cx)
         } else {
@@ -128,41 +126,15 @@ impl Editor {
                 div()
                     .text_center()
                     .child(heading("No types"))
-                    .child(caption("Add a type or open a docdb schema.")),
+                    .child(caption("Add a type or open a DocDB schema.")),
             )
         };
-        let line_height = zoom::length(18.);
-        let footer = div()
-            .flex_none()
-            .px(zoom::length(20.))
-            .py(zoom::length(9.))
-            .border_t_1()
-            .child(div().h(line_height).when_some(self.error.clone(), |line, error| {
-                let display = error.replace(['\r', '\n'], " ");
-                line.child(
-                    super::super::host_text::element_with_value(
-                        display.into(),
-                        error.into(),
-                        gpui::accesskit::NodeId(ACCESSIBILITY_BASE + 1),
-                        false,
-                        true,
-                    )
-                    .text_size(zoom::length(11.))
-                    .line_height(line_height)
-                    .truncate(),
-                )
-            }))
-            .when(self.error.is_some(), |footer| {
-                footer
-                    .border_color(column_divider_color())
-                    .bg(color(Role::DestructiveBackground).alpha(0.06))
-                    .text_color(color(Role::DestructivePressed))
-            });
+        let footer = self.status_footer();
         div()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .child(toolbar)
             .child(
                 div()
                     .flex()
@@ -174,21 +146,78 @@ impl Editor {
             .child(footer)
     }
 
+    fn status_footer(&self) -> Div {
+        let state = self.activity.unwrap_or(if self.dirty {
+            "Unsaved changes"
+        } else if self.source.is_some() {
+            "No changes from saved schema."
+        } else {
+            "New JSON schema"
+        });
+        let feedback =
+            self.error.as_deref().or_else(|| self.name_error.map(|(_, message)| message));
+        let error = feedback.is_some();
+        let message = feedback.unwrap_or(state);
+        let line_height = zoom::length(18.);
+        div()
+            .flex_none()
+            .px(zoom::length(20.))
+            .py(zoom::length(9.))
+            .border_t_1()
+            .border_color(column_divider_color())
+            .text_color(section_title_color(true))
+            .when(error, |footer| {
+                footer
+                    .bg(color(Role::DestructiveBackground).alpha(0.06))
+                    .text_color(super::super::theme::error_color(color(Role::DestructivePressed)))
+            })
+            .child(
+                super::super::host_text::element_with_value(
+                    message.replace(['\r', '\n'], " "),
+                    message.to_owned().into(),
+                    gpui::accesskit::NodeId(ACCESSIBILITY_BASE + u64::from(error)),
+                    false,
+                    true,
+                )
+                .h(line_height)
+                .line_height(line_height)
+                .text_size(zoom::length(11.))
+                .truncate(),
+            )
+    }
+
+    pub(super) fn present_review(
+        &mut self,
+        review: SaveReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.review = Some(review);
+        self.button(Action::Review(ReviewChoice::Cancel), "Cancel", false, cx).update(
+            cx,
+            |cancel, cx| {
+                cancel.focus(window);
+                cancel.show_keyboard_focus_if_focused(window, cx);
+            },
+        );
+        cx.notify();
+    }
+
     fn review_view(&mut self, cx: &mut Context<Self>) -> Div {
         let review = self.review.as_ref().expect("a review is visible");
         let count = review.changes.rows.len();
         let breaking = review.changes.breaking;
-        let show_draft_actions = count > 0 || review.after.is_some();
-        let show_save = show_draft_actions || review.save_as;
+        let leaving = review.after.is_some();
+        let show_save = count > 0 || leaving || review.save_as;
         let count_label = match count {
             0 => "No changes to review".into(),
             1 => "1 change".into(),
             _ => format!("{count} changes"),
         };
         let breaking_label = if breaking == 1 {
-            "1 breaks compatibility with existing data".to_owned()
+            "1 change is incompatible with existing data".to_owned()
         } else {
-            format!("{breaking} break compatibility with existing data")
+            format!("{breaking} changes are incompatible with existing data")
         };
         let title = super::super::host_text::element(
             "Review Schema Changes".into(),
@@ -201,7 +230,11 @@ impl Editor {
         let header = div()
             .flex_none()
             .child(title)
-            .child(div().text_color(section_title_color(true)).truncate().child(self.filename()))
+            .when(!cfg!(target_os = "macos"), |header| {
+                header.child(
+                    div().text_color(section_title_color(true)).truncate().child(self.filename()),
+                )
+            })
             .child(
                 row()
                     .mt(zoom::length(12.))
@@ -219,7 +252,9 @@ impl Editor {
                                 false,
                                 false,
                             )
-                            .text_color(color(Role::DestructivePressed)),
+                            .text_color(
+                                super::super::theme::error_color(color(Role::DestructivePressed)),
+                            ),
                         )
                     }),
             );
@@ -239,8 +274,8 @@ impl Editor {
                 "an empty schema".into()
             };
             format!(
-                "Replacing “{name}”. The listed changes are compared with {baseline}. \
-                 Compatibility with the destination file is unverified."
+                "Replacing “{name}”. These changes are relative to {baseline}. Playbit hasn’t \
+                 verified compatibility with the file you’re replacing."
             )
         });
         let save = if review.replacement.is_some() {
@@ -253,7 +288,8 @@ impl Editor {
         let dismiss = if show_save { "Cancel" } else { "Close" };
         let bindings = if review.regenerate_bindings { CheckState::On } else { CheckState::Off };
         div()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(zoom::length(12.))
@@ -271,7 +307,7 @@ impl Editor {
                     .rounded(zoom::length(6.))
                     .p(zoom::length(12.))
                     .bg(color(Role::DestructiveBackground).alpha(0.06))
-                    .text_color(color(Role::DestructivePressed)),
+                    .text_color(super::super::theme::error_color(color(Role::DestructivePressed))),
                 )
             })
             .child(div().flex_1().min_h_0().when(count > 0, |content| {
@@ -286,7 +322,7 @@ impl Editor {
             .child(
                 row()
                     .flex_none()
-                    .when(show_draft_actions, |footer| {
+                    .when(leaving, |footer| {
                         footer.child(self.button(
                             Action::Review(ReviewChoice::Discard),
                             "Discard Changes",
@@ -316,20 +352,36 @@ impl Editor {
             )
     }
 
-    fn review_key_down(
+    fn key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(review) = &self.review else { return };
-        match event.keystroke.key.as_str() {
-            "escape" => self.resolve_review(ReviewChoice::Cancel, window, cx),
-            "tab" if event.keystroke.modifiers.shift => window.focus_prev(),
-            "tab" => window.focus_next(),
-            "up" | "down" if !review.changes.rows.is_empty() => {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        match (key, &self.review) {
+            ("tab", _) if modifiers == Modifiers::none() || modifiers == Modifiers::shift() => {
+                if modifiers.shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                if self.review.is_none() && self.activity.is_none() {
+                    if self.fields_focus.is_focused(window) && self.selected_field.is_none() {
+                        self.select(List::Fields, 0, cx);
+                    }
+                    for input in [&self.type_name, &self.field_key].into_iter().flatten() {
+                        if input.read(cx).focus_handle(cx).is_focused(window) {
+                            input.update(cx, |input, cx| input.focus_from_tab(window, cx));
+                        }
+                    }
+                }
+            }
+            ("escape", Some(_)) => self.resolve_review(ReviewChoice::Cancel, window, cx),
+            ("up" | "down", Some(review)) if !review.changes.rows.is_empty() => {
                 let top = review.list.logical_scroll_top().item_ix;
-                let index = if event.keystroke.key == "up" {
+                let index = if key == "up" {
                     top.saturating_sub(1)
                 } else {
                     (top + 1).min(review.changes.rows.len() - 1)
@@ -351,6 +403,15 @@ impl Editor {
             .and_then(|index| self.declaration()?.fields.get(index))
             .map(|field| field.kind);
         let selected = self.selected_field;
+        for list in [List::Types, List::Fields] {
+            if let Some(input) = self.input(list) {
+                let error = self
+                    .name_error
+                    .filter(|(invalid, _)| *invalid == list)
+                    .map(|(_, message)| message);
+                input.update(cx, |input, cx| input.set_validation_error(error, cx));
+            }
+        }
         let type_header = row()
             .items_end()
             .child(
@@ -375,30 +436,23 @@ impl Editor {
                 )
             })
             .child(self.button(Action::AddField, "Add Field", false, cx));
-        let columns = row()
-            .h(zoom::length(27.))
-            .px(zoom::length(12.))
-            .bg(color(Role::PanelBackground))
-            .border_b_1()
-            .border_color(column_divider_color())
-            .child(caption("Field key").flex_1())
-            .child(caption("Field type").w(zoom::length(166.)));
+        let columns = table::header(
+            [div().child("Field key"), div().child("Field type")],
+            table::Column::Name,
+            window,
+        );
         let fields_panel = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .border_1()
-            .border_color(if fields > 0 && self.fields_focus.is_focused(window) {
-                color(Role::FocusRing).alpha(0.5)
-            } else {
-                column_divider_color()
-            })
+            .border_color(column_divider_color())
             .rounded(zoom::length(6.))
             .overflow_hidden()
             .child(columns)
             .when(fields == 0, |panel| panel.child(caption("No fields yet").p(zoom::length(12.))))
-            .when(fields > 0, |panel| panel.child(self.list(List::Fields, cx)));
+            .child(self.list(List::Fields, cx).my(zoom::length(8.)));
         div()
             .size_full()
             .flex()
@@ -443,13 +497,35 @@ impl Editor {
             ),
         };
         let weak = cx.weak_entity();
+        let visible = Rc::new(std::cell::Cell::new(Vec::new()));
+        let rendered = visible.clone();
         div()
+            .relative()
             .id(match list {
                 List::Types => "schema-types",
                 List::Fields => "schema-fields",
             })
-            .track_focus(focus)
+            .when(count > 0, |list| list.track_focus(focus))
+            .when(list == List::Types && self.activity.is_none(), |row| {
+                row.key_context("SchemaTypeList")
+                    .when(self.type_move_destination(-1).is_some(), |row| {
+                        row.on_action(
+                            cx.listener(|editor, _: &MoveTypeUp, _, cx| editor.move_type(-1, cx)),
+                        )
+                    })
+                    .when(self.type_move_destination(1).is_some(), |row| {
+                        row.on_action(
+                            cx.listener(|editor, _: &MoveTypeDown, _, cx| editor.move_type(1, cx)),
+                        )
+                    })
+            })
+            .on_drag_move(cx.listener(move |editor, event, window, cx| {
+                editor.scroll_drag(list, event, window, cx);
+            }))
             .on_key_down(cx.listener(move |editor, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
                 let selected = match list {
                     List::Types => editor.selected_type,
                     List::Fields => editor.selected_field,
@@ -465,111 +541,154 @@ impl Editor {
                     editor.choose_row(list, index, window, cx);
                 }
             }))
-            .when(matches!(list, List::Types), |list| {
-                list.border_1()
-                    .border_color(gpui::transparent_black())
-                    .focus(|style| style.border_color(color(Role::FocusRing).alpha(0.5)))
-            })
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .child(
                 gpui::uniform_list("rows", count, move |range, window, cx| {
                     weak.read_with(cx, |editor, _| {
-                        range
-                            .filter_map(|index| {
-                                let (name, detail, selected) = match list {
-                                    List::Types => {
-                                        let item = editor.draft.schema.get(index)?;
-                                        (
-                                            item.name.as_str(),
-                                            label(MODES, item.mode),
-                                            editor.selected_type,
-                                        )
-                                    }
-                                    List::Fields => {
-                                        let field = editor.declaration()?.fields.get(index)?;
-                                        (
-                                            field.key.as_str(),
-                                            label(KINDS, field.kind),
-                                            editor.selected_field,
-                                        )
-                                    }
-                                };
-                                let selected = selected == Some(index);
-                                let focus = match list {
-                                    List::Types => &editor.types_focus,
-                                    List::Fields => &editor.fields_focus,
-                                };
-                                let accessibility = row_accessibility(
-                                    format!("{name}, {detail}"),
-                                    list,
-                                    index,
-                                    selected,
-                                    editor.activity.is_some(),
-                                    focus.clone(),
-                                    weak.clone(),
-                                );
-                                let owner = weak.clone();
-                                let selected_active = selected && window.is_window_active();
-                                let secondary = if selected_active {
-                                    color(Role::MenuSelectionText).alpha(0.85)
-                                } else {
-                                    section_title_color(true)
-                                };
-                                Some(
-                                    row()
-                                        .id(index)
-                                        .relative()
-                                        .w_full()
-                                        .h(zoom::length(30.))
-                                        .px(zoom::length(12.))
-                                        .rounded(zoom::length(4.))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .child(name.to_owned()),
-                                        )
-                                        .child(caption(detail).text_color(secondary).when(
-                                            matches!(list, List::Fields),
-                                            |text| {
-                                                text.w(zoom::length(166.))
-                                                    .font_family("JetBrains Mono NL")
-                                            },
-                                        ))
-                                        .child(accessibility)
-                                        .when(selected_active, |row| {
-                                            row.bg(color(Role::MenuSelection))
-                                                .text_color(color(Role::MenuSelectionText))
-                                        })
-                                        .when(selected && !selected_active, |row| {
-                                            row.bg(color(Role::ColumnSelectionInactive))
-                                        })
-                                        .when(!selected, |row| {
-                                            row.hover(|row| {
-                                                row.bg(color(Role::ColumnSelectionInactive)
-                                                    .alpha(0.06))
-                                            })
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            let _ = owner.update(cx, |editor, cx| {
-                                                editor.choose_row(list, index, window, cx)
-                                            });
-                                        }),
-                                )
-                            })
-                            .collect::<Vec<_>>()
+                        let (ids, rows) = range
+                            .filter_map(|index| editor.list_row(list, index, &weak, window))
+                            .unzip();
+                        rendered.set(ids);
+                        rows
                     })
                     .unwrap_or_default()
                 })
                 .track_scroll(scroll.clone())
                 .size_full(),
             )
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        use gpui::accesskit::{Node, NodeId, Rect, Role};
+                        let mut node = Node::new(Role::ListBox);
+                        node.set_label(match list {
+                            List::Types => "Types",
+                            List::Fields => "Fields",
+                        });
+                        node.set_children(visible.take());
+                        node.set_bounds(Rect::new(
+                            bounds.left().to_f64(),
+                            bounds.top().to_f64(),
+                            bounds.right().to_f64(),
+                            bounds.bottom().to_f64(),
+                        ));
+                        window.insert_accessibility_node(
+                            NodeId(ACCESSIBILITY_BASE + 2 + u64::from(list == List::Fields)),
+                            node,
+                            false,
+                            None,
+                        );
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
     }
 
-    fn choose_row(
+    fn list_row(
+        &self,
+        list: List,
+        index: usize,
+        owner: &gpui::WeakEntity<Self>,
+        window: &Window,
+    ) -> Option<(gpui::accesskit::NodeId, Div)> {
+        use crate::desktop::docdb_icons::Icon;
+        let (name, detail, icon, selected, focus, member) = match list {
+            List::Types => {
+                let item = self.draft.schema.get(index)?;
+                (
+                    item.name.as_str(),
+                    label(MODES, item.mode),
+                    Icon::for_mode(item.mode).0,
+                    self.selected_type,
+                    &self.types_focus,
+                    self.draft.member_id(index, None),
+                )
+            }
+            List::Fields => {
+                let field = self.declaration()?.fields.get(index)?;
+                (
+                    field.key.as_str(),
+                    label(KINDS, field.kind),
+                    Icon::for_field(field.kind).0,
+                    self.selected_field,
+                    &self.fields_focus,
+                    self.draft.member_id(self.selected_type?, Some(index)),
+                )
+            }
+        };
+        let id = gpui::accesskit::NodeId(ACCESSIBILITY_BASE + 4 + member as u64);
+        let selected = selected == Some(index);
+        let active = selected && focus.is_focused(window) && window.is_window_active();
+        let accessibility = row_accessibility(
+            id,
+            format!("{name}, {detail}"),
+            (list, index),
+            selected,
+            self.activity.is_some(),
+            focus.clone(),
+            owner.clone(),
+        );
+        let key = div()
+            .flex()
+            .items_center()
+            .gap(zoom::length(5.))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div()
+                    .w(zoom::length(30.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .child(icon.element(color(if active {
+                        Role::MenuSelectionText
+                    } else {
+                        Role::TextSecondary
+                    }))),
+            )
+            .child(div().min_w_0().flex_1().truncate().child(name.to_owned()));
+        let row = table::row_content(
+            table::Column::Name,
+            key,
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .when(matches!(list, List::Types), |cell| cell.text_right())
+                .child(detail),
+            window,
+        )
+        .child(accessibility)
+        .when(selected, |row| {
+            let (background, text) = if active {
+                (Role::MenuSelection, Role::MenuSelectionText)
+            } else {
+                (Role::ColumnSelectionInactive, Role::ColumnSelectionInactiveText)
+            };
+            row.bg(color(background)).text_color(color(text))
+        })
+        .when(!selected, |row| {
+            row.hover(|row| row.bg(color(Role::ColumnSelectionInactive).alpha(0.06)))
+        });
+        // The drop target paints a square insertion edge above the rounded selection.
+        let target = div().id(index).absolute().inset_0().when(
+            self.activity.is_none() && super::super::theme::has_custom_palette(),
+            |target| {
+                let foreground = color(if active { Role::MenuSelectionText } else { Role::Text });
+                let press_tint = foreground.alpha(if active { 0.12 } else { 0.16 });
+                target.rounded(zoom::length(4.)).active(move |target| target.bg(press_tint))
+            },
+        );
+        let row = row.child(self.row_interactions(target, list, index, name, owner));
+        Some((id, div().px(zoom::length(4.)).child(row)))
+    }
+
+    pub(super) fn choose_row(
         &mut self,
         list: List,
         index: usize,
@@ -601,7 +720,15 @@ impl Editor {
             Action::Review(ReviewChoice::Discard) => ButtonStyle::Destructive,
             _ => ButtonStyle::Default,
         };
-        self.control(action, label, controls::Kind::Button(style), disabled, cx)
+        let button = self.control(action, label, controls::Kind::Button(style), disabled, cx);
+        let glyph = match action {
+            Action::AddType | Action::AddField => "add",
+            Action::MoveUp => "move-up",
+            Action::MoveDown => "move-down",
+            _ => return button,
+        };
+        button.update(cx, |button, cx| button.set_navigation_accessory_icon(glyph, cx));
+        button
     }
 
     fn popup<T: Copy + Eq>(
@@ -661,7 +788,14 @@ impl Editor {
             });
         });
         let control = self.controls.entry(action).or_insert_with(|| {
-            cx.new(|cx| controls::Control::new(0, properties, activate.clone(), cx))
+            cx.new(|cx| {
+                let control = controls::Control::new(0, properties, activate.clone(), cx);
+                match action {
+                    Action::Mode => control.accessibility_label("Mode".into()),
+                    Action::FieldKind => control.accessibility_label("Field type".into()),
+                    _ => control,
+                }
+            })
         });
         control.update(cx, |control, cx| {
             control.set(properties, cx);
@@ -672,7 +806,11 @@ impl Editor {
 
     fn action_available(&self, action: Action) -> bool {
         match action {
+            Action::Review(ReviewChoice::Discard) => {
+                self.review.as_ref().is_some_and(|review| review.after.is_some())
+            }
             Action::ToggleBindings | Action::Review(_) => self.review.is_some(),
+            Action::Save => self.activity.is_none() && self.dirty,
             _ => self.activity.is_none(),
         }
     }
@@ -715,7 +853,7 @@ impl Editor {
 
 fn review_row(index: usize, change: &review::Change) -> Div {
     let id = REVIEW_ACCESSIBILITY_BASE + 4 + index as u64;
-    let description = change.description.clone().into();
+    let description = change.description.clone();
     let warning = if change.breaking { ", breaking change" } else { "" };
     let accessibility = format!("{}, {}{warning}", change.declaration, change.description);
     div()
@@ -748,7 +886,9 @@ fn review_row(index: usize, change: &review::Change) -> Div {
                     row.child(
                         div()
                             .flex_none()
-                            .text_color(color(Role::DestructivePressed))
+                            .text_color(super::super::theme::error_color(color(
+                                Role::DestructivePressed,
+                            )))
                             .child("Breaking"),
                     )
                 }),
@@ -756,19 +896,19 @@ fn review_row(index: usize, change: &review::Change) -> Div {
 }
 
 fn row_accessibility(
+    id: gpui::accesskit::NodeId,
     label: String,
-    list: List,
-    index: usize,
+    (list, index): (List, usize),
     selected: bool,
     disabled: bool,
     focus: FocusHandle,
     owner: gpui::WeakEntity<Editor>,
 ) -> impl IntoElement {
-    use gpui::accesskit::{Action, ActionRequest, Node, NodeId, Rect, Role};
+    use gpui::accesskit::{Action, ActionRequest, Node, Rect, Role};
 
     canvas(
         move |bounds, window, _| {
-            let mut node = Node::new(Role::Button);
+            let mut node = Node::new(Role::ListBoxOption);
             node.set_label(label);
             node.set_selected(selected);
             node.set_bounds(Rect::new(
@@ -783,9 +923,6 @@ fn row_accessibility(
                 node.add_action(Action::Click);
                 node.add_action(Action::Focus);
             }
-            let id = NodeId(
-                ACCESSIBILITY_BASE + 2 + index as u64 * 2 + u64::from(matches!(list, List::Fields)),
-            );
             window.insert_accessibility_node(
                 id,
                 node,
@@ -860,7 +997,20 @@ mod tests {
         handle
             .update(cx, |editor, _, cx| editor.rename(List::Fields, "", cx))
             .expect("reject an empty field key");
-        assert_eq!(bounds(cx, Some("Enter a valid Rust field key. Saving keeps “field”.")), normal);
+        assert_eq!(bounds(cx, Some("Enter a field key.")), normal);
+
+        handle
+            .update(cx, |editor, window, cx| {
+                let (_, input) = window
+                    .accessibility_nodes_for_test()
+                    .find(|(_, node)| node.label() == Some("Field key"))
+                    .expect("Field key input");
+                assert_eq!(input.invalid(), Some(gpui::accesskit::Invalid::True));
+                assert_eq!(input.description(), Some("Enter a field key."));
+                editor.normalize_name(List::Fields, cx);
+            })
+            .expect("inspect field validation");
+        assert_eq!(bounds(cx, None), normal);
 
         let long_error = format!("Could not save schema.\n{}", "File details. ".repeat(100));
         handle

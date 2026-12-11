@@ -131,7 +131,8 @@ impl Remote {
             return Err("Personal volume invitation was withdrawn".into());
         }
         let descriptor = store.volume(volume)?;
-        let connection = self.connection.as_ref().ok_or("AP disconnected")?.clone();
+        let connection =
+            self.connection.as_ref().ok_or("Disconnected from the sync service")?.clone();
         let access = Access::owner(store.account().id);
         let capture = |remote: &Self| -> Result<ReceivedVolume> {
             let received = remote.receive_volume(store, None, volume)?;

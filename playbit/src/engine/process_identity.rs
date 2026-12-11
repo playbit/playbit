@@ -30,7 +30,7 @@ fn stop_process(
             return Ok(());
         }
     }
-    Err("The old Playbit engine did not stop. Your local data is retained; retry after it exits."
+    Err("The previous Playbit engine is still running. Your local data is still available. Try again after it quits."
         .into())
 }
 
@@ -205,8 +205,8 @@ mod platform {
             {
                 return Ok(path);
             }
-            Err("The local endpoint is not a separate Playbit engine. \
-                It was left running; your data is unchanged."
+            Err("The local endpoint isn’t a separate Playbit engine. Playbit left it running. Your \
+                data hasn’t changed."
                 .into())
         }
         pub(super) fn stop_inner(mut self, timeout: Duration, replace_data: bool) -> Result<()> {
@@ -390,8 +390,8 @@ mod platform {
         }
         pub fn require_engine(&self) -> Result<()> {
             if self.pid <= 1 || self.pid == unsafe { libc::getpid() } {
-                return Err("The local endpoint is not a separate Playbit engine. \
-                    It was left running; your data is unchanged."
+                return Err("The local endpoint isn’t a separate Playbit engine. Playbit left it running. Your \
+                    data hasn’t changed."
                     .into());
             }
             let name = match fs::read_link(&self.executable) {
@@ -405,8 +405,8 @@ mod platform {
                 name.file_name().and_then(|name| name.to_str()),
                 Some("playbit-engine" | "playbit-engine (deleted)")
             ) {
-                return Err("The local endpoint is not a Playbit engine. It was left running; \
-                    your data is unchanged."
+                return Err("The local endpoint isn’t a Playbit engine. Playbit left it running. Your data \
+                    hasn’t changed."
                     .into());
             }
             Ok(())

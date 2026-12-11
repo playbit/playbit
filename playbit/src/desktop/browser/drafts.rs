@@ -83,7 +83,7 @@ impl Browser {
     ) -> Result<Id, String> {
         if !self.local_draft_ready(cx) {
             return Err(
-                "Local changes for this account are not ready. Your editor is unchanged.".into()
+                "Your local changes aren’t ready yet. Your edits are still in this window.".into(),
             );
         }
         let id = match existing {
@@ -124,7 +124,7 @@ impl Browser {
 
     pub(super) fn local_draft_error(&mut self, error: &str, cx: &mut Context<Self>) {
         self.error = format!(
-            "Couldn’t keep your local changes. Your edits are retained in this window. {error}"
+            "Playbit couldn’t save your changes. Your edits are still in this window. {error}"
         );
         self.alerted_error = self.error.clone();
         crate::ui::desktop::alert::show(

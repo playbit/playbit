@@ -36,7 +36,7 @@ export async function personalVolumes(catalog: RecoveryCatalog): Promise<Catalog
 }
 // `grants` is a candidate from a message; every field is checked here.
 export function validateSelection(grants: unknown, volumes: readonly PersonalVolumeEntry[]): PersonalGrant[] {
-    if (!Array.isArray(grants)) throw new Error("Select personal volumes explicitly");
+    if (!Array.isArray(grants)) throw new Error("Choose the personal volumes you want to use.");
     if (grants.length > MAX_PERSONAL_VOLUMES) throw new Error("Personal volume capacity exceeded");
     const eligible = new Set(volumes.map(item => item.volume.id)), selected = new Set<string>();
     for (const grant of grants) {
@@ -51,7 +51,7 @@ export function validateSelection(grants: unknown, volumes: readonly PersonalVol
 export async function personalSelections(account: string, session?: string, grants?: PersonalGrant[], expected?: PersonalSelection[]): Promise<PersonalSelections> {
     if (typeof account !== 'string' || !validId(account, 16)) throw Error('Invalid personal volume account');
     await requireAccountAuthority(account);
-    if (grants !== undefined && mutationPending) throw Error('A personal volume decision is already being saved');
+    if (grants !== undefined && mutationPending) throw Error('Playbit is already saving a personal volume access change.');
     if (grants !== undefined) mutationPending = true;
     let metadata: AccountMetadata<PersonalSelections> | undefined;
     try {
@@ -80,7 +80,7 @@ export async function personalSelections(account: string, session?: string, gran
         const opaque = key && Array.from(key, byte => byte.toString(16).padStart(2, '0')).join('');
         const snapshot = await readAccountMutation(metadata, account, opaque ?? undefined), value: PersonalSelections = snapshot.state ?? {};
         if (expected !== undefined && JSON.stringify(value[session] ?? []) !== JSON.stringify(expected)) {
-            throw Error('Personal volume access changed while connecting. Review its access again');
+            throw Error('Personal volume access changed while Playbit was connecting. Review access again.');
         }
         const selections: PersonalSelection[] = grants.map(grant => {
             const previous = (value[session] ?? []).find(item => item.volume === grant.volume && item.write === grant.write);

@@ -173,7 +173,7 @@ impl Piano {
         view.text(TextStyle::Title, "Audio Piano");
         view.text(
             TextStyle::Body,
-            "Click or drag across the keys. ← → select a note; Space plays it.",
+            "Click or drag across the keys to play. Use the Left and Right Arrow keys to select a note, then press the Space bar to play it.",
         );
         view.row_start();
         view.button(QUIETER, "−", ButtonStyle::Default, self.volume == 0);
@@ -191,7 +191,7 @@ impl Piano {
         };
         view.text(TextStyle::Muted, &status);
         if self.error.is_some() && self.pending.is_none() {
-            view.button(RETRY, "Retry audio", ButtonStyle::Default, false);
+            view.button(RETRY, "Retry Audio", ButtonStyle::Default, false);
         }
         let mut drawing = vec![CanvasItem::Rect(CanvasRect {
             x: 0,
@@ -237,7 +237,7 @@ impl Piano {
         view.canvas(CANVAS, self.keyboard.width, HEIGHT, frames, &drawing);
         view.text(
             TextStyle::Muted,
-            "↑ ↓ change volume. Notes ring for half a second; playing a ninth replaces the oldest.",
+            "Use the Up and Down Arrow keys to change the volume. Notes ring for half a second. Playing a ninth note replaces the oldest.",
         );
         view.column_end();
         view.submit(context)
@@ -302,7 +302,7 @@ fn turn(piano: &mut Piano, context: &mut Context<'_>, view: &mut ViewEncoder<'_>
         && piano.error.is_none()
         && let Err(error) = piano.prepare_note(context)
     {
-        piano.error = Some(format!("{error:?}. Retry audio to prepare the notes."));
+        piano.error = Some(format!("{error:?}. Choose Retry Audio to prepare the notes again."));
     }
     piano.render(context, view).expect("submit piano controls");
 }

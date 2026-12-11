@@ -1,0 +1,12 @@
+app_id = "multiplayer-starter"
+required_host_features = [
+    "display-names.v1", "identity.read", "presence.read", "session.channel",
+    "session.channel.begin", "session.channel.take", "session.read",
+    "ui.canvas.clear.v1", "ui.canvas.pixels.v1", "ui.canvas.window.v1", "ui.input.v1",
+    "ui.window.style.v1",
+]
+name = "Multiplayer Starter"
+build_cmd = "cargo build --target wasm32-unknown-unknown"
+
+[release]
+build_cmd = "cargo build --release --target wasm32-unknown-unknown"

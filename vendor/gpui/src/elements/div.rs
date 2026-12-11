@@ -1067,7 +1067,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Set the given styles to be applied when this element is active.
+    /// Set the styles applied while a left mouse press stays over this element.
     fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
     where
         Self: Sized,
@@ -1244,6 +1244,7 @@ impl Div {
 /// a child element of the `Div`. These IDs are used to query the layout engine for the computed
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
+    layout_id: LayoutId,
     child_layout_ids: SmallVec<[LayoutId; 2]>,
 }
 
@@ -1369,7 +1370,7 @@ impl Element for Div {
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (layout_id, DivFrameState { layout_id, child_layout_ids })
     }
 
     #[stacksafe]
@@ -1382,55 +1383,87 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Hitbox> {
-        let has_prepaint_listener = self.prepaint_listener.is_some();
-        let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
-            request_layout.child_layout_ids.len()
-        } else {
-            0
-        });
+        let scroll_handle = self.interactivity.tracked_scroll_handle.clone();
+        let collect_bounds = self.prepaint_listener.is_some() || scroll_handle.is_some();
+        let mut children_bounds = scroll_handle
+            .as_ref()
+            .map_or_else(Vec::new, |handle| mem::take(&mut handle.0.borrow_mut().child_bounds));
 
-        let mut child_min = point(Pixels::MAX, Pixels::MAX);
-        let mut child_max = Point::default();
         if let Some(handle) = self.interactivity.scroll_anchor.as_ref() {
             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
         }
-        let content_size = if request_layout.child_layout_ids.is_empty() {
-            if self.interactivity.base_style.scrollbar_width.is_some_and(|width| !width.is_zero()) {
-                Size::default()
+        let mut measure_children = |window: &mut Window| {
+            let mut child_min = point(Pixels::MAX, Pixels::MAX);
+            let mut child_max = if self.interactivity.permanent_scrollbar_axes.is_some() {
+                // A nested viewport can be entirely above or left of the window.
+                point(Pixels::MIN, Pixels::MIN)
             } else {
-                bounds.size
+                Point::default()
+            };
+            children_bounds.clear();
+            if collect_bounds {
+                children_bounds.reserve(request_layout.child_layout_ids.len());
             }
-        } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
-            let mut state = scroll_handle.0.borrow_mut();
-            state.child_bounds = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
                 child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
-                state.child_bounds.push(child_bounds);
-            }
-            (child_max - child_min).into()
-        } else {
-            for child_layout_id in &request_layout.child_layout_ids {
-                let child_bounds = window.layout_bounds(*child_layout_id);
-                child_min = child_min.min(&child_bounds.origin);
-                child_max = child_max.max(&child_bounds.bottom_right());
-
-                if has_prepaint_listener {
+                if collect_bounds {
                     children_bounds.push(child_bounds);
                 }
             }
-            (child_max - child_min).into()
+            if request_layout.child_layout_ids.is_empty() {
+                if self
+                    .interactivity
+                    .base_style
+                    .scrollbar_width
+                    .is_some_and(|width| !width.is_zero())
+                {
+                    Size::default()
+                } else {
+                    bounds.size
+                }
+            } else {
+                (child_max - child_min).into()
+            }
         };
-
-        if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
-            scroll_handle.scroll_to_active_item();
+        let mut content_size = measure_children(window);
+        if let Some(mut axes) = self.interactivity.permanent_scrollbar_axes {
+            let style = self.interactivity.compute_style(global_id, None, window, cx);
+            // A gutter can make the other axis overflow. Each axis is added at most once.
+            loop {
+                let viewport = style.scroll_viewport(bounds, window.rem_size(), Some(axes));
+                let maximum = max_scroll_offset(&style, content_size, viewport, window.rem_size());
+                let next =
+                    point(axes.x || maximum.width > px(0.), axes.y || maximum.height > px(0.));
+                if next == axes {
+                    break;
+                }
+                axes = next;
+                window.layout_scrollbar_gutters(
+                    request_layout.layout_id,
+                    bounds,
+                    axes,
+                    style.scrollbar_width,
+                    cx,
+                );
+                content_size = measure_children(window);
+            }
+            self.interactivity.permanent_scrollbar_axes = Some(axes);
+        }
+        if let Some(handle) = &scroll_handle {
+            handle.0.borrow_mut().child_bounds = if self.prepaint_listener.is_some() {
+                children_bounds.clone()
+            } else {
+                mem::take(&mut children_bounds)
+            };
+            handle.scroll_to_active_item();
         }
 
-        let scroll_handle = self.interactivity.tracked_scroll_handle.clone();
         let scroll_position = self.interactivity.scroll_offset.clone();
         let focus_handle = self.interactivity.tracked_focus_handle.clone();
         let horizontal_focus_reveal_scope = self.interactivity.horizontal_focus_reveal_scope;
+        let gutter_axes = self.interactivity.permanent_scrollbar_axes;
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -1463,7 +1496,7 @@ impl Element for Div {
                     request.bounds.size.width = bounds.size.width;
                 }
                 if let (Some(position), Some(request)) = (&scroll_position, requested.as_mut()) {
-                    let viewport = style.scroll_viewport(bounds, window.rem_size());
+                    let viewport = style.scroll_viewport(bounds, window.rem_size(), gutter_axes);
                     let next = autoscroll_offset(
                         &mut request.bounds,
                         viewport,
@@ -1576,6 +1609,7 @@ pub struct Interactivity {
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) horizontal_focus_reveal_scope: bool,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
+    pub(crate) permanent_scrollbar_axes: Option<Point<bool>>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) group: Option<SharedString>,
@@ -1695,7 +1729,7 @@ impl Interactivity {
 
                 let mut style =
                     self.compute_style_internal(None, element_state.as_mut(), window, cx);
-                if let Some((minimum_radius, clearance)) = self
+                if let Some(gutter) = self
                     .tracked_scroll_handle
                     .as_ref()
                     .and_then(|handle| handle.0.borrow().permanent_scrollbar_gutter)
@@ -1703,16 +1737,13 @@ impl Interactivity {
                     let width = if cx.should_auto_hide_scrollbars() {
                         Pixels::ZERO
                     } else {
-                        let rem = window.rem_size();
                         let scale = window.scale_factor();
-                        let snap = |v: Pixels| (v * scale).round() / scale;
-                        let radius = style.corner_radii.to_pixels(rem).max();
-                        let width = snap(minimum_radius.to_pixels(rem)).max(radius)
-                            + snap(clearance.to_pixels(rem));
-                        (width * scale).ceil() / scale
+                        (gutter.to_pixels(window.rem_size()) * scale).round() / scale
                     };
-                    style.scrollbar_width = width.into();
-                    self.base_style.scrollbar_width = Some(style.scrollbar_width);
+                    // Measure the full viewport first. Only overflowing axes get a gutter.
+                    self.permanent_scrollbar_axes = (!width.is_zero()).then(Point::default);
+                    self.base_style.scrollbar_width = Some(width.into());
+                    style.scrollbar_width = Pixels::ZERO.into();
                 }
                 let layout_id = f(style, window, cx);
                 (layout_id, element_state)
@@ -1793,7 +1824,11 @@ impl Interactivity {
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
                             // Wheel input still reaches the viewport over the reserved gutter.
-                            let viewport = style.scroll_viewport(bounds, window.rem_size());
+                            let viewport = style.scroll_viewport(
+                                bounds,
+                                window.rem_size(),
+                                self.permanent_scrollbar_axes,
+                            );
                             let gutter_mask = if viewport != bounds {
                                 style.overflow_mask(viewport, window.rem_size())
                             } else {
@@ -1818,6 +1853,7 @@ impl Interactivity {
             || self.scroll_offset.is_some()
             || self.tracked_focus_handle.is_some()
             || self.hover_style.is_some()
+            || self.active_style.is_some()
             || self.group_hover_style.is_some()
             || self.hover_listener.is_some()
             || !self.mouse_up_listeners.is_empty()
@@ -1848,7 +1884,7 @@ impl Interactivity {
             }
 
             let rem_size = window.rem_size();
-            let viewport = style.scroll_viewport(bounds, rem_size);
+            let viewport = style.scroll_viewport(bounds, rem_size, self.permanent_scrollbar_axes);
             let scroll_max = max_scroll_offset(style, self.content_size, viewport, rem_size);
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
@@ -1944,7 +1980,11 @@ impl Interactivity {
                             let rem_size = window.rem_size();
                             window.with_content_mask(
                                 style.overflow_mask(
-                                    style.scroll_viewport(bounds, rem_size),
+                                    style.scroll_viewport(
+                                        bounds,
+                                        rem_size,
+                                        self.permanent_scrollbar_axes,
+                                    ),
                                     rem_size,
                                 ),
                                 |window| {
@@ -2185,7 +2225,12 @@ impl Interactivity {
             })
         }
 
+        let pressed = self.active_style.is_some()
+            && element_state.as_ref().is_some_and(|state| {
+                state.pending_mouse_down.as_ref().is_some_and(|press| press.borrow().is_some())
+            });
         if self.hover_style.is_some()
+            || pressed
             || self.base_style.mouse_cursor.is_some()
             || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
         {
@@ -2240,7 +2285,8 @@ impl Interactivity {
         }
 
         if let Some(element_state) = element_state {
-            if !click_listeners.is_empty() || drag_listener.is_some() {
+            if !click_listeners.is_empty() || drag_listener.is_some() || self.active_style.is_some()
+            {
                 let pending_mouse_down =
                     element_state.pending_mouse_down.get_or_insert_with(Default::default).clone();
 
@@ -2329,25 +2375,18 @@ impl Interactivity {
                     let mut captured_mouse_down = None;
                     let hitbox = hitbox.clone();
                     move |event: &MouseUpEvent, phase, window, cx| match phase {
-                        // Clear the pending mouse down during the capture phase,
-                        // so that it happens even if another event handler stops
-                        // propagation.
+                        // macOS can report a right release if Control is pressed
+                        // during a left-button hold. Disarm without clicking.
                         DispatchPhase::Capture => {
-                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
-                                captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
-                            } else if pending_mouse_down.is_some() {
-                                // Clear the pending mouse down event (without firing click handlers)
-                                // if the hitbox is not being hovered.
-                                // This avoids dragging elements that changed their position
-                                // immediately after being clicked.
-                                // See https://github.com/zed-industries/zed/issues/24600 for more details
-                                pending_mouse_down.take();
+                            let press = pending_mouse_down.borrow_mut().take();
+                            let had_press = press.is_some();
+                            captured_mouse_down = press.filter(|_| {
+                                event.button == MouseButton::Left && hitbox.is_hovered(window)
+                            });
+                            if had_press {
                                 window.refresh();
                             }
                         }
-                        // Fire click handlers during the bubble phase.
                         DispatchPhase::Bubble => {
                             if let Some(mouse_down) = captured_mouse_down.take() {
                                 let mouse_click = ClickEvent::Mouse(MouseClickEvent {
@@ -2516,7 +2555,8 @@ impl Interactivity {
         if let Some(scroll_offset) = self.scroll_offset.clone() {
             let overflow = style.overflow;
             let rem_size = window.rem_size();
-            let viewport = style.scroll_viewport(hitbox.bounds, rem_size);
+            let viewport =
+                style.scroll_viewport(hitbox.bounds, rem_size, self.permanent_scrollbar_axes);
             let scroll_max = max_scroll_offset(style, self.content_size, viewport, rem_size);
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
@@ -2710,7 +2750,11 @@ impl Interactivity {
             }
 
             if let Some(active_style) = self.active_style.as_ref()
-                && clicked_state.element
+                && hitbox.is_some_and(|hitbox| hitbox.is_hovered(window))
+                && element_state
+                    .pending_mouse_down
+                    .as_ref()
+                    .is_some_and(|press| press.borrow().is_some())
             {
                 style.refine(active_style)
             }
@@ -3157,7 +3201,7 @@ impl ScrollAnchor {
     }
 }
 
-fn max_scroll_offset(
+pub(super) fn max_scroll_offset(
     style: &Style,
     content: Size<Pixels>,
     viewport: Bounds<Pixels>,
@@ -3183,7 +3227,7 @@ fn max_scroll_offset(
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     corner_radius: Pixels,
-    permanent_scrollbar_gutter: Option<(AbsoluteLength, AbsoluteLength)>,
+    permanent_scrollbar_gutter: Option<AbsoluteLength>,
     #[cfg(target_os = "macos")]
     elastic: Option<elastic::ElasticScroll>,
     offset: Rc<RefCell<Point<Pixels>>>,
@@ -3226,15 +3270,9 @@ impl ScrollHandle {
         Self(Rc::default())
     }
 
-    /// Reserve a trailing gutter on each scrollable axis when the platform uses permanent bars.
-    /// The width clears the larger of the viewport's corners and the supplied minimum radius.
-    pub fn reserve_permanent_scrollbar_gutter(
-        &self,
-        minimum_radius: impl Into<AbsoluteLength>,
-        clearance: impl Into<AbsoluteLength>,
-    ) {
-        self.0.borrow_mut().permanent_scrollbar_gutter =
-            Some((minimum_radius.into(), clearance.into()));
+    /// Reserve a gutter for each overflowing axis when the platform uses permanent bars.
+    pub fn reserve_permanent_scrollbar_gutter(&self, width: impl Into<AbsoluteLength>) {
+        self.0.borrow_mut().permanent_scrollbar_gutter = Some(width.into());
     }
 
     /// Get the current scroll offset.

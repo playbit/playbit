@@ -112,7 +112,7 @@ let render () =
        View.button view 3l ButtonStyle.default "Reset");
   if !error <> "" then (
     View.text view TextStyle.body !error;
-    View.button view 4l ButtonStyle.default "Reload scores");
+    View.button view 4l ButtonStyle.default "Reload Scores");
   View.column_end view;
   submit (View.finish view)
 

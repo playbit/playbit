@@ -51,7 +51,7 @@ impl Host for Controlled {
         let kind = call.operation.kind();
         assert_eq!(call.volume, [4; 16], "list operations use the session volume");
         records.calls.push(kind);
-        if let DataOperation::BloblogRead { cursor, .. } = &call.operation {
+        if let DataOperation::BloblogReadChunk { cursor, .. } = &call.operation {
             records.cursors.push(cursor.clone());
         }
         if records.deny_begin == Some(kind) {
@@ -152,6 +152,10 @@ impl Fixture {
         self.input(EventKind::DataChanged, 0, "");
     }
     fn ready(&mut self, token: u64, result: HostResult<DataResult>) {
+        let result = result.map(|result| match result {
+            DataResult::BloblogPage(page) => DataResult::BloblogFrame(page.guest_frame().unwrap()),
+            result => result,
+        });
         self.records.lock().unwrap().results.insert(token, result.map(Arc::new));
         self.guest.notify_data(self.guest.generation(), token).unwrap();
         self.pump();
@@ -198,7 +202,7 @@ fn page(title: Option<&str>, more: bool, seed: u8) -> DataResult {
         log,
         playbit::identifier::encode(&[0; 8]),
         u64::from(seed) + 1,
-        Id::from_bytes([0; 16])
+        entries.last().map_or(Id::from_bytes([0; 16]), |e| e.id)
     ))
     .unwrap();
     DataResult::BloblogPage(bloblog::Page { entries, cursor, more })

@@ -49,7 +49,7 @@ test("large drafts deliver and rejected over-limit edits preserve the draft and 
     for (let i = 0; i <= MAX_TEXT_EDITS; i++) {
         edits.beforeInput(field, { inputType: "insertText", cancelable: true, preventDefault() { assert.fail("rejected edits filled the log"); } });
         field.value += "x";
-        assert.throws(() => edits.input(field, false), /limit/);
+        assert.throws(() => edits.input(field, false), /256 KiB/);
         assert.equal(field.value, value);
     }
     assert.deepEqual(decodeTextInput(edits.payload(field.value)).edits, []);
@@ -62,7 +62,7 @@ test("large drafts deliver and rejected over-limit edits preserve the draft and 
     field.value = "draft"; field.selectionStart = 0; field.selectionEnd = 5;
     edits.compositionStart(field);
     field.value = "x".repeat(MAX_TEXT_BYTES + 1); edits.input(field, true);
-    assert.throws(() => edits.compositionEnd(field), /limit/);
+    assert.throws(() => edits.compositionEnd(field), /256 KiB/);
     assert.equal(field.value, "draft");
     assert.deepEqual(decodeTextInput(edits.payload(field.value)).edits, []);
 });

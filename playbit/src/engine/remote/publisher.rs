@@ -37,7 +37,7 @@ impl Remote {
             return Ok(package);
         }
         let certificate =
-            package.publisher_certificate().ok_or("package has no publisher signature")?;
+            package.publisher_certificate().ok_or("Package has no publisher signature")?;
         self.refresh_publisher_status(
             store,
             certificate.claims.publisher,
@@ -55,6 +55,13 @@ impl Remote {
     }
 
     pub fn issue_publisher_certificate(&mut self, store: &LocalStore) -> Result<()> {
+        if self.identity.auth_token.is_empty() && self.testing.is_none() {
+            return Err(format!(
+                "Package signing requires a signed-in Playbit profile. Sign in to {} and retry.",
+                store.profile_path().display()
+            )
+            .into());
+        }
         let (signer, proof) = store.publisher_signing_request()?;
         let request = ServiceRequest::IssuePublisherCertificate {
             operation_id: Id::generate()?.to_string(),
@@ -81,7 +88,7 @@ impl Remote {
         let status: Status = serde_json::from_value(self.service_data(store, &request)?)?;
         let binding = crate::network::ap::publisher::KeyStatus::from_bytes(&status.status)?;
         if binding.claims.publisher != publisher || binding.claims.signer != signer {
-            return Err("publisher status differs from requested signing key".into());
+            return Err("The publisher response doesn’t match the requested signing key.".into());
         }
         let issuer = issuer_key_from_certificate(&self.identity.ca_certificate)?;
         store.cache_publisher_status(issuer, &status.status, now()?)?;

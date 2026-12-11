@@ -101,7 +101,7 @@ impl Shell {
                 ipc::call_archive(&profile, &Request::InstanceList { session: target.clone() })?;
             let crate::engine::reply::ArchivedReply::InstanceOwners(owners) = response.archived()
             else {
-                return Err("The local instance list is unavailable".into());
+                return Err("The list of instances on this Mac is unavailable.".into());
             };
             if owners.len() > crate::engine::session_instance::MAX_STARTUP_PROGRESS
                 || owners.iter().any(|owner| {
@@ -116,7 +116,7 @@ impl Shell {
                         })
                 })
             {
-                return Err("The local instance list exceeds its display limits".into());
+                return Err("There are more local instances than Playbit can display.".into());
             }
             match response.into_owned()? {
                 Reply::InstanceOwners(mut owners) => {
@@ -131,7 +131,7 @@ impl Shell {
                         })
                     {
                         return Err(
-                            "The local instance list contains invalid owner bindings".into()
+                            "Playbit couldn’t verify which apps own the running instances on this Mac.".into()
                         );
                     }
                     for owner in &mut owners {
@@ -142,7 +142,7 @@ impl Shell {
                     }
                     Ok(owners)
                 }
-                _ => Err("The local instance list is unavailable".into()),
+                _ => Err("The list of instances on this Mac is unavailable.".into()),
             }
         });
         cx.spawn(async move |host, cx| {
@@ -198,7 +198,7 @@ fn read_slots(
             if slots.len() == expected.len() => {}
         _ => {
             return Err(
-                "The automatic volume slots are unavailable or exceed their role limit".into()
+                "Playbit can’t show the automatic volumes. Their assignments are unavailable or exceed the limit for a role.".into()
             );
         }
     }

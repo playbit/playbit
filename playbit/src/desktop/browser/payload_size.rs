@@ -53,7 +53,7 @@ impl Browser {
         if self.selected.is_some() {
             let Some(details) = &self.details else { return };
             if details.entry.deleted || !details.readable || !details.retained_readable {
-                self.payload_size.value = Some(Err("Read access is required.".into()));
+                self.payload_size.value = Some(Err("You need read access.".into()));
                 return;
             }
             if let EntryKind::Blob { len_bytes, .. } = details.entry.info.kind {

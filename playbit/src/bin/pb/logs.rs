@@ -1,7 +1,7 @@
 //! One bounded guest-log consumer per attached CLI; source builds remain responsive.
 use playbit::{
     engine::{Result, session_instance::LaunchOwner},
-    ui::app_control::{Exchange, Operation, Reply},
+    ui::app_control::{Exchange, ExitStatusWatch, Operation, Reply},
 };
 use std::{
     net::Shutdown,
@@ -21,10 +21,18 @@ struct Cancellation {
 }
 pub(super) struct Follow {
     cancellation: Arc<Cancellation>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<bool>>,
 }
 impl Follow {
     pub fn start(profile: &Path, owner: &LaunchOwner) -> Result<Self> {
+        Self::start_with(profile, owner, None)
+    }
+    /// With a printer, lines go to stdout in its one form, for pb logs --follow.
+    pub fn start_with(
+        profile: &Path,
+        owner: &LaunchOwner,
+        printer: Option<crate::control::LogPrinter>,
+    ) -> Result<Self> {
         let wait = Exchange::connect(profile, owner, Operation::Logs { after: None })?;
         let exit_watch = wait.exit_watch()?;
         let (cancel_exit_wait, exit_wait) = UnixStream::pair()?;
@@ -36,6 +44,7 @@ impl Follow {
         let control = cancellation.clone();
         let profile = profile.to_owned();
         let mut owner = owner.clone();
+        let subject = printer.as_ref().map_or_else(|| "App".into(), |printer| printer.subject());
         let worker = std::thread::Builder::new()
             .name("playbit-app-logs".into())
             .stack_size(512 * 1024)
@@ -50,16 +59,20 @@ impl Follow {
                             return Ok(());
                         }
                         if batch.reset {
-                            playbit::diagnostic!("App restarted; log stream reset.");
+                            playbit::diagnostic!("{subject} restarted; log stream reset.");
                         }
-                        if batch.dropped != 0 {
-                            playbit::diagnostic!(
-                                "App log buffer overwrote {} lines.",
-                                batch.dropped
-                            );
-                        }
-                        for line in &batch.lines {
-                            playbit::trace::diagnostic::stderr_record(&line.message);
+                        if let Some(printer) = &printer {
+                            printer.print(&batch)?;
+                        } else {
+                            if batch.dropped != 0 {
+                                playbit::diagnostic!(
+                                    "App log buffer overwrote {} lines.",
+                                    batch.dropped
+                                );
+                            }
+                            for line in &batch.lines {
+                                playbit::trace::diagnostic::stderr_record(&line.message);
+                            }
                         }
                         if control.stopped.load(Ordering::Acquire) {
                             return Ok(());
@@ -78,40 +91,62 @@ impl Follow {
                         *socket = Some(wait.cancellation_handle()?);
                     }
                 })();
-                if !control.stopped.load(Ordering::Acquire)
-                    && let Err(error) = result
-                {
-                    let status = if error.downcast_ref::<std::io::Error>().is_some() {
-                        exit_watch.wait(&exit_wait)
-                    } else {
-                        Ok(None)
-                    };
-                    if control.stopped.load(Ordering::Acquire) {
-                        return;
-                    }
-                    match status {
-                        Ok(Some(status)) => match status.code() {
-                            Some(code) => playbit::diagnostic!("App exited with status {code}"),
-                            None => playbit::diagnostic!("App exited: {status}"),
-                        },
-                        Ok(None) => playbit::diagnostic!("App log stream stopped: {error}"),
-                        Err(status_error) => playbit::diagnostic!(
-                            "App log stream stopped: {error}; could not read app exit status: \
-                             {status_error}"
-                        ),
-                    }
-                }
+                ended_with_app(&control, result, &exit_watch, &exit_wait, &subject)
             })?;
         Ok(Self { cancellation, worker: Some(worker) })
     }
 
-    #[cfg(feature = "desktop")]
-    pub fn wait(mut self) {
+    /// Waits for the stream to end. False when it stopped while its app was
+    /// still running.
+    pub fn wait_exit(mut self) -> bool {
         self.worker
             .take()
             .expect("log follower owns its worker")
             .join()
-            .expect("log worker must not panic");
+            .expect("log worker must not panic")
+    }
+}
+/// Whether the stream ended because the app exited or the follower was
+/// dropped. Any other end is reported on stderr.
+fn ended_with_app(
+    control: &Cancellation,
+    result: Result<()>,
+    exit_watch: &ExitStatusWatch,
+    exit_wait: &UnixStream,
+    subject: &str,
+) -> bool {
+    if control.stopped.load(Ordering::Acquire) {
+        return true;
+    }
+    let Err(error) = result else { return true };
+    // A closed connection can mean the app exited. Any other error cannot.
+    let status = if error.downcast_ref::<std::io::Error>().is_some() {
+        exit_watch.wait(exit_wait)
+    } else {
+        Ok(None)
+    };
+    if control.stopped.load(Ordering::Acquire) {
+        return true;
+    }
+    match status {
+        Ok(Some(status)) => {
+            match status.code() {
+                Some(code) => playbit::diagnostic!("{subject} exited with status {code}"),
+                None => playbit::diagnostic!("{subject} exited: {status}"),
+            }
+            true
+        }
+        Ok(None) => {
+            playbit::diagnostic!("{subject} log stream stopped: {error}");
+            false
+        }
+        Err(status_error) => {
+            playbit::diagnostic!(
+                "{subject} log stream stopped: {error}; could not read app exit status: \
+                 {status_error}"
+            );
+            false
+        }
     }
 }
 impl Drop for Follow {
@@ -228,12 +263,19 @@ mod tests {
             );
             waiting.send(()).unwrap();
             assert_eq!(next.read(&mut [0]).unwrap(), 0);
+            // A third consumer is refused while the app keeps running.
+            let (mut refused, _) = listener.accept().unwrap();
+            ipc::codec::read(&mut refused, app_control::REQUEST_LIMIT).unwrap();
+            let error = Reply::Error { error: "log waiters are busy".into() };
+            ipc::codec::write(&mut refused, &ipc::codec::encode(&error, 512).unwrap()).unwrap();
         });
         let consumer = Follow::start(directory.path(), &owner).unwrap();
         observed.recv_timeout(Duration::from_secs(5)).unwrap();
         let start = Instant::now();
         drop(consumer);
         assert!(start.elapsed() < Duration::from_secs(1));
+        // pb logs --follow fails on a stream that stopped before its app exited.
+        assert!(!Follow::start(directory.path(), &owner).unwrap().wait_exit());
         server.join().unwrap();
         stop.send(()).unwrap();
         drop(UnixStream::connect(directory.path().join("control/engine.sock")).unwrap());

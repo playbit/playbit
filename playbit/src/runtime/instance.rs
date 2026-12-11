@@ -218,9 +218,7 @@ impl State {
         mut context: GuestContext,
         mut host: Box<dyn Host>,
     ) -> Result<Self, RuntimeError> {
-        let supported = validate_context(&context, host.as_ref()).map_err(|error| {
-            RuntimeError::Instantiation(format!("invalid guest context: {error:?}"))
-        })?;
+        let supported = validate_context(&context, host.as_ref())?;
         let (view_bytes_limit, capability_names) =
             admit_host_parameters(host.as_ref(), &supported)?;
         apply_local_name(&context.identity, &mut context.participants);
@@ -421,19 +419,40 @@ fn validate_volume_role(volume: &AvailableVolume, roles: &mut u8) -> HostResult<
     Ok(())
 }
 
-pub(super) fn validate_context(
-    context: &GuestContext,
-    host: &dyn Host,
-) -> HostResult<BTreeSet<Opcode>> {
+/// Why a guest context was refused. A capability the host lacks is named: the
+/// person opening the app learns what this Playbit is missing, and its developer
+/// which `required_host_features` entry to look at.
+#[derive(Debug)]
+enum Refused {
+    Host(HostError),
+    Capability(String),
+}
+impl From<HostError> for Refused {
+    fn from(error: HostError) -> Self {
+        Self::Host(error)
+    }
+}
+impl From<Refused> for RuntimeError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Capability(name) => Self::UnsupportedHostFeature(name),
+            Refused::Host(error) => {
+                Self::Instantiation(format!("invalid guest context: {error:?}"))
+            }
+        }
+    }
+}
+
+fn validate_context(context: &GuestContext, host: &dyn Host) -> Result<BTreeSet<Opcode>, Refused> {
     validate_volumes(&context.volumes)?;
     if context.startup_arguments.len() > abi::MAX_STARTUP_ARGUMENTS
         || context.required_capabilities.len() > 256
     {
-        return Err(HostError::LimitExceeded);
+        return Err(HostError::LimitExceeded.into());
     }
     for (name, value) in &context.startup_arguments {
         if !abi::valid_startup_argument_name(name) || value.len() > abi::MAX_STRING_BYTES {
-            return Err(HostError::InvalidArgument);
+            return Err(HostError::InvalidArgument.into());
         }
     }
     if abi::startup_arguments_json_bytes(
@@ -441,7 +460,7 @@ pub(super) fn validate_context(
     )
     .is_none()
     {
-        return Err(HostError::LimitExceeded);
+        return Err(HostError::LimitExceeded.into());
     }
     validate_guest_name(&context.identity.display_name)?;
     validate_participants(&context.participants)?;
@@ -452,7 +471,7 @@ pub(super) fn validate_context(
     }
     for opcode in host.supported_operations() {
         if opcode.is_core() || !supported.insert(*opcode) {
-            return Err(HostError::InvalidArgument);
+            return Err(HostError::InvalidArgument.into());
         }
     }
     if host.supports_audio() {
@@ -466,13 +485,13 @@ pub(super) fn validate_context(
             features[..index].contains(name) || supported.iter().any(|op| op.capability() == *name)
         })
     {
-        return Err(HostError::InvalidArgument);
+        return Err(HostError::InvalidArgument.into());
     }
     for capability in &context.required_capabilities {
         if !supported.iter().any(|opcode| opcode.capability() == capability)
             && !features.contains(&capability.as_str())
         {
-            return Err(HostError::Unsupported);
+            return Err(Refused::Capability(capability.clone()));
         }
     }
     Ok(supported)

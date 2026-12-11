@@ -63,10 +63,10 @@ export class GuestData<T> {
             const authority = authorize(); if (authority) throw new AbiError(authority);
             return execute(() => { entry.persisted = true; submitted(); }, entry.appendWait?.signal);
         }).then(result => {
+            this.work.complete(slot, result.status);
             entry.status = result.status;
             entry.value = result.value; entry.done = true;
-            this.work.complete(slot, entry.status);
-        }, error => {
+        }).catch(error => {
             entry.status = error instanceof AbiError ? error.status : -5;
             entry.done = true;
             this.work.complete(slot, entry.status);
@@ -178,7 +178,7 @@ export class GuestData<T> {
     wait(): Promise<void> { return new Promise(resolve => this.changed.push(resolve)); }
     // Replacement requires the previous owner to drain before changing its epoch.
     reset(): void {
-        if (this.entries.size) throw new Error("The previous app still has accepted work");
+        if (this.entries.size) throw new Error("The previous app is still finishing work it already started.");
         this.work.reset(); this.disposed = false;
     }
     drainAppends(): void {

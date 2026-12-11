@@ -79,10 +79,13 @@ def build(app, output):
     entitlements = output / "entitlements.plist"
     entitlements.write_bytes(plistlib.dumps({"com.apple.security.app-sandbox": True}))
     identity = os.environ.get("PB_SIGN_IDENTITY", "-")
-    signing = ["codesign", "--force", "--sign", identity, "--entitlements", str(entitlements)]
-    if identity != "-":
-        signing += ["--timestamp", "--options", "runtime"]
-    subprocess.run([*signing, str(contents.parent)], check=True)
+    signing = ["--entitlements", str(entitlements), str(contents.parent)]
+    if identity == "-":
+        subprocess.run(["codesign", "--force", "--sign", identity, *signing], check=True)
+    else:
+        from codesign_timestamp import sign
+
+        sign(identity, "--options", "runtime", *signing)
 
 
 if __name__ == "__main__":

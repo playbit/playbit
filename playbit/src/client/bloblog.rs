@@ -119,9 +119,9 @@ pub async fn put(
     }
 }
 
-/// Read up to 128 entries / 64 KiB. Follow `more` with the returned cursor to
-/// drain cached entries. None begins at the start. An empty local tail fetches a
-/// bounded remote page; offline tails fail. `more=false` describes local coverage.
+/// Read one page of up to 128 entries. Follow `more` with the returned cursor
+/// to drain cached entries. None begins at the start. An online read at the
+/// local tail fetches a remote page. An offline read at the tail fails.
 pub async fn get(volume: impl Into<Id>, log: EntryId, cursor: Option<Cursor>) -> Result<Page> {
     match call(volume.into(), DataOperation::BloblogRead { log: *log.as_bytes(), cursor }).await? {
         DataResult::BloblogPage(page) => Ok(page),

@@ -371,6 +371,7 @@ mod tests {
         let status = |n| {
             (0..n)
                 .map(|i| super::super::SessionRow {
+                    app: super::super::test_support::app_identity(),
                     reference: String::new(),
                     id: crate::identifier::encode(&{
                         let mut bytes = [0; 32];
@@ -413,6 +414,7 @@ mod tests {
         let status = |version: &str| {
             (0..128)
                 .map(|i| super::super::SessionRow {
+                    app: super::super::test_support::app_identity(),
                     reference: String::new(),
                     id: crate::identifier::encode(&{
                         let mut bytes = [0; 32];

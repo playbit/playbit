@@ -68,7 +68,7 @@ fn seal_with_nonce(
 pub fn open(account: Id, revision: u64, secret: &[u8; 32], envelope: &[u8]) -> Result<Vec<u8>> {
     validate_envelope(envelope)?;
     if revision == 0 {
-        return Err(Error::InvalidInput("invalid credential backup revision"));
+        return Err(Error::InvalidInput("Invalid credential backup revision"));
     }
     let nonce: [u8; 12] =
         envelope[1..13].try_into().expect("checked fixed-width field has the destination width");

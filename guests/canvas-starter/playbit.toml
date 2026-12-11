@@ -1,0 +1,7 @@
+app_id = "canvas-starter"
+required_host_features = ["ui.canvas.pixels.v1", "ui.canvas.viewport.v1", "ui.input.v1"]
+name = "Canvas Starter"
+build_cmd = "cargo build --target wasm32-unknown-unknown"
+
+[release]
+build_cmd = "cargo build --release --target wasm32-unknown-unknown"

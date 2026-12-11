@@ -36,7 +36,7 @@ export function decodeTextInput(bytes: Uint8Array): { text: string; edits: TextE
         if (length > 0xffffffff) throw new Error("Invalid preceding text extent");
     }
     const last = edits.at(-1), boundary = (at: number): boolean => at === text.length || (text[at] & 0xc0) !== 0x80;
-    if (last && (!boundary(last.start) || !boundary(last.start + last.inserted_len))) throw new Error("Edit splits a character");
+    if (last && (!boundary(last.start) || !boundary(last.start + last.inserted_len))) throw new Error("The edit would split a character.");
     return { text: decoder.decode(text), edits };
 }
 
@@ -49,7 +49,7 @@ export class NativeTextEdits {
     private edits: TextEdit[] | null = [];
     beforeInput(field: NativeTextField, event: NativeBeforeInput): void {
         if (field.selectionStart === null || field.selectionEnd === null) { this.before = undefined; return; }
-        if ((this.edits?.length ?? 0) === MAX_TEXT_EDITS && event.cancelable) { event.preventDefault(); throw new Error("The app is busy. Retry your retained draft before editing further."); }
+        if ((this.edits?.length ?? 0) === MAX_TEXT_EDITS && event.cancelable) { event.preventDefault(); throw new Error("The app is busy. Try submitting your saved draft again before making more changes."); }
         this.before = { value: field.value, start: field.selectionStart, end: field.selectionEnd, type: event.inputType };
     }
     compositionStart(field: NativeTextField): void {
@@ -69,7 +69,7 @@ export class NativeTextEdits {
             if (before) {
                 field.value = before.value; field.selectionStart = before.start; field.selectionEnd = before.end;
             } else { this.edits = null; }
-            throw new Error("Text is limited to 256 KiB. Your draft is retained.");
+            throw new Error("Text can contain up to 256 KiB. Your draft is still here.");
         }
         if (this.edits === null) return;
         // History restoration, replacement/autofill without a native target range,

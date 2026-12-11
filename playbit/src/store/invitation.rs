@@ -139,10 +139,10 @@ pub fn parse_session_link(
                         "This invitation belongs to shared Testing. Open a separate Playbit instance in shared Testing to join it"
                     }
                     ReleaseChannel::Public if cfg!(target_os = "ios") => {
-                        "This invitation belongs to Public. Choose Public in the account or sign-in Environment menu, then reopen the invitation"
+                        "This invitation belongs to Public. Choose Public from the Environment menu in your account or on the sign-in screen, then reopen the invitation."
                     }
                     ReleaseChannel::Testing if cfg!(target_os = "ios") => {
-                        "This invitation belongs to Testing. Choose Testing in the account or sign-in Environment menu, then reopen the invitation"
+                        "This invitation belongs to Testing. Choose Testing from the Environment menu in your account or on the sign-in screen, then reopen the invitation."
                     }
                     ReleaseChannel::Public => {
                         "This invitation belongs to Public. Open the Public copy of Playbit to join it"

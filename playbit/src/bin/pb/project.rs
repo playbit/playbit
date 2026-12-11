@@ -15,6 +15,43 @@ const MAX_TEMPLATE_BYTES: usize = 512 * 1024;
 const MAX_TEMPLATE_ENTRIES: usize = 24;
 const MAX_TEMPLATE_DEPTH: usize = 4;
 
+/// The Rust starter to scaffold. OCaml has a single starter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Template {
+    #[default]
+    List,
+    Canvas,
+    Multiplayer,
+}
+
+impl Template {
+    pub(super) fn parse(text: &str) -> Result<Self> {
+        match text {
+            "list" => Ok(Self::List),
+            "canvas" => Ok(Self::Canvas),
+            "multiplayer" => Ok(Self::Multiplayer),
+            _ => {
+                Err(format!("unknown template {text:?}; expected list, canvas or multiplayer")
+                    .into())
+            }
+        }
+    }
+
+    fn is_list(&self) -> bool {
+        *self == Self::List
+    }
+
+    /// The installed resource directory, staged by developer-resources.py.
+    fn directory(self) -> &'static str {
+        match self {
+            Self::List => "project-template",
+            Self::Canvas => "project-template-canvas",
+            Self::Multiplayer => "project-template-multiplayer",
+        }
+    }
+}
+
 pub(super) fn resources(executable: &Path) -> Result<PathBuf> {
     let executable = executable.canonicalize()?;
     let directory = executable.parent().ok_or("missing installation directory")?;
@@ -26,9 +63,10 @@ pub(super) fn resources(executable: &Path) -> Result<PathBuf> {
 
 fn template(
     name: &str,
-    app_id: &str,
+    app_id: String,
     executable: &Path,
     language: playbit::package::Language,
+    starter: Template,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     if name.trim().is_empty() || name.len() > 256 {
         return Err("name must contain 1 to 256 bytes".into());
@@ -36,7 +74,7 @@ fn template(
     let resources = resources(executable)?;
     let ocaml = language == playbit::package::Language::Ocaml;
     let mut files =
-        read_template(&resources.join(if ocaml { "ocaml-template" } else { "project-template" }))?;
+        read_template(&resources.join(if ocaml { "ocaml-template" } else { starter.directory() }))?;
     if !ocaml {
         let cargo =
             files.get_mut(Path::new("Cargo.toml")).ok_or("template is missing Cargo.toml")?;
@@ -54,16 +92,11 @@ fn template(
     let mut manifest =
         Manifest::from_source(std::str::from_utf8(&files[Path::new("playbit.toml")])?)?;
     manifest.name = name.into();
-    if !playbit::package::valid_app_id(app_id) {
-        return Err(
-            "invalid app_id: provide --app-id with 1–64 lowercase ASCII letters/digits in \
-             nonempty components separated by dots or hyphens"
-                .into(),
-        );
-    }
-    manifest.app_id = app_id.into();
+    manifest.app_id = app_id;
     manifest.lang = Some(language);
-    manifest.icon.get_or_insert_with(|| "icon.svg".into());
+    if manifest.icon.is_none() && files.contains_key(Path::new("icon.svg")) {
+        manifest.icon = Some("icon.svg".into());
+    }
     if !ocaml {
         manifest.build_cmd = "cargo rustc --lib --crate-type cdylib".into();
         manifest.release = BuildCommand {
@@ -82,7 +115,11 @@ fn template(
             },
         });
     }
-    files.insert("playbit.toml".into(), toml::to_string_pretty(&manifest)?.into_bytes());
+    let mut manifest_source = toml::to_string_pretty(&manifest)?;
+    if !ocaml && manifest.icon.is_none() {
+        manifest_source.insert_str(0, "# icon = \"icon.png\"\n");
+    }
+    files.insert("playbit.toml".into(), manifest_source.into_bytes());
     let readme = project_readme(&resources.with_file_name("MacOS"));
     files.insert("README.md".into(), readme.into_bytes());
     if files.values().map(Vec::len).sum::<usize>() > MAX_TEMPLATE_BYTES {
@@ -215,7 +252,25 @@ pub(super) fn fixture() -> tempfile::TempDir {
 
 #[cfg(test)]
 pub(super) fn scaffold(directory: &Path, name: &str, executable: &Path) -> Result<()> {
-    let mut init = Initialization::begin(directory, Some(name), executable, directory)?;
+    scaffold_starter(directory, name, Template::List, executable)
+}
+
+#[cfg(test)]
+pub(super) fn scaffold_starter(
+    directory: &Path,
+    name: &str,
+    starter: Template,
+    executable: &Path,
+) -> Result<()> {
+    let mut init = Initialization::begin_with_language(
+        directory,
+        Some(name),
+        None,
+        None,
+        Some(starter),
+        executable,
+        directory,
+    )?;
     init.scaffold()?;
     prepare_sdk(directory, executable).map(|_| ())
 }
@@ -348,6 +403,12 @@ mod tests {
         for i in 0..MAX_TEMPLATE_ENTRIES {
             fs::remove_file(template.join(format!("extra-{i}"))).expect("remove fixture");
         }
+        let manifest = template.join("playbit.toml");
+        let original = fs::read_to_string(&manifest).expect("read fixture declaration");
+        fs::write(&manifest, format!("icon = \"missing.png\"\n{original}"))
+            .expect("declare missing icon");
+        let error = scaffold(source.path(), "Test", &executable).expect_err("reject missing icon");
+        assert!(error.to_string().contains("missing.png"));
         fs::remove_file(template.join("playbit.toml")).expect("remove declaration");
         assert!(scaffold(source.path(), "Test", &executable).is_err());
         assert_eq!(fs::read_dir(source.path()).expect("source").count(), 0);

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Playbit couldn’t check the user agreement with the sync service.{key_status} Retry to continue."
+    "Playbit couldn’t check the user agreement with the sync service.{key_status} Try again to continue."
 )]
 struct AgreementCheckFailed {
     key_status: &'static str,
@@ -91,7 +91,9 @@ impl NetworkHandles {
                 stream.finish()?;
                 let reply = stream.answer_with_body_limit(frame.body.len()).await?;
                 if reply != frame {
-                    return Err("invalid onboarding receipt acknowledgment".into());
+                    return Err(
+                        "Playbit couldn’t verify the confirmation for the setup receipt.".into()
+                    );
                 }
                 Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
             })
@@ -113,9 +115,12 @@ impl Remote {
     pub(super) fn confirm_sync_agreement(&mut self, store: &LocalStore) -> Result<()> {
         use crate::network::ap::registration::{TERMS_REVISION, TERMS_URL};
         if self.identity.account_id()? != *store.account().id.as_bytes() {
-            return Err("AP account differs from local account".into());
+            return Err(
+                "The account on the sync service doesn’t match the one on this device.".into()
+            );
         }
-        let transport = self.authenticated_transport().ok_or("AP disconnected")?;
+        let transport =
+            self.authenticated_transport().ok_or("Disconnected from the sync service")?;
         self.connection_status.set_agreement_failed(false);
         let confirmed = match self.exchange_agreement(store, &transport, store.agreement_pending()?)
         {

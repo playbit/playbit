@@ -528,24 +528,24 @@ fn published_prefixes_compile() {}
 
 #[cfg(target_pointer_width = "32")]
 const _: () = prefix::<abi::bloblog::Blob>(
-    16,
-    4,
+    32,
+    8,
     &[
-        ("size", "u32", 0, 4),
-        ("written", "u32", 4, 4),
-        ("data", "*const u8", 8, 4),
-        ("length", "u32", 12, 4),
+        ("size", "u64", 0, 8),
+        ("written", "u64", 8, 8),
+        ("data", "*const u8", 16, 4),
+        ("length", "u64", 24, 8),
     ],
 );
 #[cfg(target_pointer_width = "64")]
 const _: () = prefix::<abi::bloblog::Blob>(
-    24,
+    32,
     8,
     &[
-        ("size", "u32", 0, 4),
-        ("written", "u32", 4, 4),
-        ("data", "*const u8", 8, 8),
-        ("length", "u32", 16, 4),
+        ("size", "u64", 0, 8),
+        ("written", "u64", 8, 8),
+        ("data", "*const u8", 16, 8),
+        ("length", "u64", 24, 8),
     ],
 );
 

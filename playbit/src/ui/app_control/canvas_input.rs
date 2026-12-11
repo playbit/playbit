@@ -1,4 +1,5 @@
 //! Synthetic input for the selected guest window.
+#![allow(deprecated, reason = "The host keeps serving released canvas input.")]
 use super::{Operation, Result};
 use playbit_api::abi::{
     input::{self, Input, Key, Keyboard, Source},

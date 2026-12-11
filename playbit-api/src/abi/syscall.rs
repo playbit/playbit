@@ -152,10 +152,10 @@ pub enum Opcode {
     KvPutTake = 0x145,
     KvDeleteBegin = 0x146,
     KvDeleteTake = 0x147,
-    BloblogAppendBegin = 0x170,
-    BloblogAppendTake = 0x171,
-    BloblogReadBegin = 0x172,
-    BloblogReadTake = 0x173,
+    BloblogAppendBegin = 0x178,
+    BloblogAppendTake = 0x179,
+    BloblogReadBegin = 0x17a,
+    BloblogReadTake = 0x17b,
     FileOpenBegin = 0x150,
     FileOpenTake = 0x151,
     FileStatusBegin = 0x152,
@@ -227,10 +227,10 @@ pub const REGISTRY: &[(Opcode, &str)] = &[
     (Opcode::KvPutTake, "kv.put.take"),
     (Opcode::KvDeleteBegin, "kv.delete.begin"),
     (Opcode::KvDeleteTake, "kv.delete.take"),
-    (Opcode::BloblogAppendBegin, "bloblog.append.begin"),
-    (Opcode::BloblogAppendTake, "bloblog.append.take"),
-    (Opcode::BloblogReadBegin, "bloblog.read.begin"),
-    (Opcode::BloblogReadTake, "bloblog.read.take"),
+    (Opcode::BloblogAppendBegin, "bloblog.append.begin.v2"),
+    (Opcode::BloblogAppendTake, "bloblog.append.take.v2"),
+    (Opcode::BloblogReadBegin, "bloblog.read.begin.v2"),
+    (Opcode::BloblogReadTake, "bloblog.read.take.v2"),
     (Opcode::FileOpenBegin, "file.open.begin"),
     (Opcode::FileOpenTake, "file.open.take"),
     (Opcode::FileStatusBegin, "file.status.begin"),
@@ -290,10 +290,10 @@ impl Opcode {
             0x145 => Some(Self::KvPutTake),
             0x146 => Some(Self::KvDeleteBegin),
             0x147 => Some(Self::KvDeleteTake),
-            0x170 => Some(Self::BloblogAppendBegin),
-            0x171 => Some(Self::BloblogAppendTake),
-            0x172 => Some(Self::BloblogReadBegin),
-            0x173 => Some(Self::BloblogReadTake),
+            0x178 => Some(Self::BloblogAppendBegin),
+            0x179 => Some(Self::BloblogAppendTake),
+            0x17a => Some(Self::BloblogReadBegin),
+            0x17b => Some(Self::BloblogReadTake),
             0x150 => Some(Self::FileOpenBegin),
             0x151 => Some(Self::FileOpenTake),
             0x152 => Some(Self::FileStatusBegin),
@@ -440,9 +440,19 @@ pub enum EventKind {
     FileCopyReady = 8,
     FileSelectionReady = 9,
     Wake = 10,
-    /// Original named-canvas pointer input.
+    /// Deprecated canvas pointer input: the primary pointer only, in whole canvas units.
+    /// Hosts keep delivering it to apps that never ask for window input.
+    // The OCaml SDK repeats this note, so it names nothing that is spelled differently there.
+    #[deprecated(
+        note = "use window input: declare `ui.input.v1`, call `window_input` and read window pointer events"
+    )]
     Pointer = 11,
-    /// Original named-canvas keyboard input.
+    /// Deprecated canvas key input: left, right, up, down and space only, without modifiers.
+    /// Hosts keep delivering it to apps that never ask for window input.
+    // The OCaml SDK repeats this note, so it names nothing that is spelled differently there.
+    #[deprecated(
+        note = "use window input: declare `ui.input.v1`, call `window_input` and read window keyboard events"
+    )]
     Key = 12,
     Frame = 13,
     /// Native byte edits and the full committed UTF-8 value; marked text stays native.
@@ -465,8 +475,12 @@ pub enum EventKind {
     IdentityChanged = 0x8000_0015,
 }
 
+/// Deprecated payload of [`EventKind::Pointer`].
 /// Canvas pointer coordinates are local integer coordinates, including edges.
 /// Phase: move=0, down=1, up=2, cancel=3. Buttons: primary pressed=1, none=0.
+#[deprecated(
+    note = "use window input: declare `ui.input.v1`, call `ViewEncoder::window_input` and read `EventKind::WindowPointer`"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PointerInput {
     pub x: u32,
@@ -475,6 +489,7 @@ pub struct PointerInput {
     pub buttons: u32,
 }
 
+#[allow(deprecated, reason = "The SDK keeps decoding released canvas input.")]
 impl PointerInput {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader::new(bytes)?;
@@ -502,13 +517,18 @@ impl PointerInput {
     }
 }
 
+/// Deprecated payload of [`EventKind::Key`].
 /// Physical controls: left=1, right=2, up=3, down=4, space=5.
+#[deprecated(
+    note = "use window input: declare `ui.input.v1`, call `ViewEncoder::window_input` and read `EventKind::WindowKeyboard`"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KeyInput {
     pub key: u32,
     pub pressed: bool,
 }
 
+#[allow(deprecated, reason = "The SDK keeps decoding released canvas input.")]
 impl KeyInput {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader::new(bytes)?;
@@ -575,7 +595,10 @@ impl<'a> Reader<'a> {
         if bytes.len() > MAX_CALL_BYTES {
             return Err(Error::LimitExceeded);
         }
-        Ok(Self { bytes, length: bytes.len() })
+        Ok(Self::from_frame(bytes))
+    }
+    pub(super) fn from_frame(bytes: &'a [u8]) -> Self {
+        Self { bytes, length: bytes.len() }
     }
     pub fn position(&self) -> usize {
         assert!(self.bytes.len() <= self.length, "reader cursor must stay inside its request");
@@ -690,6 +713,10 @@ pub struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     pub fn new(bytes: &'a mut [u8]) -> Self {
+        let capacity = bytes.len().min(MAX_CALL_BYTES);
+        Self::from_frame(&mut bytes[..capacity])
+    }
+    pub(super) fn from_frame(bytes: &'a mut [u8]) -> Self {
         Self { bytes, length: 0 }
     }
     pub fn position(&self) -> usize {
@@ -697,12 +724,12 @@ impl<'a> Writer<'a> {
         self.length
     }
     pub fn capacity(&self) -> usize {
-        self.bytes.len().min(MAX_CALL_BYTES)
+        self.bytes.len()
     }
     pub fn put(&mut self, value: &[u8]) -> Result<(), Error> {
         let before = self.position();
         let end = self.length.checked_add(value.len()).ok_or(Error::LimitExceeded)?;
-        if end > MAX_CALL_BYTES || end > self.bytes.len() {
+        if end > self.bytes.len() {
             return Err(Error::LimitExceeded);
         }
         self.bytes[self.length..end].copy_from_slice(value);

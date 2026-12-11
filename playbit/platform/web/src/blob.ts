@@ -22,7 +22,7 @@ const domain = new TextEncoder().encode("app.playbit.volume.blob.v1\0");
 const unhex = (value: string) => Uint8Array.from(value.match(/../g)!, byte => parseInt(byte, 16));
 export function envelopeLength(reference: BlobReference): number {
     const length = reference.len_bytes;
-    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_PLAINTEXT) throw new Error("File exceeds web transfer limit");
+    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_PLAINTEXT) throw new Error("This file is too large to transfer in a browser.");
     if (!validId(reference.volume, 16) || !/^[0-9a-f]{64}$/.test(reference.digest)) throw new Error("Invalid encrypted file identity");
     return 9 + length + 16 * Math.max(1, Math.ceil(length / BLOB_CHUNK));
 }
@@ -51,7 +51,7 @@ function read(file: BlobFile, offset: number, length: number): Uint8Array<ArrayB
     return bytes;
 }
 function write(file: BlobFile, offset: number, bytes: Uint8Array<ArrayBuffer>): void {
-    if (bytes.length && file.write(bytes, { at: offset }) !== bytes.length) throw new Error("Could not save file on this web browser");
+    if (bytes.length && file.write(bytes, { at: offset }) !== bytes.length) throw new Error("Playbit couldn’t save the file in this browser.");
 }
 async function cipher(key: Uint8Array<ArrayBuffer>, usage: KeyUsage): Promise<CryptoKey> {
     if (key.length !== 32) throw new Error("Invalid encrypted file key");
@@ -106,7 +106,7 @@ export async function transferBlob(ap: BlobTransport, operation: BlobOperation, 
     if (upload && file.getSize() !== expected) throw new Error("Invalid encrypted upload length");
     const handle = await ap("begin", operation);
     let timer: ReturnType<typeof setTimeout> | undefined, active = true;
-    const current = () => { if (!active) throw new Error("File transfer retired"); };
+    const current = () => { if (!active) throw new Error("File transfer ended."); };
     try {
         await Promise.race([(async () => {
             if (upload) {
@@ -129,7 +129,7 @@ export async function transferBlob(ap: BlobTransport, operation: BlobOperation, 
             }
             accepted(await ap("streamResponse", handle) as BlobAcknowledgment, reference); current();
             if (!upload) file.flush();
-        })(), new Promise<never>((_, reject) => { timer = setTimeout(() => { active = false; reject(new Error("File transfer timed out. Local files remain saved for retry")); }, 60000); })]);
+        })(), new Promise<never>((_, reject) => { timer = setTimeout(() => { active = false; reject(new Error("The file transfer timed out. Your files are saved on this device, so you can try again.")); }, 60000); })]);
     } finally { active = false; clearTimeout(timer); await ap("streamClose", handle).catch(() => {}); }
 }
 export async function openCachedBlob(directory: FileSystemDirectoryHandle, digest: string): Promise<FileSystemSyncAccessHandle | null> {

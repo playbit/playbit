@@ -119,10 +119,7 @@ impl Apps {
     ) -> Result<Id> {
         self.retired.retain(|inbox| !inbox.idle());
         if !admits(self.running.len(), self.retired.len()) {
-            return Err(
-                "Four apps have active or draining work. Close an app before opening another."
-                    .into(),
-            );
+            return Err("Four apps are still working. Close one before opening another.".into());
         }
         let record = services.store.session(session)?;
         if let Some(reason) = services.store.session_denial(session)? {
@@ -132,7 +129,7 @@ impl Apps {
             &services.profile_path().join(crate::paths::BUILDS).join(&record.resolved_build_id),
         )?;
         let (binding, mut context) = Binding::prepare(services, session, &package)
-            .map_err(|error| format!("App admission failed: {error:?}"))?;
+            .map_err(|error| format!("Playbit couldn’t accept the app: {error:?}"))?;
         let id = Id::from_bytes(context.identity.instance_id);
         let (reads, writes) = scopes(&context.volumes);
         let changed = Arc::new(AtomicBool::new(false));
@@ -156,9 +153,9 @@ impl Apps {
             ),
             wake,
         )?;
-        binding
-            .bind_session_info(&mut host)
-            .map_err(|error| format!("Session info admission failed: {error:?}"))?;
+        binding.bind_session_info(&mut host).map_err(|error| {
+            format!("Playbit couldn’t accept the session information: {error:?}")
+        })?;
         context.volumes = host
             .enable_files(
                 services,
@@ -167,7 +164,7 @@ impl Apps {
                 Some(blobs),
                 &context.volumes,
             )
-            .map_err(|error| format!("File admission failed: {error:?}"))?;
+            .map_err(|error| format!("Playbit couldn’t accept the file: {error:?}"))?;
         let runtime = Runtime::with_backend(if cfg!(target_os = "ios") {
             ExecutionBackend::Pulley
         } else {
@@ -199,7 +196,7 @@ impl Apps {
         self.running
             .iter()
             .find(|app| app.id == id)
-            .ok_or_else(|| "The app instance is closed".into())
+            .ok_or_else(|| "This app instance is closed.".into())
     }
     pub(crate) fn session(&self, id: Id) -> Result<&str> {
         Ok(&self.app(id)?.session)
@@ -219,7 +216,7 @@ impl Apps {
         if let Some(error) = &app.failure {
             return Err(error.clone().into());
         }
-        app.scene.as_ref().ok_or_else(|| "The app has not produced its initial scene".into())
+        app.scene.as_ref().ok_or_else(|| "The app hasn’t displayed its first view yet.".into())
     }
     pub(crate) fn logs(&self, id: Id) -> Result<&[String]> {
         Ok(&self.app(id)?.logs)
@@ -243,7 +240,7 @@ impl Apps {
     }
     pub(crate) fn input(&mut self, id: Id, event: Event) -> Result<()> {
         let Some(event) = route_input(self.scene(id)?, event)
-            .map_err(|error| format!("Guest input rejected: {error:?}"))?
+            .map_err(|error| format!("Playbit couldn’t accept the app’s input: {error:?}"))?
         else {
             return Ok(());
         };
@@ -253,15 +250,18 @@ impl Apps {
             .find(|app| app.id == id)
             .expect("input scene names this instance");
         if app.draining {
-            return Err("The app is draining accepted work".into());
+            return Err("The app is finishing work it already started.".into());
         }
         app.guest
             .queue_event(app.guest.generation(), event)
-            .map_err(|error| format!("Guest input rejected: {error:?}").into())
+            .map_err(|error| format!("Playbit couldn’t accept the app’s input: {error:?}").into())
     }
     pub(crate) fn deactivate(&mut self, id: Id) -> Result<()> {
-        let app =
-            self.running.iter_mut().find(|app| app.id == id).ok_or("The app instance is closed")?;
+        let app = self
+            .running
+            .iter_mut()
+            .find(|app| app.id == id)
+            .ok_or("This app instance is closed.")?;
         app.draining = true;
         app.guest.deactivate();
         Ok(())
@@ -279,14 +279,17 @@ impl Apps {
                 && !app.inbox.waiting())
         {
             return Err(
-                "The app could not drain its accepted work. Committed data is retained.".into()
+                "The app couldn’t finish its work. Your saved data is still available.".into()
             );
         }
         Ok(app.guest.drain_pending() || !app.inbox.idle())
     }
     pub(crate) fn close(&mut self, id: Id) -> Result<()> {
-        let index =
-            self.running.iter().position(|app| app.id == id).ok_or("The app instance is closed")?;
+        let index = self
+            .running
+            .iter()
+            .position(|app| app.id == id)
+            .ok_or("This app instance is closed.")?;
         let app = self.running.remove(index);
         let inbox = app.inbox.clone();
         drop(app);

@@ -37,8 +37,8 @@ export class ApClient {
     accountFailure?: ApFailureListener;
 
     constructor(selected: Deployment, account: string | null = null) {
-        if (account !== null && !validId(account, 16)) throw new Error("Invalid AP account identity");
-        if (!globalThis.SharedWorker) throw new Error("This web browser does not support shared AP connections");
+        if (account !== null && !validId(account, 16)) throw new Error("Invalid sync service account identity");
+        if (!globalThis.SharedWorker) throw new Error("This browser can’t share a connection to Playbit’s sync service.");
         this.account = account;
         this.worker = new SharedWorker(workerURL('./ap-worker.js', import.meta.url, selected), { type: "module", name: `playbit-ap-${selected}` });
         this.pending = new Map();
@@ -72,8 +72,8 @@ export class ApClient {
                 pending.reject(error);
             } else pending.resolve(data.result);
         };
-        this.worker.onerror = () => this.fail(new Error("AP worker failed"));
-        this.worker.port.onmessageerror = () => this.fail(new Error("Invalid AP worker response"));
+        this.worker.onerror = () => this.fail(new Error("The background process for the sync service stopped working."));
+        this.worker.port.onmessageerror = () => this.fail(new Error("Invalid sync service worker response"));
         this.worker.port.start();
     }
 
@@ -84,7 +84,7 @@ export class ApClient {
     }
 
     call<M extends ApMethod>(method: M, args?: ApMethods[M]["args"], transfer: Transferable[] = []): Promise<ApMethods[M]["result"]> {
-        if (this.closed) return Promise.reject(new Error("AP tab closed"));
+        if (this.closed) return Promise.reject(new Error("The tab connected to the sync service closed."));
         const idle = method === "streamReplica" || method === "streamInvitation" || method === "channelRead";
         const local = method === 'watchAccount' || method === 'accountChanged';
         const credit = method === 'channelConsumed';
@@ -92,15 +92,15 @@ export class ApClient {
         let reads = 0, ordinary = 0, controls = 0, credits = 0;
         for (const pending of this.pending.values()) {
             if (pending.advisory) {
-                if (pending.advisory === advisory) return Promise.reject(failure('ap-capacity', 'An advisory AP request is already pending'));
+                if (pending.advisory === advisory) return Promise.reject(failure('ap-capacity', 'An advisory sync service request is already pending'));
             } else if (pending.credit) credits++; else if (pending.local) controls++; else if (pending.idle) reads++; else ordinary++;
         }
-        if (!advisory && (credit ? credits >= 1 : local ? controls >= 3 : idle ? reads >= 33 : ordinary >= 32)) return Promise.reject(new Error("Too many pending AP requests"));
+        if (!advisory && (credit ? credits >= 1 : local ? controls >= 3 : idle ? reads >= 33 : ordinary >= 32)) return Promise.reject(new Error("Too many requests are waiting for the sync service."));
         const id = this.nextId++;
         return new Promise((resolve, reject) => {
             const timer = idle ? null : setTimeout(() => {
                 this.pending.delete(id);
-                reject(advisory ? failure('ap-transport', 'AP worker response timed out') : new Error("AP worker response timed out"));
+                reject(advisory ? failure('ap-transport', 'The sync service’s background process took too long to respond.') : new Error("The sync service’s background process took too long to respond."));
             }, 65000);
             this.pending.set(id, { resolve, reject, timer, idle, local, credit, advisory });
             try { this.worker.port.postMessage({ id, method, args, account: this.account } satisfies ApRequestOf<M>, transfer); }
@@ -149,5 +149,5 @@ export class ApClient {
     accountChanged(account: string): Promise<undefined> { return this.call("accountChanged", { account }); }
     subscribe(channel: string, listener: ApChannelListener): Promise<{ subscribed: string }> { this.listeners.set(channel, listener); return this.call("subscribe", { channel }); }
     publish(channel: string, bytes: Uint8Array): Promise<{ sent: number }> { return this.call("publish", { channel, bytes }); }
-    close(): void { if (this.closed) return; this.closed = true; this.worker.port.postMessage({ method: "detach", args: {} } satisfies ApDetachRequest); this.fail(new Error("AP tab closed")); this.worker.port.close(); }
+    close(): void { if (this.closed) return; this.closed = true; this.worker.port.postMessage({ method: "detach", args: {} } satisfies ApDetachRequest); this.fail(new Error("The tab connected to the sync service closed.")); this.worker.port.close(); }
 }

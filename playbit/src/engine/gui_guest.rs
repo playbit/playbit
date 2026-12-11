@@ -35,11 +35,11 @@ impl std::fmt::Display for RecoveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::AlreadyAttempted => {
-                "This engine incarnation cannot reconstruct the stopped app at this selected \
-                 build; uncertain actions were not repeated."
+                "The current engine can’t reopen the stopped app with the selected build. Playbit \
+                 didn’t repeat any actions whose outcome was uncertain."
             }
             Self::DrainPending => {
-                "Earlier accepted work is still finishing; no action was repeated."
+                "Earlier work is still finishing. Playbit didn’t repeat any actions."
             }
             Self::ContextUnavailable => {
                 super::service_events::StopReason::ContextUnavailable.message()
@@ -103,7 +103,10 @@ impl Prepared {
                     }
                 }
                 Reply::CompiledModule(None) => {}
-                _ => return Err("Unexpected compiled image admission reply".into()),
+                _ => return Err(
+                    "Playbit received an unexpected response while checking the compiled image."
+                        .into(),
+                ),
             }
             if attempt == 0 {
                 descriptor = ipc::call_archive(
@@ -173,17 +176,15 @@ pub struct Guest {
     title: String,
 }
 impl Guest {
-    /// Call on the resident guest worker, never AppKit. Claim is explicit: a
-    /// failure cannot select another instance or replay an uncertain launch.
+    /// Call on the resident guest worker, never AppKit, with the admission
+    /// from [`claim`] or [`Guest::readmit`]. Admission is explicit: a failure
+    /// cannot select another instance or replay an uncertain launch.
     pub fn open(
         profile: &Path,
-        instance: Id,
-        session: &str,
-        root: Id,
+        admission: Admission,
         wake: Arc<dyn Fn() + Send + Sync>,
         options: impl Into<GuestOptions>,
     ) -> Result<Self> {
-        let admission = claim(profile, instance, session, root)?;
         let options = options.into();
         let package = read_package(
             options.private_path.as_deref().unwrap_or(profile),
@@ -191,46 +192,47 @@ impl Guest {
         )?;
         Self::create(profile, admission, package, wake, options)
     }
-    /// Reconstruction after restart or selected-build adoption. Record
-    /// the exact target before admission: a lost reply or failed construction
-    /// cannot execute another VM for that target.
-    pub fn recover(
+    /// Admission for reconstruction after restart or selected-build adoption.
+    /// Record the exact target before admission: a lost reply or failed
+    /// construction cannot execute another VM for that target.
+    pub fn readmit(
         profile: &Path,
         prior: &Admission,
         attempted: &mut (Id, String),
-        wake: Arc<dyn Fn() + Send + Sync>,
-        options: impl Into<GuestOptions>,
+        private: bool,
         stop_reason: Option<super::service_events::StopReason>,
-    ) -> Result<Self> {
-        let options = options.into();
-        let target =
-            Self::recovery_target(profile, prior, options.private_path.is_some(), stop_reason)?;
+    ) -> Result<Admission> {
+        let target = Self::recovery_target(profile, prior, private, stop_reason)?;
         let incarnation = target.0;
         if target == *attempted {
             return Err(RecoveryError::AlreadyAttempted.into());
         }
         let previous_attempt = std::mem::replace(attempted, target.clone());
-        let admission = match ipc::call_archive(
-            profile,
-            &Request::InstanceReconstruct {
-                context: prior.context,
-                target: Box::new(super::session_instance::ReconstructionTarget {
-                    incarnation,
-                    build: target.1.clone(),
-                }),
-            },
-        )?
-        .into_owned()?
-        {
-            Reply::InstanceAdmission(admission) => admission,
-            Reply::InstanceDrainPending { .. } => {
-                // This typed reply proves ownership was not consumed. Only a
-                // later recovery attempt may try after terminal old work.
-                *attempted = previous_attempt;
-                return Err(RecoveryError::DrainPending.into());
-            }
-            _ => return Err("Unexpected reconstruction admission reply".into()),
-        };
+        let admission =
+            match ipc::call_archive(
+                profile,
+                &Request::InstanceReconstruct {
+                    context: prior.context,
+                    target: Box::new(super::session_instance::ReconstructionTarget {
+                        incarnation,
+                        build: target.1.clone(),
+                    }),
+                },
+            )?
+            .into_owned()?
+            {
+                Reply::InstanceAdmission(admission) => admission,
+                Reply::InstanceDrainPending { .. } => {
+                    // This typed reply proves ownership was not consumed. Only a
+                    // later recovery attempt may try after terminal old work.
+                    *attempted = previous_attempt;
+                    return Err(RecoveryError::DrainPending.into());
+                }
+                _ => return Err(
+                    "Playbit received an unexpected response while preparing to restore the app."
+                        .into(),
+                ),
+            };
         if !fresh_context(prior.context, admission.context, target.1 != prior.instance.build)
             || admission.context.incarnation != incarnation
             || admission.instance.build != target.1
@@ -242,14 +244,10 @@ impl Guest {
             || admission.instance.host_mounts != prior.instance.host_mounts
         {
             return Err(
-                "Recovery did not establish a fresh context for this exact session instance".into(),
+                "Playbit couldn’t restore a new data context for this session instance.".into()
             );
         }
-        let package = read_package(
-            options.private_path.as_deref().unwrap_or(profile),
-            &admission.instance.build,
-        )?;
-        Self::create(profile, admission, package, wake, options)
+        Ok(admission)
     }
     fn recovery_target(
         profile: &Path,
@@ -593,7 +591,9 @@ fn fresh_context(prior: Context, next: Context, build_changed: bool) -> bool {
         && next.owner_generation > prior.owner_generation
 }
 
-fn claim(profile: &Path, instance: Id, session: &str, root: Id) -> Result<Admission> {
+/// Take ownership of a reserved instance. The admission names the owner
+/// generation and build that tools address this owner by, before its app opens.
+pub fn claim(profile: &Path, instance: Id, session: &str, root: Id) -> Result<Admission> {
     let reply = ipc::call_archive(profile, &Request::InstanceClaim { instance })?.into_owned()?;
     let Reply::InstanceAdmission(admission) = reply else {
         return Err("Unexpected session-instance claim reply".into());

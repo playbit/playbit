@@ -21,10 +21,12 @@ unsafe impl Send for Portable {}
 impl Portable {
     pub(super) fn load(&self) -> Result<Package, String> {
         let package = Package::open(&self.path).map_err(|error| {
-            format!("Cannot open native bundle {}: {error}", self.path.display())
+            format!("Playbit couldn’t open the native app bundle {}: {error}", self.path.display())
         })?;
         if package.digest() != self.expected {
-            return Err("Native executable and portable package differ; rebuild the app".into());
+            return Err(
+                "The native executable doesn’t match the portable package. Rebuild the app.".into(),
+            );
         }
         Ok(package)
     }
@@ -82,8 +84,8 @@ fn select(connected: &mut Connected, ui: &mut Setup, package: &Package) -> Resul
             title: package.name(),
             explanation: "Enter a session ID or invitation, or create a new local session.",
             field: Some((&invitation, "Session ID or invitation")),
-            action: "Open session",
-            secondary: Some("Create session"),
+            action: "Open Session",
+            secondary: Some("Create Session"),
             error: &error,
         })?;
         invitation = answer.value;

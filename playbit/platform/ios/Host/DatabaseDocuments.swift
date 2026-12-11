@@ -19,7 +19,7 @@ enum DatabaseDocuments {
             return
         }
         guard !reading else {
-            let alert = UIAlertController(title: "Opening database", message: "Wait for the current reference to finish opening, then open this file again.", preferredStyle: .alert)
+            let alert = UIAlertController(title: "Opening database…", message: "Wait for the current database reference to open, then open this file again.", preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
             navigation.present(alert, animated: true)
             return

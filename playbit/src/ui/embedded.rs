@@ -94,12 +94,15 @@ impl EmbeddedOwner {
             let now = Instant::now();
             if now >= deadline {
                 return Err(
-                    "Apps are still saving. Your data is retained; try signing out again.".into()
+                    "Your apps are still saving. Your data is still here. Try signing out again."
+                        .into(),
                 );
             }
             let ready =
                 self.apps.wake_after(now).map_or(deadline, |delay| (now + delay).min(deadline));
-            let socket = engine.completion_socket().ok_or("Sign-out needs runtime readiness")?;
+            let socket = engine
+                .completion_socket()
+                .ok_or("Wait for the runtime to be ready before signing out.")?;
             crate::engine::readiness::wait_readable(socket, ready)?;
         }
     }
@@ -116,16 +119,16 @@ impl EmbeddedOwner {
 
     pub fn submit(&mut self, id: u64, request: Request) -> Result<()> {
         if self.pending.len() == MAX_PENDING {
-            return Err("Embedded request queue is full; this request did not start".into());
+            return Err("The request queue is full. This request didn’t start.".into());
         }
         if self.pending.iter().any(|entry| entry.id == id) {
             return Err(
-                "Embedded request identifier is already pending; this request did not start".into(),
+                "Another request with this ID is pending. This request didn’t start.".into()
             );
         }
         if matches!(&request, Request::Input { data, .. } if data.len() > playbit_api::abi::syscall::MAX_EVENT_BYTES)
         {
-            return Err("Guest input exceeds the event limit; this request did not start".into());
+            return Err("This input is too large. The request didn’t start.".into());
         }
         if matches!(&request, Request::Database(data) if data.len() > crate::engine::database_browser::MAX_REQUEST_BYTES)
         {
@@ -759,7 +762,7 @@ mod tests {
             )
             .unwrap_err()
             .to_string()
-            .contains("did not start")
+            .contains("didn’t start")
         );
         assert!(f.owner.pending.is_empty());
         assert_eq!(f.owner.apps.logs(f.instance()).unwrap(), ["turn"]);

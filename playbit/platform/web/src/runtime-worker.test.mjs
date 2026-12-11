@@ -898,14 +898,14 @@ retireFiles = async () => {};
     await new Promise(setImmediate); context.close(); context.input();
     await new Promise(setImmediate);
     assert.equal(replies.find(reply => reply.id === 41), undefined);
-    assert.match(replies.find(reply => reply.id === 42).error, /not accepted/);
+    assert.match(replies.find(reply => reply.id === 42).error, /input didn’t go through/);
     assert.deepEqual(effects, []);
     finish({ status: failure ? -5 : 0, value: {} });
     await new Promise(setImmediate);
     const reply = replies.find(reply => reply.id === 41);
     assert(reply);
     if (failure) {
-        assert.match(reply.error, /accepted work failed/);
+        assert.match(reply.error, /couldn’t finish some of its work/);
         assert.equal(context.state().closed, false); assert.deepEqual(effects, []);
     } else {
         assert(reply.result, JSON.stringify(reply));
@@ -994,7 +994,7 @@ retireFiles = async () => {};
     context.dispatch({ id: 3, method: "input", args: { kind: 2, target: 1, data: [] } });
     await entered.promise; await new Promise(setImmediate);
     assert(!messages.some(message => message.id === 2));
-    assert.match(messages.find(message => message.id === 3).error, /not accepted/);
+    assert.match(messages.find(message => message.id === 3).error, /input didn’t go through/);
     release.resolve(); await new Promise(setImmediate);
     assert.deepEqual(effects, ["accepted input", "storage closed"]);
     assert.equal(messages.find(message => message.id === 1).error, undefined);
@@ -1031,7 +1031,10 @@ test('World admission and cleanup share the host with ordinary database transfer
 test("only local storage failures offer web browser data reset", () => {
     assert(corruptStoreOpenMessage("Corrupt database transaction"));
     assert(corruptStoreOpenMessage("corrupt database"));
-    assert(corruptStoreOpenMessage("Corrupt local profile"));
+    assert(corruptStoreOpenMessage("This browser’s local Playbit profile is damaged."));
+    assert(corruptStoreOpenMessage("The database entry count is damaged."));
+    assert(corruptStoreOpenMessage("The Archipelago data store is damaged: invalid header"));
+    assert(corruptStoreOpenMessage("Data store error: incompatible database version"));
     assert(corruptStoreOpenMessage("store error: incompatible database version"));
     assert(!corruptStoreOpenMessage("This session is already open in another tab"));
     assert(!corruptStoreOpenMessage("Corrupt invitation envelope"));
@@ -1206,7 +1209,7 @@ test('closing the app interrupts only its replica run’s AP transfer and releas
             if (method === (stage === 'independent' ? 'streamRead' : stage)) { assert.equal(arg, 42); calls.push('hold'); return held.promise; }
             if (method === 'streamClose') {
                 calls.push(`close ${arg}`);
-                if (arg === 42) held.reject(new Error('AP stream closed'));
+                if (arg === 42) held.reject(new Error('Sync service stream closed'));
             }
             return {};
         };
@@ -1296,7 +1299,7 @@ test("bootstrap retries a backing-only edit between named database snapshots", a
 test("bootstrap bounds source replacement retries even with identical clocks", async () => {
     let calls = 0;
     const worker = bootstrapWorker(() => snapshotReceipt(0n, encodeId(Buffer.from((++calls).toString(16).padStart(32, "0"), 'hex'))));
-    await assert.rejects(worker.bootstrap(), /source kept changing/);
+    await assert.rejects(worker.bootstrap(), /volume kept changing/);
     assert.equal(calls, 6);
     assert(!worker.calls.some(([operation]) => ["files", "save"].includes(operation)));
 });
@@ -1944,8 +1947,8 @@ retireFiles = async () => {};
         globalThis.dispatch = request => self.onmessage({ data: request });
     `,context);
     context.inject();
-    assert.equal(closed,1); assert.match(messages[0].engineFailure,/Restart Playbit/);
-    await assert.rejects(context.enter(),/Restart Playbit/);
+    assert.equal(closed,1); assert.match(messages[0].engineFailure,/Restart it to continue/);
+    await assert.rejects(context.enter(),/Restart it to continue/);
     await context.dispatch({id:1,method:"input",args:{}});
     assert.equal(entered,0); assert.equal(messages.length,1);
 });
@@ -2200,7 +2203,7 @@ test('bundle admission waits for the durable complete transfer and bounds execut
         assert.equal(verified, 1);
         if (oversized || unsupported || unauthenticated) {
             assert.equal(settled.status, 'rejected');
-            assert.match(settled.reason.message, oversized ? /exceeds 64 MiB/ : unauthenticated ? /Signature rejected/ : /unsupported host feature: future.operation/);
+            assert.match(settled.reason.message, oversized ? /exceeds 64 MiB/ : unauthenticated ? /Signature rejected/ : /doesn’t support: future\.operation/);
             if (unsupported) assert.equal(settled.reason.code, "unsupported");
             assert.equal(compiled, 0); assert.equal(reads, 0); assert.equal(closed, 1); assert.equal(discarded, 1);
             assert.equal(truncated, unsupported ? 1 : 2, 'unsupported package bytes survive failed execution admission');

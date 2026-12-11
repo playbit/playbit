@@ -1,5 +1,5 @@
 //! Async append/read helpers borrow input and reuse caller-owned result storage.
-use super::{Completion, Context, Error, buffer, status};
+use super::{Completion, Context, Error, status};
 use crate::abi::{bloblog as ffi, data::EntryHandle, pending::OperationHandle};
 
 impl Context<'_> {
@@ -16,11 +16,14 @@ impl Context<'_> {
             return Err(Error::InvalidArgument);
         }
         ffi::validate_lengths(blobs.iter().map(|blob| blob.len()))?;
-        let mut inputs = [ffi::Blob::default(); ffi::MAX_BLOBS];
-        for (input, blob) in inputs.iter_mut().zip(blobs) {
-            input.data = blob.as_ptr();
-            input.length = blob.len() as u32;
-        }
+        let inputs: Vec<_> = blobs
+            .iter()
+            .map(|blob| ffi::Blob {
+                data: blob.as_ptr(),
+                length: blob.len() as u64,
+                ..Default::default()
+            })
+            .collect();
         // SAFETY: the context and borrowed input spans remain live and stable for this call.
         let result = unsafe {
             ffi::pb_bloblog_append_begin(
@@ -28,8 +31,8 @@ impl Context<'_> {
                 entry.volume_handle(),
                 entry.entry_id.as_ptr(),
                 inputs.as_ptr(),
-                blobs.len() as u32,
-                core::mem::size_of::<ffi::Blob>() as u32,
+                blobs.len() as u64,
+                core::mem::size_of::<ffi::Blob>() as u64,
                 append_id.as_ptr(),
             )
         };
@@ -43,7 +46,17 @@ impl Context<'_> {
         entry: EntryHandle,
         cursor: Option<&str>,
     ) -> Result<OperationHandle, Error> {
-        if !entry.valid() {
+        self.begin_bloblog_read_at(entry, cursor, 0)
+    }
+
+    /// Continue with the previous page's cursor and next_offset to resume inside a large entry.
+    pub fn begin_bloblog_read_at(
+        &mut self,
+        entry: EntryHandle,
+        cursor: Option<&str>,
+        offset: u64,
+    ) -> Result<OperationHandle, Error> {
+        if !entry.valid() || (offset != 0 && cursor.is_none()) || offset > u64::from(u32::MAX) {
             return Err(Error::InvalidArgument);
         }
         if let Some(cursor) = cursor {
@@ -57,7 +70,8 @@ impl Context<'_> {
                 entry.volume_handle(),
                 entry.entry_id.as_ptr(),
                 cursor.as_ptr(),
-                cursor.len() as u32,
+                cursor.len() as u64,
+                offset,
             )
         };
         super::pending::admitted(result)
@@ -70,22 +84,23 @@ impl Context<'_> {
         handle: OperationHandle,
         bytes: &'a mut [u8],
     ) -> Result<Completion<&'a str>, Error> {
-        let mut output = buffer(bytes)?;
+        let mut length = 0;
         // SAFETY: count and caller-owned output bytes are disjoint/live.
         let result = unsafe {
             ffi::pb_bloblog_append_take(
                 self.raw.as_ptr(),
                 handle,
-                output.data,
-                output.capacity,
-                &mut output.count,
+                bytes.as_mut_ptr(),
+                bytes.len() as u64,
+                &mut length,
             )
         };
         if result == Error::WouldBlock as i64 {
             return Ok(Completion::Pending);
         }
         status(result)?;
-        let bytes = bytes.get(..output.count as usize).ok_or(Error::Internal)?;
+        let length = usize::try_from(length).map_err(|_| Error::LimitExceeded)?;
+        let bytes = bytes.get(..length).ok_or(Error::Internal)?;
         Ok(Completion::Ready(ffi::cursor(bytes)?))
     }
 
@@ -96,22 +111,67 @@ impl Context<'_> {
         handle: OperationHandle,
         bytes: &'a mut [u8],
     ) -> Result<Completion<ffi::Page<'a>>, Error> {
-        let mut output = buffer(bytes)?;
-        // SAFETY: count and caller-owned output bytes are disjoint/live.
-        let result = unsafe {
+        self.take_bloblog_read_with_size(handle, bytes, &mut 0)
+    }
+
+    /// On BufferTooSmall, `length` holds the exact required byte count and the handle stays live.
+    pub fn take_bloblog_read_with_size<'a>(
+        &mut self,
+        handle: OperationHandle,
+        bytes: &'a mut [u8],
+        length: &mut u64,
+    ) -> Result<Completion<ffi::Page<'a>>, Error> {
+        let result = self.bloblog_read_frame(handle, bytes, length);
+        read_page(bytes, *length, result)
+    }
+
+    /// Grow caller storage once to the reported frame size. An allocation failure disposes the read.
+    pub fn take_bloblog_read_growing<'a>(
+        &mut self,
+        handle: OperationHandle,
+        bytes: &'a mut Vec<u8>,
+    ) -> Result<Completion<ffi::Page<'a>>, Error> {
+        let mut length = 0;
+        let result = self.bloblog_read_frame(handle, bytes, &mut length);
+        if result == Error::BufferTooSmall as i64 {
+            let needed = usize::try_from(length).ok().filter(|&n| n > bytes.len());
+            if let Some(needed) = needed
+                && needed as u64 <= ffi::MAX_PAGE_BYTES
+                && bytes.try_reserve_exact(needed - bytes.len()).is_ok()
+            {
+                bytes.resize(needed, 0);
+                return self.take_bloblog_read(handle, bytes);
+            }
+            self.dispose_operation(handle)?;
+            return Err(Error::LimitExceeded);
+        }
+        read_page(bytes, length, result)
+    }
+
+    fn bloblog_read_frame(
+        &mut self,
+        handle: OperationHandle,
+        bytes: &mut [u8],
+        length: &mut u64,
+    ) -> i64 {
+        // SAFETY: the caller's byte slice and count are live and disjoint.
+        unsafe {
             ffi::pb_bloblog_read_take(
                 self.raw.as_ptr(),
                 handle,
-                output.data,
-                output.capacity,
-                &mut output.count,
+                bytes.as_mut_ptr(),
+                bytes.len() as u64,
+                length,
             )
-        };
-        if result == Error::WouldBlock as i64 {
-            return Ok(Completion::Pending);
         }
-        status(result)?;
-        let bytes = bytes.get(..output.count as usize).ok_or(Error::Internal)?;
-        Ok(Completion::Ready(ffi::decode_page(bytes)?))
     }
+}
+
+fn read_page(bytes: &[u8], length: u64, result: i64) -> Result<Completion<ffi::Page<'_>>, Error> {
+    if result == Error::WouldBlock as i64 {
+        return Ok(Completion::Pending);
+    }
+    status(result)?;
+    let length = usize::try_from(length).map_err(|_| Error::LimitExceeded)?;
+    Ok(Completion::Ready(ffi::decode_page(bytes.get(..length).ok_or(Error::Internal)?)?))
 }

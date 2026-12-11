@@ -15,7 +15,7 @@ pub unsafe extern "C" fn pb_ios_database(
         if len == 0 || len > crate::engine::database_browser::MAX_REQUEST_BYTES || bytes.is_null() {
             return Err("Invalid database browser request".into());
         }
-        let handle = unsafe { handle.as_ref() }.ok_or("local runtime is closed")?;
+        let handle = unsafe { handle.as_ref() }.ok_or("The local runtime is closed.")?;
         let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
         submit_local(handle, id, LocalRequest::Database(bytes.to_vec()))
     })

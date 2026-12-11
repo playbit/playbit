@@ -110,7 +110,7 @@ final class InvitationEntryController: UIViewController, UITextFieldDelegate, UI
         os_signpost(.begin, log: Self.performance, name: "Invitation edit validation")
         defer { os_signpost(.end, log: Self.performance, name: "Invitation edit validation") }
         guard InvitationInput.acceptsChange(textField.text ?? "", range: range, replacement: string) else {
-            message.text = "The invitation must be no larger than 32 KiB. Your previous text is unchanged."
+            message.text = "An invitation can contain up to 32 KiB. Your previous text is still here."
             message.isHidden = false
             return false
         }

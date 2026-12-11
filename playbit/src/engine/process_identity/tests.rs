@@ -90,7 +90,7 @@ fn graceful_timeout_retains_data_but_explicit_reset_kills_the_same_peer() {
     let other_account = fs::read(other.profile.join(crate::paths::PROFILE_DB)).unwrap();
     let before = fs::read(engine.profile.join(crate::paths::PROFILE_DB)).unwrap();
     let error = engine.peer().stop(Duration::from_millis(20)).unwrap_err();
-    assert!(error.to_string().contains("local data is retained"));
+    assert!(error.to_string().contains("local data is still available"));
     engine.wait_message("engine-fixture-term");
     assert!(engine.child.try_wait().unwrap().is_none());
     assert_eq!(fs::read(engine.profile.join(crate::paths::PROFILE_DB)).unwrap(), before);

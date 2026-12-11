@@ -39,6 +39,11 @@ pub const MAX_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
 // Settings (64 KiB) and optional trace declarations (256 KiB).
 const MAX_MANIFEST_BYTES: usize = 320 * 1024;
 pub const VOLUME_INITIALIZERS_FILE: &str = "playbit-volumes.json";
+pub(crate) const DOCDB_SCHEMA_EXTENSION: &str = "pbdoc-schema";
+pub(crate) const DOCDB_SCHEMA_PREFIX: &str = "app/extensions/docdb-schema/";
+pub(crate) const DOCDB_SCHEMA_MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const DOCDB_SCHEMA_SAVE_DIRECTORY_PREFIX: &str = "Playbit Schema Save ";
+const MAX_SCHEMA_SEARCH_ENTRIES: usize = 16 * 1024;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_BUILD_ARTIFACT_BYTES: usize = 4096;
 
@@ -147,6 +152,9 @@ impl Manifest {
         if let Some(trace) = &value.trace {
             trace.validate()?;
         }
+        // A package stores the canonical order. Source need not maintain it by hand.
+        value.required_host_features.sort_unstable();
+        value.required_host_features.dedup();
         codec::validate_required_features(&value.required_host_features)?;
         value.validate_build_artifacts()?;
         Ok(value)
@@ -233,15 +241,10 @@ impl Manifest {
     fn sources(&self, directory: &Path, wasm: Vec<u8>) -> Result<BTreeMap<String, codec::Source>> {
         metadata::check_wasm(self, &wasm)?;
         let initializers = read_volume_initializers(directory)?;
+        let manifest =
+            codec::manifest_bytes(&self.app_id, &self.name, &self.required_host_features)?;
         let mut sources = BTreeMap::from([
-            (
-                codec::MANIFEST.into(),
-                codec::Source::Bytes(codec::manifest_bytes(
-                    &self.app_id,
-                    &self.name,
-                    &self.required_host_features,
-                )?),
-            ),
+            (codec::MANIFEST.into(), codec::Source::Bytes(manifest)),
             (codec::EXECUTABLE.into(), codec::Source::Bytes(wasm)),
             (codec::INITIALIZERS.into(), codec::Source::Bytes(initializers.to_json()?)),
         ]);
@@ -298,8 +301,55 @@ impl Manifest {
                 }
             }
         }
+        add_docdb_schemas(directory, &mut sources)?;
         Ok(sources)
     }
+}
+
+fn add_docdb_schemas(
+    directory: &Path,
+    sources: &mut BTreeMap<String, codec::Source>,
+) -> Result<()> {
+    let mut pending = vec![std::path::PathBuf::new()];
+    let mut visited = 0;
+    while let Some(folder) = pending.pop() {
+        for child in fs::read_dir(directory.join(&folder))? {
+            visited += 1;
+            if visited > MAX_SCHEMA_SEARCH_ENTRIES {
+                return Err("DocDB schema search exceeds 16384 project entries".into());
+            }
+            let child = child?;
+            let name = child.file_name();
+            let relative = folder.join(&name);
+            if child.file_type()?.is_dir() {
+                // The editor holds in-flight and recovery copies in these directories.
+                if (!folder.as_os_str().is_empty() || name == "src")
+                    && !name
+                        .as_encoded_bytes()
+                        .starts_with(DOCDB_SCHEMA_SAVE_DIRECTORY_PREFIX.as_bytes())
+                {
+                    pending.push(relative);
+                }
+                continue;
+            }
+            if !has_docdb_schema_extension(&relative) {
+                continue;
+            }
+            let relative = relative.to_str().ok_or("DocDB schema path is not UTF-8")?;
+            let path = format!("{DOCDB_SCHEMA_PREFIX}{relative}");
+            add_source(sources, &path, source_file(directory, relative)?)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn docdb_schema_path(path: &str) -> Option<&str> {
+    let relative = path.strip_prefix(DOCDB_SCHEMA_PREFIX)?;
+    has_docdb_schema_extension(Path::new(relative)).then_some(relative)
+}
+
+fn has_docdb_schema_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(DOCDB_SCHEMA_EXTENSION))
 }
 
 /// Read the closed role map before source packaging or trusted initialization.

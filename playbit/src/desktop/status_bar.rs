@@ -26,9 +26,9 @@ fn status(
     transfer: &TransferStatus,
 ) -> Option<Status> {
     let (icon, text) = if engine_recovering {
-        (Some("status-plug"), "Restarting Engine…")
+        (Some("status-plug"), "Restarting engine…")
     } else if sending_crash_reports {
-        (None, "Sending Crash Report…")
+        (None, "Sending crash report…")
     } else {
         match transfer.kind {
             TransferKind::Failed => (
@@ -48,10 +48,10 @@ fn status(
                     },
                     Some(TransferProgress::Volumes { current, total }) => Status {
                         icon: Some("status-sync"),
-                        label: format!("{current}/{total} volumes"),
+                        label: format!("{current} of {total} volumes"),
                     },
                     _ => {
-                        let message = transfer.message.as_deref().unwrap_or("Synchronizing…");
+                        let message = transfer.message.as_deref().unwrap_or("Syncing…");
                         // A scheduled initialization retry is still in progress.
                         let reason = crate::engine::remote::sync_failure_parts(message)
                             .map_or(message, |(_, cause)| cause);
@@ -92,9 +92,9 @@ impl Shell {
                     .px(sp(8.))
                     .gap(sp(7.))
                     .rounded(sp(8.))
-                    .bg(rgb(0xdfdfdf))
+                    .bg(super::theme::color_or(Role::PanelBackground, gpui::rgb(0xdfdfdf)))
                     .shadow(vec![gpui::BoxShadow {
-                        color: gpui::Hsla::from(rgba(theme.color(Role::Shadow).0)).alpha(1.),
+                        color: super::theme::color_or(Role::Shadow, gpui::black()),
                         offset: gpui::point(px(0.), px(0.)),
                         // GPUI takes Gaussian sigma: Figma's one-point blur maps to 0.5.
                         // Scale continuously so zoom does not quantize the shadow width.
@@ -138,7 +138,7 @@ mod tests {
         }
         transfer.kind = TransferKind::Running;
         transfer.progress = Some(TransferProgress::Volumes { current: 4, total: 4 });
-        assert_eq!(status(false, false, &transfer).expect("running").label, "4/4 volumes");
+        assert_eq!(status(false, false, &transfer).expect("running").label, "4 of 4 volumes");
         transfer.progress = Some(TransferProgress::Connecting { hostname: "ap.test".into() });
         let connecting = status(false, false, &transfer).expect("connecting");
         assert_eq!(connecting.icon, Some("status-connection"));
@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(status(true, false, &transfer).expect("restart").icon, Some("status-plug"));
         assert_eq!(
             status(false, true, &transfer),
-            Some(Status { icon: None, label: "Sending Crash Report…".into() }),
+            Some(Status { icon: None, label: "Sending crash report…".into() }),
         );
         assert_eq!(status(true, true, &transfer).expect("restart").icon, Some("status-plug"));
         transfer.kind = TransferKind::Running;
@@ -245,7 +245,7 @@ mod tests {
                 false,
                 TransferKind::Running,
                 Some(TransferProgress::Volumes { current: 3, total: 4 }),
-                "3/4 volumes",
+                "3 of 4 volumes",
             ),
             (
                 false,
@@ -253,9 +253,9 @@ mod tests {
                 Some(TransferProgress::Connecting { hostname: "ap.test".into() }),
                 "Connecting to ap.test",
             ),
-            (true, TransferKind::Failed, None, "Sending Crash Report…"),
+            (true, TransferKind::Failed, None, "Sending crash report…"),
             (false, TransferKind::Failed, None, "Synchronization failed"),
-            (true, TransferKind::Idle, None, "Sending Crash Report…"),
+            (true, TransferKind::Idle, None, "Sending crash report…"),
         ] {
             host.update(cx, |host, cx| {
                 host.sending_crash_reports = cx.new(|_| sending_crash_reports);

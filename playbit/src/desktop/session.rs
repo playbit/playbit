@@ -15,7 +15,7 @@ fn stop_owner(
     {
         crate::ui::app_control::Reply::Accepted { .. } => Ok(()),
         crate::ui::app_control::Reply::Error { error } => Err(error.into()),
-        _ => Err("The app did not acknowledge Stop".into()),
+        _ => Err("The app didn’t confirm that it stopped.".into()),
     }
 }
 
@@ -53,7 +53,7 @@ fn instance_owner(
     let Reply::InstanceOwners(owners) =
         ipc::call_archive(profile, &Request::InstanceList { session })?.into_owned()?
     else {
-        return Err("The local instance list is unavailable".into());
+        return Err("The list of instances on this Mac is unavailable.".into());
     };
     owners
         .into_iter()
@@ -63,7 +63,7 @@ fn instance_owner(
                 && owner.process.is_some()
         })
         .ok_or_else(|| {
-            "This local instance changed or stopped. Select it again before controlling it.".into()
+            "This instance changed or stopped. Select it again before taking another action.".into()
         })
 }
 

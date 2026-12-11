@@ -63,7 +63,7 @@ fn permission_names_update_buttons_by_account_without_editing_the_acl(
             cx,
         );
         browser.permissions_panel(&current, true, cx);
-        assert_eq!(browser.permission_human_label(source.owner), "Alice (You)");
+        assert_eq!(browser.permission_human_label(source.owner), "Alice (you)");
         for (index, id) in [peer, other].into_iter().enumerate() {
             let (items, _, _) =
                 browser.controls[&format!("grant-subject-{index}")].read(cx).popup_for_test();
@@ -416,7 +416,7 @@ fn owner_row_uses_the_single_configured_grant_and_allows_explicit_upgrade(
     let browser = window.root(cx).unwrap();
     let upgrade = browser.update(cx, |browser, cx| {
         browser.set_account(volume(1).owner, Some("Alice"));
-        assert_eq!(browser.permission_human_label(volume(1).owner), "Alice (You)");
+        assert_eq!(browser.permission_human_label(volume(1).owner), "Alice (you)");
         let mut acl = configured(2);
         acl.grants.push(Grant {
             subject: Subject::Principal(Principal::Human(volume(1).owner)),
@@ -486,8 +486,8 @@ fn owner_row_uses_the_single_configured_grant_and_allows_explicit_upgrade(
         for (_, node) in window.accessibility_nodes_for_test() {
             if matches!(
                 node.label(),
-                Some("Add permission" | "Account" | "Read only" | "Remove permission")
-            ) || matches!(node.value(), Some("Alice (You)" | "Full access"))
+                Some("Add Permission" | "Account" | "Read Only" | "Remove Permission")
+            ) || matches!(node.value(), Some("Alice (you)" | "Full Access"))
             {
                 let bounds = node.bounds().unwrap();
                 assert!(px(bounds.x0 as f32) >= metadata.left());
@@ -676,7 +676,7 @@ fn participants_picker_restores_shared_defaults_and_entry_overrides(cx: &mut gpu
     let add = browser.update(cx, |browser, cx| {
         browser.volume_permissions_panel(true, cx);
         let (items, _, activate) = browser.controls["grant-kind"].read(cx).popup_for_test();
-        assert!(items.iter().any(|item| matches!(item, MenuEntry::Action { id: 4, label, disabled: false, .. } if label == "Session participants")));
+        assert!(items.iter().any(|item| matches!(item, MenuEntry::Action { id: 4, label, disabled: false, .. } if label == "Session Participants")));
         activate
     });
     cx.update(|cx| add(4, cx));

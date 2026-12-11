@@ -15,14 +15,14 @@ test('live app status retains pending or unknown account intent and local action
         pendingAccountRecord: async (kind, account) => {assert.equal(kind,'personal'); assert.equal(account,'fixture'); if(failure) throw Error('IDB failed'); return pending;} });
     vm.runInContext(functions, context);
     await context.refreshAccountPending();
-    assert.match(text,/account synchronization pending/);
+    assert.match(text,/waiting to sync with your account/);
     assert.deepEqual(calls, []);
     context.opened = true;
     await context.refreshAccountPending();
     assert.deepEqual(calls, ['account_changed']);
     assert.equal(context.error.textContent,'Access could not be connected');
     context.showReplication({kind:'live'});
-    assert.match(text,/account synchronization pending/);
+    assert.match(text,/waiting to sync with your account/);
     pending=null; await context.refreshAccountPending();
     assert.equal(text,'Up to date · Shared changes received and saved');
     failure=true; await context.refreshAccountPending();
@@ -61,7 +61,7 @@ test('the signed-in recovery list follows account projections before a guest ope
     assert.equal(joined, false, 'a committed removal wins before its notice reaches the visible row');
     assert.equal(context.invitation.session_id, 'fresh-invitation');
     await context.refreshAccountPending(); assert.equal(rows.children.length, 0);
-    assert.equal(onboarding.children.at(-1).textContent, 'Continue invitation');
+    assert.equal(onboarding.children.at(-1).textContent, 'Continue Invitation');
     removed = false; await context.refreshAccountPending(); assert.equal(rows.children.length, 1);
     await rows.children[0].onclick();
     assert.equal(joined, true); assert.equal(context.invitation.session_id, 'session');
@@ -75,13 +75,13 @@ test('transient reconnect keeps local-save status and terminal failures retain t
         status:value=>text=value,error:{textContent:'Connection lost'}});
     vm.runInContext(functions,context);
     context.showReplication({kind:'reconnecting',stage:'checkpoint',code:'ap-transport',message:'Connection lost'});
-    assert.match(text,/Changes saved on this web browser · Reconnecting/);
+    assert.match(text,/Changes saved in this browser · Reconnecting/);
     assert.equal(context.error.textContent,'');
     assert.match(document.documentElement.dataset.replicationFailure, /^checkpoint:.*\(ap-transport\)$/);
     context.showReplication({kind:'catching_up'});
     assert.match(document.documentElement.dataset.replicationFailure, /^checkpoint:/, 'recovery progress retains the last failure');
-    context.showReplication({kind:'action_required',message:'Sign-in expired. Request another email code'});
-    assert.equal(context.error.textContent,'Sign-in expired. Request another email code');
+    context.showReplication({kind:'action_required',message:'Your sign-in expired. Request another code by email.'});
+    assert.equal(context.error.textContent,'Your sign-in expired. Request another code by email.');
 });
 
 // A healthy replica says nothing about the halted executable. Retain the app's

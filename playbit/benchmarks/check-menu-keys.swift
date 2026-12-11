@@ -62,10 +62,10 @@ eventually("Down must select Copy again") { selected("Copy") }
 key(125)
 eventually("Down must select More") { selected("More") }
 key(124)
-eventually("Right must select Nested action") { selected("Nested action") }
+eventually("Right must select Nested action") { selected("Nested Action") }
 key(123)
 eventually("Left must restore parent and close child") {
-    selected("More") && find(app,kAXMenuItemRole,"Nested action") == nil
+    selected("More") && find(app,kAXMenuItemRole,"Nested Action") == nil
 }
 key(53)
 eventually("Escape must dismiss") { windowCount() == originalWindows }

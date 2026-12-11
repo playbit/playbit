@@ -154,7 +154,19 @@ fn present(worker: Rc<RefCell<worker::Worker>>, focus_window: bool) -> std::io::
                 return;
             }
             if quit_acknowledged.get() {
-                cx.reply_to_quit(true).expect("AppKit owns this pending termination request");
+                // The failed owner has finished, or holds only its control
+                // endpoint for tools. Let it release that before AppKit exits
+                // the process; its result was already reported.
+                owner.borrow().request_stop();
+                let completion = owner.borrow().completion();
+                cx.spawn(async move |cx| {
+                    let _ = completion.recv().await;
+                    let _ = cx.update(|cx| {
+                        cx.reply_to_quit(true)
+                            .expect("AppKit owns this pending termination request");
+                    });
+                })
+                .detach();
                 return;
             }
             if let Some(Err(error)) = &*terminal.borrow() {
@@ -170,7 +182,7 @@ fn present(worker: Rc<RefCell<worker::Worker>>, focus_window: bool) -> std::io::
             let acknowledged = quit_acknowledged.clone();
             cx.spawn(async move |cx| {
                 let result = completion.recv().await.unwrap_or_else(|_| {
-                    Err("The app owner stopped without confirming its accepted work.".into())
+                    Err("The app stopped before confirming whether it finished its work.".into())
                 });
                 let _ = cx.update(|cx| {
                     let drained = result.is_ok();

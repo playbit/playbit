@@ -87,7 +87,7 @@ interface HostExports extends GuestHost, WorkExports {
     pb_blob_hash_finish: (id: number) => number;
     pb_blob_hash_close: (id: number) => number;
     pb_bloblog_checkpoint: (length: number) => number;
-    pb_bloblog_receive: (length: number) => number;
+    pb_bloblog_receive: (length: number, metadataLength: number) => number;
     pb_web_bloblog_address: (entry: number) => number;
     pb_blob_pending: (length: number) => number;
     pb_blob_acknowledge: (length: number) => number;
@@ -144,7 +144,7 @@ interface HostExports extends GuestHost, WorkExports {
     pb_volume_validate: () => number;
     pb_volume_publish: () => number;
     pb_volume_abort: () => number;
-    pb_volume_log_page: (length: number) => number;
+    pb_volume_log_page: (length: number, metadataLength: number) => number;
     pb_volume_log_validate: () => number;
     pb_catalog_page: (length: number) => number;
     pb_upload_catalog_page: (length: number) => number;
@@ -205,7 +205,7 @@ interface Step {
 }
 function replicaStep(current: () => boolean): Step {
     const step: Step = (callback, cleanup = false) => localStep(() => {
-        if (!cleanup && !current()) throw failure('replica-gap', 'Replica synchronization retired');
+        if (!cleanup && !current()) throw failure('replica-gap', 'Replica synchronization ended.');
         return callback();
     });
     step.replicaCurrent = current;
@@ -255,7 +255,7 @@ function secondaryBase(): number {
 // Reserve the pair before the first await and serialize two opens of the same volume.
 async function withSecondaryMount(id: string, open: (base: number) => Promise<void>): Promise<void> {
     while (openingMounts.has(id)) await openingMounts.get(id)!.finished;
-    if (closed || closing) throw new Error('Volume preparation retired');
+    if (closed || closing) throw new Error('Volume preparation ended.');
     const base = personalSlots.get(id) ?? automaticSlots.get(id)?.base ?? secondaryBase();
     let release!: () => void;
     const finished = new Promise<void>(resolve => { release = resolve; });
@@ -324,8 +324,8 @@ function ap(method: string, ...args: unknown[]): Promise<unknown> {
         }
     }
     const advisory = advisoryOperation(method, args[0] as ApOperation | undefined);
-    if (advisory && advisoryPending.has(advisory)) return Promise.reject(failure('ap-capacity', 'An advisory AP request is already pending'));
-    if (!advisory && apPending.size - advisoryPending.size >= 64 && method !== 'channelConsumed') return Promise.reject(new Error("Runtime AP request capacity exceeded"));
+    if (advisory && advisoryPending.has(advisory)) return Promise.reject(failure('ap-capacity', 'An advisory sync service request is already pending'));
+    if (!advisory && apPending.size - advisoryPending.size >= 64 && method !== 'channelConsumed') return Promise.reject(new Error("Runtime sync service request capacity exceeded"));
     if (advisory) advisoryPending.add(advisory);
     const id = ++apSequence;
     return new Promise((resolve, reject) => { apPending.set(id, { method, advisory, resolve, reject }); self.postMessage({ ap: { id, method, args } }); });
@@ -371,7 +371,7 @@ let activeDatabaseStream: { current(): boolean; close(): Promise<unknown> } | un
 let preparationReady: MessageChannel | undefined;
 let preparationContinuation: { resume(): void; promise: Promise<void> } | undefined;
 function yieldPreparation(): Promise<void> {
-    if (closing || closed) return Promise.reject(new Error('Volume preparation retired'));
+    if (closing || closed) return Promise.reject(new Error('Volume preparation ended.'));
     if (preparationContinuation) return preparationContinuation.promise;
     if (!preparationReady) {
         preparationReady = new MessageChannel();
@@ -388,7 +388,7 @@ const hex = (bytes: Iterable<number> | ArrayLike<number>) => Array.from(bytes, b
 const random = (length: number) => crypto.getRandomValues(new Uint8Array(length));
 const checked = (memory: WebAssembly.Memory, pointer: number, length: number) => {
     pointer >>>= 0; length >>>= 0;
-    if (length > 2 * 1024 * 1024 || pointer + length > memory.buffer.byteLength) throw new Error("Guest memory bounds");
+    if (length > 2 * 1024 * 1024 || pointer + length > memory.buffer.byteLength) throw new Error("The operation exceeds the app’s memory bounds.");
     return new Uint8Array(memory.buffer, pointer, length);
 };
 const bundleFiles = new Map<number, FileSystemSyncAccessHandle>();
@@ -414,8 +414,8 @@ function storageImports() {
         for (const [address, value] of namedSlots) if (value === slot) namedSlots.delete(address);
     }, engine_panic: (pointer: number, length: number) => {
         const report = decoder.decode(checked(host.exports.memory, pointer, Math.min(length, 8192)));
-        engineFailure = new Error("Playbit stopped unexpectedly. Restart Playbit to continue. The last action may have completed and will not be repeated automatically.");
-        console.error(report, new Error("Engine panic").stack?.slice(0, 4096));
+        engineFailure = new Error("Playbit stopped unexpectedly. Restart it to continue. Before repeating your last action, check whether it finished.");
+        console.error(report, new Error("Playbit’s engine stopped unexpectedly.").stack?.slice(0, 4096));
         closed = true;
         self.postMessage({ engineFailure: engineFailure.message });
         // Do not run rollback/cleanup against failed Wasm.
@@ -427,7 +427,7 @@ function storageImports() {
 }
 
 function guestMemory() {
-    if (!guest) throw new Error("The app is stopped; reload the page to restart it");
+    if (!guest) throw new Error("The app stopped. Reload the page to restart it.");
     return guest.exports.memory;
 }
 // The web browser owns the Wasm instance. Never enter a partially executed instance
@@ -436,7 +436,7 @@ async function enterGuest() {
     if (engineFailure) throw engineFailure;
     if (guestFailure) throw guestFailure;
     const current = guest;
-    if (!current) throw new Error("The app is stopped; reload the page to restart it");
+    if (!current) throw new Error("The app stopped. Reload the page to restart it.");
     operations.queueWake();
     if (current.deadline && !current.deadline.canEnter(events.length !== 0)) return;
     guestWork.beginTurn();
@@ -553,7 +553,7 @@ const operations = guestOperations({
     log: text => { logs.push(text); if (logs.length > 256) logs.shift(); },
     submit: bytes => { scene = decodeScene(bytes, scene); },
     files: () => files,
-    fileFailure: error => { logs.push(String(error).slice(0, 512)); if (logs.length > 256) logs.shift(); self.postMessage({ guestFailure: 'Private file cleanup failed. Reload to retry cleanup.' }); },
+    fileFailure: error => { logs.push(String(error).slice(0, 512)); if (logs.length > 256) logs.shift(); self.postMessage({ guestFailure: 'Playbit couldn’t finish cleaning up private files. Reload the page to try again.' }); },
     execute: async callback => {
         for (let attempt = 0; attempt < 3; attempt++) {
             const result = await authorizedStep(callback);
@@ -588,9 +588,10 @@ async function appendLog(prepared: Uint8Array<ArrayBuffer>, appendId: Uint8Array
 }
 function logPageHasEntries(bytes: Uint8Array<ArrayBuffer>): boolean {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const cursor = view.getUint32(0, true);
-    if (cursor > 104 || bytes.length < cursor + 9) throw new AbiError(-12);
-    return view.getUint32(5 + cursor, true) !== 0;
+    if (bytes.length < 17) throw new AbiError(-12);
+    const cursor = Number(view.getBigUint64(0, true));
+    if (cursor > 104 || bytes.length < cursor + 17) throw new AbiError(-12);
+    return view.getBigUint64(9 + cursor, true) !== 0n;
 }
 async function readLog(entry: Uint8Array<ArrayBuffer>, read: () => Promise<Uint8Array<ArrayBuffer>>): Promise<Uint8Array<ArrayBuffer>> {
     let page = await read();
@@ -613,10 +614,12 @@ async function readLog(entry: Uint8Array<ArrayBuffer>, read: () => Promise<Uint8
         const response = await ap('request', { op: 'get_bloblog', operation_id: encodeId(random(16)),
             session_id: personal ? null : profile.session.id, build_id: personal ? null : profile.session.resolved_build_id,
             volume_id: volume, log_id: database, cursor, required_features: ['bloblog-append-v1'] }, status.connectionCount).catch(() => { throw new AbiError(-5); });
-        const received = bloblogPage(response.data, volume, database);
-        if (received.page.more && (!received.page.entries.length || received.page.cursor === cursor)) throw new AbiError(-12);
-        const input = encoder.encode(`{"address":${JSON.stringify({ volume, database })},"receipt":${decoder.decode(received.bytes)}}`);
-        await authorizedStep(() => { hostInput(input); hostOutput(host.exports.pb_bloblog_receive(input.length)); });
+        const received = bloblogPage(response.data, volume, database, true);
+        if (received.page.more && received.page.cursor === cursor) throw new AbiError(-12);
+        await authorizedStep(() => {
+            const length = hostInput(received.bytes, response.bloblogBatch);
+            hostOutput(host.exports.pb_bloblog_receive(length, received.bytes.length));
+        });
         page = await read();
         if (logPageHasEntries(page) || !received.page.more) return page;
         cursor = received.page.cursor;
@@ -653,15 +656,15 @@ async function drainGuest(accepted: Promise<unknown>) {
     while (guestWork.pending || operations.data.waiting) {
         if (accountAuthority()) throw unsupportedAccount();
         if (guestFailure) throw guestFailure;
-        if (guestWork.failed) throw new Error("Some accepted work failed. Review the app before closing it.");
+        if (guestWork.failed) throw new Error("The app couldn’t finish some of its work. Review it before closing it.");
         if (operations.data.waiting && !events.length) await operations.data.wait();
         await localStep(async () => {
             operations.data.flushReady();
             if (guest && events.length) await enterGuest();
         });
-        if (guestWork.pending && !operations.data.waiting && !events.length) throw new Error("The app did not finish its accepted work. It remains open for review.");
+        if (guestWork.pending && !operations.data.waiting && !events.length) throw new Error("The app couldn’t finish its work and is still open for review.");
     }
-    if (operations.data.failed) throw new Error("Some accepted work failed. Review the app before closing it.");
+    if (operations.data.failed) throw new Error("The app couldn’t finish some of its work. Review it before closing it.");
 }
 
 function hostOutput(length: number) {
@@ -672,11 +675,15 @@ function hostOutput(length: number) {
     }
     return checked(host.exports.memory, host.exports.pb_output(), length).slice();
 }
-function hostInput(bytes: Uint8Array) {
-    const pointer = host.exports.pb_input(bytes.length);
-    if (!pointer) throw new Error("App exceeds web memory limits");
+function hostInput(bytes: Uint8Array, batch?: Uint8Array): number {
+    const length = bytes.length + (batch?.length ?? 0);
+    const pointer = host.exports.pb_input(length);
+    if (!pointer) throw new Error("This app needs more memory than Playbit can use in a browser.");
     // Package bytes stay in OPFS; executable and guest syscall buffers have separate caps.
-    new Uint8Array(host.exports.memory.buffer, pointer, bytes.length).set(bytes);
+    const input = new Uint8Array(host.exports.memory.buffer, pointer, length);
+    input.set(bytes);
+    if (batch) input.set(batch, bytes.length);
+    return length;
 }
 function blobKey(volume: string) {
     const keys = volume === profile.root.id ? profile.root_credentials
@@ -741,7 +748,7 @@ function initializeBlobs(): RuntimeBlobs {
     });
 }
 function fileYield(): Promise<void> {
-    if (closed) return Promise.reject(new Error('File worker retired'));
+    if (closed) return Promise.reject(new Error('File worker ended.'));
     if (fileContinuation) return fileContinuation.promise;
     if (!fileReady) {
         fileReady = new MessageChannel();
@@ -786,7 +793,7 @@ function finishInitialVolume(initial: PreparedVolume | undefined): void {
 async function reclaimVolume(volume: string): Promise<void> {
     const { directory, publication } = storageFor(volume);
     await publication.reclaim(directory, volume, (database, generation) => {
-        if (closed || closing) throw new Error('Volume cleanup retired');
+        if (closed || closing) throw new Error('Volume cleanup ended.');
         const input = encoder.encode(JSON.stringify({ volume, database })); hostInput(input);
         const retained: unknown = JSON.parse(decoder.decode(hostOutput(host.exports.pb_database_retained_generation(input.length))));
         if (retained !== null && (typeof retained !== 'string' || !validId(retained, 16))) throw new Error('Invalid retained backing generation');
@@ -821,7 +828,7 @@ async function openNamedBacking(volume: InvitationVolume, database: DatabaseId, 
     if (typeof backing.ready !== 'boolean' || backing.generation !== null && !validId(backing.generation, 16)) throw new Error('Invalid backing location');
     const generation = backing.generation ?? controlsGeneration;
     const file = await (await publication.file(directory, volume.id, generation, database, !backing.ready)).createSyncAccessHandle();
-    if (closing || closed) { file.close(); throw new Error('Database preparation retired'); }
+    if (closing || closed) { file.close(); throw new Error('Database preparation ended.'); }
     if (publication.current(volume.id) !== controlsGeneration) { file.close(); throw new LocalVolumeChanged(); }
     stores.set(slot, await openStore(file, publication.epoch(volume.id)));
     try {
@@ -1139,7 +1146,7 @@ async function saveProfile() {
     try {
         requireStorageFormat();
         const bytes = encoder.encode(JSON.stringify(profile));
-        if (file.write(bytes) !== bytes.length) throw new Error("Could not retain web session");
+        if (file.write(bytes) !== bytes.length) throw new Error("Playbit couldn’t save this browser session.");
         file.truncate(bytes.length); file.flush();
     } finally { file.close(); }
 }
@@ -1157,7 +1164,7 @@ async function withDatabaseTransfer<T>(operation: () => Promise<T>, current = ()
     try { return await transfer; } finally { pendingDatabaseTransfers--; }
 }
 function requireCurrentTransfer(current: () => boolean): void {
-    if (closed || closing || !current()) throw failure('replica-gap', 'Database synchronization retired');
+    if (closed || closing || !current()) throw failure('replica-gap', 'Database synchronization ended.');
 }
 async function transferDatabase(volume: InvitationVolume | null, database: DatabaseId, direction: "pull" | "push",
     version: string | undefined, step: Step, current: () => boolean, preparedSlot?: number, entry_scope?: string, recoveryFences?: Set<string>) {
@@ -1287,7 +1294,7 @@ async function synchronize(bootstrap = false, step: Step = callback => callback(
 }
 async function synchronizeOrdinaryVolume(volume: InvitationVolume, label: string, push: boolean, step: Step, current = () => !closed && !closing): Promise<void> {
     const sync = (database: DatabaseId, direction: "pull" | "push") => syncDatabase(volume, database, direction, undefined, step, current);
-    if (!volume.share_key_with_service) throw new Error(`The key for ${volume.name || 'this volume'} is not shared with AP. Catch-up requires an authorized online peer; web peer catch-up is not available yet`);
+    if (!volume.share_key_with_service) throw new Error(`The key for ${volume.name || 'this volume'} hasn’t been shared with Playbit’s servers. An authorized device must be online to share the data. This browser can’t get it directly from that device.`);
     const fenced = await step(() => {
         const bytes = encoder.encode(JSON.stringify(volume.id)); hostInput(bytes);
         return JSON.parse(decoder.decode(hostOutput(host.exports.pb_authority_refresh_required(bytes.length))));
@@ -1392,7 +1399,7 @@ async function captureVolumeSnapshot(volume: InvitationVolume, label: string, st
                 engineFailure = error; closed = true; self.postMessage({ engineFailure: error.message }); throw error;
             }
             if (!(error instanceof LocalVolumeChanged) && (error as { hostStatus?: number }).hostStatus !== -10) throw error;
-            if (attempt === 2) throw new Error("Volume source kept changing during bootstrap; retry when its writers are quiet");
+            if (attempt === 2) throw new Error("The volume kept changing during setup. Try again when other apps have finished writing to it.");
         } finally {
             try { if (!closed) await step(() => host.exports.pb_volume_abort(), true); }
             finally {
@@ -1430,9 +1437,10 @@ async function pullPreparedLog(volume: InvitationVolume, log: DatabaseId, step: 
             session_id: personal ? null : profile.session.id, build_id: personal ? null : profile.session.resolved_build_id,
             volume_id: volume.id, log_id: log, cursor });
         const received = bloblogPage(response.data, volume.id, log);
-        if (received.page.more && (!received.page.entries.length || received.page.cursor === cursor)) throw new Error('Append-log page made no progress');
+        if (received.page.more && received.page.cursor === cursor) throw new Error('Append-log page made no progress');
         await step(() => {
-            hostInput(received.bytes); const applied = JSON.parse(decoder.decode(hostOutput(host.exports.pb_volume_log_page(received.bytes.length))));
+            const length = hostInput(received.bytes, response.bloblogBatch);
+            const applied = JSON.parse(decoder.decode(hostOutput(host.exports.pb_volume_log_page(length, received.bytes.length))));
             if (applied !== received.page.cursor) throw new Error('Append-log cursor admission differs');
         });
         cursor = received.page.cursor;
@@ -1460,7 +1468,7 @@ function replicaRecord(volume: string): InvitationVolume {
 async function catchUpLog(volume: string, database: DatabaseId, current: () => boolean): Promise<void> {
     volume = replicaAddress(volume).volume;
     const record = replicaRecord(volume);
-    const step: Step = callback => localStep(() => { if (!current()) throw new Error('Log recovery retired'); return callback(); });
+    const step: Step = callback => localStep(() => { if (!current()) throw new Error('Log recovery ended.'); return callback(); });
     await openNamed(record, database);
     let cursor: string | null;
     try {
@@ -1479,11 +1487,12 @@ async function catchUpLog(volume: string, database: DatabaseId, current: () => b
             volume_id: volume, log_id: database, cursor });
         // Live append receipt admits each immutable page independently. A
         // moving source does not invalidate earlier authorized append identities.
-        const received = bloblogPage(response.data, volume, database);
-        if (received.page.more && (!received.page.entries.length || received.page.cursor === cursor)) throw new Error('Append-log recovery made no progress');
-        const address = JSON.stringify({ volume, database });
-        const bytes = encoder.encode(`{"address":${address},"receipt":${decoder.decode(received.bytes)}}`);
-        await step(() => { hostInput(bytes); hostOutput(host.exports.pb_bloblog_receive(bytes.length)); });
+        const received = bloblogPage(response.data, volume, database, true);
+        if (received.page.more && received.page.cursor === cursor) throw new Error('Append-log recovery made no progress');
+        await step(() => {
+            const length = hostInput(received.bytes, response.bloblogBatch);
+            hostOutput(host.exports.pb_bloblog_receive(length, received.bytes.length));
+        });
         cursor = received.page.cursor; if (!received.page.more) break;
     }
 }
@@ -1523,12 +1532,12 @@ async function openPreparedBacking(prepared: PreparedVolume, database: DatabaseI
     const { directory, publication } = storageFor(prepared.volume);
     publication.check(prepared);
     const file = await (await publication.file(directory, prepared.volume, prepared.generation, database, true)).createSyncAccessHandle();
-    if (closing || closed) { file.close(); throw new Error('Volume preparation retired'); }
+    if (closing || closed) { file.close(); throw new Error('Volume preparation ended.'); }
     stores.set(slot, await openStore(file));
 }
 async function openStore(file: FileSystemSyncAccessHandle, fence?: VolumeWriteEpoch): Promise<OpfsStore> {
     const store = await OpfsStore.open(file, storageResources!, yieldPreparation, fence);
-    if (closing || closed) { store.close(); throw new Error('Database preparation retired'); }
+    if (closing || closed) { store.close(); throw new Error('Database preparation ended.'); }
     return store;
 }
 async function* preparedCatalog(copy_local: boolean, step: Step): AsyncGenerator<[DatabaseId, 'kvdb' | 'blob_log']> {
@@ -1679,7 +1688,7 @@ async function openPersonalMount(id: string, base: number, step: Step): Promise<
 async function pullPersonal(session: InvitationSession, grants: PersonalGrant[], step: Step) {
     grants = validateSelection(grants, personalCatalog);
     if (grants.some(grant => !personalSlots.has(grant.volume))) {
-        throw new Error("Personal volume access changed. Choose its access again to load the new volume");
+        throw new Error("Personal volume access changed. Choose its access again to load the new volume.");
     }
     // Pulling an app update must never install its captured grants. The host
     // checks current session consent and its revision throughout preparation.
@@ -1687,7 +1696,7 @@ async function pullPersonal(session: InvitationSession, grants: PersonalGrant[],
     const volumes = [...personalSlots.keys()].filter(id => grants.some(grant => grant.volume === id))
         .map(id => personalCatalog.find(item => item.volume.id === id)!.volume);
     for (const volume of volumes) {
-        if (!volume.share_key_with_service) throw new Error(`The key for ${volume.name || 'this personal volume'} is not shared with AP. Open it in Playbit while an authorized peer is online`);
+        if (!volume.share_key_with_service) throw new Error(`The key for ${volume.name || 'this personal volume'} hasn’t been shared with Playbit’s servers. Open the volume in the Playbit app while an authorized device is online.`);
         await pullVolumeSnapshot(volume, volume.name || "personal data", step, { session, grants });
     }
     await saveProfile();
@@ -1730,7 +1739,7 @@ async function refreshPersonal(latest?: PersonalSelections) {
         // newly selected volume is an explicit host operation, never input I/O.
         const retained = grants.filter(grant => personalSlots.has(grant.volume));
         selectPersonal(profile.session.id, retained);
-        if (retained.length !== grants.length) throw new Error("Personal volume access changed. Choose its access again to load the new volume");
+        if (retained.length !== grants.length) throw new Error("Personal volume access changed. Choose its access again to load the new volume.");
     }
     selections = latest;
 }
@@ -1852,7 +1861,7 @@ async function prepareBundle(source: AsyncIterable<Uint8Array> | undefined, sess
         }
         if (metadata.unsupported_host_features.length) {
             unsupported = true;
-            throw failure("unsupported", `This app needs an unsupported host feature: ${metadata.unsupported_host_features[0]}. Its package is retained`);
+            throw failure("unsupported", `This app requires a feature this browser doesn’t support: ${metadata.unsupported_host_features[0]}. The app package is still saved.`);
         }
         if (!Number.isSafeInteger(metadata.length) || metadata.length < 0 || metadata.length > MAX_PACKAGE_WASM_BYTES) throw new Error('Wasm executable exceeds 64 MiB');
         const identity = await authenticateBundle(slot, metadata, sessionId, expectedApp, admission);
@@ -1925,7 +1934,7 @@ function checkUpdate(retry = false) {
                     const latest = await personalSelections(profile.account);
                     if (JSON.stringify(latest[candidate.id] ?? []) !== JSON.stringify(preparedGrants)
                         || JSON.stringify(activeGrants) !== JSON.stringify(preparedGrants)) {
-                        throw new Error("Personal volume access changed while preparing the update. Review its access again");
+                        throw new Error("Personal volume access changed while Playbit was preparing the update. Review access again.");
                     }
                     selections = latest;
                     adoptSession(candidate, true);
@@ -1944,7 +1953,7 @@ function checkUpdate(retry = false) {
             await preparation;
         } catch (failure) {
             if (!closed) await localStep(async () => {
-                updateState({ kind: "failed", build_id: candidate?.resolved_build_id, message: `Update needs attention: ${(failure as Error).message}` });
+                updateState({ kind: "failed", build_id: candidate?.resolved_build_id, message: `Playbit couldn’t complete the update: ${(failure as Error).message}` });
                 await saveProfile();
             });
         }
@@ -1958,7 +1967,7 @@ function checkUpdate(retry = false) {
             surfaceDeferred = false;
             if (!closed && !closing) self.postMessage({ surfaceReady: true });
         }
-    }).catch(failure => { if (!closed) updateState({ kind: "failed", message: `Update state could not be saved: ${failure.message}` }); })
+    }).catch(failure => { if (!closed) updateState({ kind: "failed", message: `Playbit couldn’t save the update status: ${failure.message}` }); })
         .finally(() => {
             updateTask = null;
             if ((resumeReplication || recoveryPending) && !closed) void connectReplication();
@@ -1995,7 +2004,7 @@ async function openStorageResources(): Promise<OpfsResources> {
 // Run on a one-shot worker. An empty comparison tree makes the ordinary AP
 // pull visit every record. The inspected journal is discarded after validation.
 async function readRecoveryFences(account: string, secret: Uint8Array<ArrayBuffer>): Promise<string[]> {
-    if (profile || accountReplica || recoveryList) throw Error('Recovery needs an idle worker');
+    if (profile || accountReplica || recoveryList) throw Error('Wait for the background process to finish its current work before starting recovery.');
     await requireAccountAuthority(account);
     const cipher = await accountCipher(account, secret);
     if ((await ap('connect')).account !== account) throw Error('Recovery connection belongs to another account');
@@ -2033,7 +2042,7 @@ async function readRecoveryFences(account: string, secret: Uint8Array<ArrayBuffe
 function watchRecoveryList(account: string): void {
     if (!validId(account, 16) || profile || closed || closing) throw Error('Invalid recovery account');
     if (recoveryList) {
-        if (recoveryList.account !== account) throw Error('Recovery account changed');
+        if (recoveryList.account !== account) throw Error('The account you’re recovering has changed');
         return;
     }
     const stop = new AbortController();
@@ -2059,9 +2068,9 @@ function watchRecoveryList(account: string): void {
     recoveryList = { account, stop, task };
 }
 async function open(args: RuntimeOpenArgs) {
-    if (windowObjectId === 0xffff_ffff) throw new Error("Guest window IDs exhausted");
+    if (windowObjectId === 0xffff_ffff) throw new Error("Playbit has run out of app window IDs.");
     windowObjectId++;
-    if (recoveryList) throw Error('The recovery list must close before opening a guest');
+    if (recoveryList) throw Error('Close the recovery list before opening an app.');
     const started = performance.now();
     const installation = await installationIdentity();
     progress("Opening local session storage…");
@@ -2079,7 +2088,7 @@ async function open(args: RuntimeOpenArgs) {
         if (profileFile.getSize()) {
             const bytes = new Uint8Array(profileFile.getSize()); profileFile.read(bytes);
             try { profile = JSON.parse(decoder.decode(bytes)); }
-            catch { throw new Error("Corrupt local profile"); }
+            catch { throw new Error("This browser’s local Playbit profile is damaged."); }
         }
     } finally { profileFile.close(); }
     if (profile?.session.selector.kind === "app") throw failure("unsupported", "App-following sessions are not supported in the browser yet. Open this app in Playbit.");
@@ -2226,7 +2235,7 @@ async function openAccountReplica(step: Step = callback => callback(), account =
     if (accountOpening) { await accountOpening; return false; }
     accountOpening = (async () => {
         const candidate = await AccountReplica.open(account, (name, bytes, current) => localStep(() => {
-            if (closed || closing || !current()) throw Error('Account replica retired');
+            if (closed || closing || !current()) throw Error('Account replica ended.');
             if (bytes) hostInput(bytes);
             return hostOutput((host.exports[name] as HostCall)(...(bytes ? [bytes.length] : []))); // pb_account_* exports.
         }));
@@ -2234,7 +2243,7 @@ async function openAccountReplica(step: Step = callback => callback(), account =
         const store = await openStore(await (await directory.getFileHandle('account.kvdb', { create: true })).createSyncAccessHandle());
         try {
             await step(() => {
-                if (closed || closing) throw Error('Account replica retired');
+                if (closed || closing) throw Error('Account replica ended.');
                 stores.set(0, store);
                 const input = encoder.encode(JSON.stringify({ account, replica_id: replica }));
                 hostInput(input); hostOutput(host.exports.pb_account_open(input.length));
@@ -2309,7 +2318,7 @@ async function offlineRestore(request: Extract<RuntimeRequest, { method: 'offlin
         let revision = epoch.capture();
         if (!current) throw new Error('Volume is unavailable');
         const check = () => {
-            if (closing || closed) throw new Error('Offline edits recovery was canceled');
+            if (closing || closed) throw new Error('Recovery of offline edits was canceled.');
             epoch.check(revision);
         };
         const call = <T>(operation: (length: number) => number, value: unknown): T => {
@@ -2390,7 +2399,7 @@ async function offlineEntries(request: Extract<RuntimeRequest, { method: 'offlin
         const { volume, after } = request.args;
         const epoch = publication.epoch(volume), revision = epoch.capture();
         const check = () => {
-            if (closing || closed) throw new Error('Offline edits read was canceled');
+            if (closing || closed) throw new Error('Playbit stopped reading the offline edits.');
             epoch.check(revision);
         };
         const call = <T>(name: 'pb_recovery_cut' | 'pb_recovery_entries', value: unknown): T => {
@@ -2656,14 +2665,14 @@ function connectReplication() {
                         return;
                     }
                     const versions: FileReference[] = await localStep(() => {
-                        if (!current()) throw new Error('File publication retired');
+                        if (!current()) throw new Error('File publication ended.');
                         const bytes = new Uint8Array(16 + head.bytes.length);
                         bytes.set(decodeId(volume));
                         bytes.set(head.bytes, 16); hostInput(bytes);
                         return JSON.parse(decoder.decode(hostOutput(host.exports.pb_blob_publication(bytes.length))));
                     });
                     for (const version of versions) {
-                        if (!current()) throw new Error('File publication retired');
+                        if (!current()) throw new Error('File publication ended.');
                         await blobs.uploadVersion(version);
                     }
                 },
@@ -2782,7 +2791,7 @@ function chooserCatalog(items: unknown): PersonalCatalogEntry[] {
         if (charge > 32 * 1024) throw new Error("Personal volume chooser exceeds its memory limit");
         seen.add(volume.id);
         const previous = personalCatalog.find(old => old.volume.id === volume.id);
-        if (previous && JSON.stringify(previous.credentials) !== JSON.stringify(credentials)) throw new Error("Personal volume credentials changed. Recover this account again");
+        if (previous && JSON.stringify(previous.credentials) !== JSON.stringify(credentials)) throw new Error("The credentials for your personal volumes changed. Recover this account again.");
         return { volume: { id: volume.id, owner: volume.owner, name: volume.name, share_key_with_service: volume.share_key_with_service, personal: true },
             credentials: { database_key: credentials.database_key.slice(), blob_key: credentials.blob_key.slice() } };
     });
@@ -2795,7 +2804,7 @@ async function choosePersonal({ id, args }: { id: number; args: RuntimeSelectPer
     let stoppedReplication = false, retained: PersonalGrant[] | undefined;
     let retainedSelection: PersonalSelection[] | undefined;
     try {
-        if (!managed) throw new Error("Personal volumes require a signed-in session");
+        if (!managed) throw new Error("Sign in to use your personal volumes.");
         const catalog = chooserCatalog(args!.personal), grants = validateSelection(args!.grants, catalog), session = args!.session;
         args = undefined;
         const check = () => {
@@ -2933,7 +2942,7 @@ self.onmessage = ({ data }: MessageEvent<RuntimePageMessage>) => {
         return;
     }
     if (data.method === "input" && (closing || guestUpdating || guestWork.draining)) {
-        self.postMessage({ id: data.id, error: "The app is finishing accepted work. This input was not accepted." });
+        self.postMessage({ id: data.id, error: "The app is finishing work it already started. Your input didn’t go through." });
         return;
     }
     if (data.method === "close") {
@@ -2969,7 +2978,7 @@ self.onmessage = ({ data }: MessageEvent<RuntimePageMessage>) => {
 function validateNativeText(data: Uint8Array): void {
     hostInput(data);
     const status = host.exports.pb_web_validate_text_input(data.length);
-    if (status < 0) throw Object.assign(new Error("Invalid native text edit"), { code: status });
+    if (status < 0) throw Object.assign(new Error("The native text edit is invalid."), { code: status });
 }
 let windowObjectId = 0;
 function validateGuestInput(kind: number, target: number, data: Uint8Array, revision?: number): void {
@@ -2991,7 +3000,7 @@ function validateGuestInput(kind: number, target: number, data: Uint8Array, revi
 function acceptInput(args: Extract<RuntimeRequest, { method: "input" }>["args"]): AcceptedInput {
     if (engineFailure) throw engineFailure;
     if (guestFailure) throw guestFailure;
-    if (!guest || !scene) throw new Error("The app is stopped; reload the page to restart it");
+    if (!guest || !scene) throw new Error("The app stopped. Reload the page to restart it.");
     if (args.data.length > MAX_TEXT_EVENT_BYTES) throw new Error("Guest input exceeds the event limit");
     const data = new Uint8Array(args.data);
     validateGuestInput(args.kind, args.target, data, args.menuRevision);

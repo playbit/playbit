@@ -64,6 +64,60 @@ open target/release/Playbit.app
 Use `pb` from the complete app bundle for [app development](developing-apps.md).
 The package contains the matching project template, Rust API and native SDK.
 
+### Offline mode
+
+For UI work and automation that need no network, start the app with
+`PLAYBIT_OFFLINE_MODE=1` and an isolated profile:
+
+```sh
+profile="$(mktemp -d)/profile"
+open -n -g target/debug/Playbit.app \
+    --env PLAYBIT_OFFLINE_MODE=1 --env "PLAYBIT_PROFILE=$profile"
+```
+
+The app opens without signing in, and its engine never connects to Playbit's
+servers. Update checks and crash-report uploads are off. Local volumes and
+sessions work, and locally available signed apps can run. Anything that needs
+the servers reports that Work Offline is enabled: signing in, joining or
+publishing, synchronized data, and signing packages with `pb bundle`.
+
+Offline mode requires an explicit `PLAYBIT_PROFILE`. On macOS, that profile
+must not be a default profile. Set the same variable for `pb` commands that use
+that profile. Apps opened from Playbit receive the setting. `pb` and apps opened
+any other way, such as from Finder, refuse an engine started with the other
+setting. Reopening Playbit with the other setting replaces its engine.
+
+### Automated sign-in
+
+Automation can complete Playbit's sign-in form at launch, for example to sign
+a fresh profile in to a test account without typing:
+
+```sh
+profile="$(mktemp -d)/profile"
+open -n target/debug/Playbit.app --env "PLAYBIT_PROFILE=$profile" \
+    --env "PLAYBIT_ACCOUNT_FILE=$account_file" \
+    --env PLAYBIT_ACCEPT_USER_AGREEMENT=yes \
+    --env "PLAYBIT_DISPLAY_NAME=Test Person"
+```
+
+- `PLAYBIT_ACCOUNT_FILE` names a regular file, readable only by its owner
+  (`chmod 600`), with a JSON object containing `email` and `account_key`
+  strings. Other fields are ignored. A signed-out profile signs in with them
+  and unlocks its data, as when both are entered in the form. A profile that
+  is already signed in keeps its account.
+- `PLAYBIT_ACCEPT_USER_AGREEMENT=yes` accepts the
+  [user agreement](https://playbit.app/help/user-agreement/1/) included with
+  the app, for an account that has not accepted it. Set it only after reading
+  the agreement.
+- `PLAYBIT_DISPLAY_NAME` names an account that has no display name.
+
+Each setting fills and submits its screen once. If that attempt fails, the
+form shows the error and waits for a person. The settings apply only to the
+sign-in form for the profile's state at launch: after signing out, sign in
+with the form. Playbit refuses to open if a setting is invalid, or if any is
+combined with `PLAYBIT_OFFLINE_MODE=1`. The account key is a credential:
+Playbit never shows it or includes it in errors.
+
 ## Tests and lint
 
 Install the Wasm target once, then run the suite directly. Cargo builds and embeds

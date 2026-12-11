@@ -59,7 +59,7 @@ export class WebSocketTransport implements ApTransport {
     close(): void {
         if (this.ended) return;
         this.ended = true;
-        this.rejectReady(new Error("AP WebSocket closed"));
+        this.rejectReady(new Error("Sync service WebSocket closed"));
         for (const stream of this.streams.values()) {
             stream.queue = [];
             stream.readWake?.(); stream.writeWake?.();
@@ -70,10 +70,10 @@ export class WebSocketTransport implements ApTransport {
     }
 
     private send(kind: number, id: number, body?: Uint8Array): void {
-        if (this.ended) throw new Error("AP WebSocket closed");
+        if (this.ended) throw new Error("Sync service WebSocket closed");
         if (this.socket.bufferedAmount + 5 + (body?.length ?? 0) > 2 * 1024 * 1024) {
             this.close();
-            throw new Error("AP WebSocket output limit");
+            throw new Error("Sync service WebSocket output limit");
         }
         this.socket.send(packet(kind, id, body));
     }
@@ -83,7 +83,7 @@ export class WebSocketTransport implements ApTransport {
     }
 
     private receive(value: unknown): void {
-        if (!(value instanceof ArrayBuffer) || value.byteLength < 5 || value.byteLength > CHUNK + 5) throw new Error("Invalid AP WebSocket packet");
+        if (!(value instanceof ArrayBuffer) || value.byteLength < 5 || value.byteLength > CHUNK + 5) throw new Error("Invalid sync service WebSocket packet");
         const bytes = new Uint8Array(value), kind = bytes[0], id = new DataView(value).getUint32(1, true);
         const body = bytes.subarray(5);
         if (id === 0 && kind === CREDIT && body.length === 4) {
@@ -93,27 +93,27 @@ export class WebSocketTransport implements ApTransport {
             for (const stream of this.streams.values()) stream.writeWake?.();
             return;
         }
-        if (!id || id >= this.nextId || kind < DATA || kind > CREDIT) throw new Error("Invalid AP WebSocket stream");
+        if (!id || id >= this.nextId || kind < DATA || kind > CREDIT) throw new Error("Invalid sync service WebSocket stream");
         if ((kind === DATA && !body.length) || ((kind === FIN || kind === STOP) && body.length)
-            || (kind === CREDIT && body.length !== 4)) throw new Error("Invalid AP WebSocket packet");
+            || (kind === CREDIT && body.length !== 4)) throw new Error("Invalid sync service WebSocket packet");
         const stream = this.streams.get(id);
         // FIN/STOP/credit can cross in flight while both halves retire.
         if (kind === DATA) {
-            if (body.length > this.receiveCredit) throw new Error("AP WebSocket exceeded connection credit");
+            if (body.length > this.receiveCredit) throw new Error("Sync service WebSocket exceeded connection credit");
             this.receiveCredit -= body.length;
         }
         if (!stream) { if (kind === DATA) this.returnConnectionCredit(body.length); return; }
         if (kind === DATA) {
-            if (stream.receivedFin || body.length > stream.receiveCredit) throw new Error("AP WebSocket exceeded credit");
+            if (stream.receivedFin || body.length > stream.receiveCredit) throw new Error("Sync service WebSocket exceeded credit");
             stream.receiveCredit -= body.length;
             if (!stream.cancelled) {
-                if (stream.queue.length >= 256) throw new Error("AP WebSocket fragment limit");
+                if (stream.queue.length >= 256) throw new Error("Sync service WebSocket fragment limit");
                 stream.queue.push(body);
             }
             if (stream.cancelled) this.returnConnectionCredit(body.length);
             stream.readWake?.();
         } else if (kind === FIN) {
-            if (stream.receivedFin) throw new Error("Duplicate AP WebSocket FIN");
+            if (stream.receivedFin) throw new Error("Duplicate sync service WebSocket FIN");
             stream.receivedFin = true;
             stream.readWake?.();
         } else if (kind === STOP) {
@@ -122,7 +122,7 @@ export class WebSocketTransport implements ApTransport {
             stream.writeWake?.();
         } else {
             const credit = new DataView(value).getUint32(5, true);
-            if (!credit || stream.sendCredit + credit > WINDOW) throw new Error("Invalid AP WebSocket credit");
+            if (!credit || stream.sendCredit + credit > WINDOW) throw new Error("Invalid sync service WebSocket credit");
             stream.sendCredit += credit;
             stream.writeWake?.();
         }
@@ -147,7 +147,7 @@ export class WebSocketTransport implements ApTransport {
 
     async createBidirectionalStream(): Promise<{ readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> }> {
         await this.ready;
-        if (this.ended || this.streams.size >= MAX_STREAMS || this.nextId > 0xffffffff) throw new Error("AP WebSocket stream limit or closure");
+        if (this.ended || this.streams.size >= MAX_STREAMS || this.nextId > 0xffffffff) throw new Error("Sync service WebSocket stream limit or closure");
         const stream: Stream = { id: this.nextId++, queue: [], receiveCredit: WINDOW, sendCredit: WINDOW,
             receivedFin: false, sentFin: false, cancelled: false, stopped: false };
         this.streams.set(stream.id, stream);
@@ -158,7 +158,7 @@ export class WebSocketTransport implements ApTransport {
                     await new Promise<void>(resolve => { stream.readWake = resolve; });
                     stream.readWake = undefined;
                 }
-                if (this.ended) throw new Error("AP WebSocket closed");
+                if (this.ended) throw new Error("Sync service WebSocket closed");
                 if (stream.cancelled) return;
                 const bytes = stream.queue.shift();
                 if (bytes) {
@@ -188,7 +188,7 @@ export class WebSocketTransport implements ApTransport {
                         await new Promise<void>(resolve => { stream.writeWake = resolve; });
                         stream.writeWake = undefined;
                     }
-                    if (this.ended || stream.stopped || stream.sentFin) throw new Error("AP WebSocket writer closed");
+                    if (this.ended || stream.stopped || stream.sentFin) throw new Error("Sync service WebSocket writer closed");
                     const count = Math.min(CHUNK, stream.sendCredit, this.sendCredit, bytes.length - offset);
                     this.send(DATA, stream.id, bytes.subarray(offset, offset + count));
                     stream.sendCredit -= count; this.sendCredit -= count; offset += count;
@@ -220,11 +220,11 @@ export class WebApTransport implements ApTransport {
                 await this.establish(this.selected, timeout);
             } catch {
                 this.selected?.close();
-                if (this.ended) throw new Error("AP transport closed");
+                if (this.ended) throw new Error("Sync service transport closed");
                 this.selected = webSocket();
                 await this.establish(this.selected, 7000);
             }
-            if (this.ended) throw new Error("AP transport closed");
+            if (this.ended) throw new Error("Sync service transport closed");
             this.selected.closed.then(() => this.close(), () => this.close());
         })().catch(error => { this.close(); throw error; });
         this.ready.catch(() => {});
@@ -235,8 +235,8 @@ export class WebApTransport implements ApTransport {
         transport.closed.catch(() => {});
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-            await Promise.race([transport.ready, this.closed.then(() => { throw new Error("AP transport closed"); }),
-                new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("AP connection timed out")), milliseconds); })]);
+            await Promise.race([transport.ready, this.closed.then(() => { throw new Error("Sync service transport closed"); }),
+                new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("The connection to the sync service timed out.")), milliseconds); })]);
         } finally { clearTimeout(timer); }
     }
 
@@ -247,7 +247,7 @@ export class WebApTransport implements ApTransport {
 
     async createBidirectionalStream() {
         await this.ready;
-        if (this.ended || !this.selected) throw new Error("AP transport closed");
+        if (this.ended || !this.selected) throw new Error("Sync service transport closed");
         return this.selected.createBidirectionalStream();
     }
 }

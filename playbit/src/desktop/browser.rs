@@ -32,7 +32,7 @@ pub(super) use panes::upper_height;
 mod tests;
 
 pub(super) const MIN_WIDTH: f32 = 560.;
-const INSPECTOR_WIDTH: f32 = 320.;
+pub(super) const INSPECTOR_WIDTH: f32 = 320.;
 const ENTRY_PAGE_ROWS: u32 = 32;
 const DETAIL_LOADING_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -50,6 +50,9 @@ impl gpui::EventEmitter<Notice> for Browser {}
 pub struct Browser {
     pub volume: Volume,
     pub(super) trash: Option<super::application_browser::trash::Column>,
+    /// Host columns drawn before the volume's columns, so the preview spans both.
+    /// The host sets them in the frame that renders this browser; each render takes them.
+    pub(super) leading: Option<gpui::AnyElement>,
     pub(super) interaction_revision: u64,
     pub(super) volume_invitation: Option<super::volume_invitations::Review>,
     pub(super) owner_name: Option<String>,
@@ -66,8 +69,8 @@ pub struct Browser {
     send: RequestSender,
     catalog: namespace::Catalog,
     preview: preview::Preview,
-    docdb: docdb::Inspector,
-    pub(super) docdb_app: Option<crate::package::AppIdentity>,
+    docdb_window: Option<gpui::WindowHandle<docdb::Viewer>>,
+    pub(super) docdb_schema: Option<DocdbSchema>,
     selected: Option<EntryId>,
     database_open: bool,
     creating_name: Option<String>,
@@ -109,6 +112,12 @@ pub struct Browser {
     scrolling: scrolling::Scrolling,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DocdbSchema {
+    pub(super) app: crate::package::AppIdentity,
+    pub(super) build: Option<String>,
+}
+
 impl Browser {
     pub fn new(volume: Volume, send: RequestSender, cx: &mut Context<Self>) -> Self {
         #[cfg(test)]
@@ -141,6 +150,7 @@ impl Browser {
             permission_names: Default::default(),
             volume,
             trash: None,
+            leading: None,
             volume_details: None,
             payload_size: Default::default(),
             volume_permissions_admission: None,
@@ -148,8 +158,8 @@ impl Browser {
             send,
             catalog: namespace::Catalog::default(),
             preview: preview::Preview::new(cx),
-            docdb: docdb::Inspector::new(cx),
-            docdb_app: None,
+            docdb_window: None,
+            docdb_schema: None,
             selected: None,
             database_open: false,
             creating_name: None,
@@ -583,7 +593,7 @@ impl Browser {
                 // Retain an existing draft for explicit discard, with no mutation controls.
                 self.retain_composing_kv_draft(cx);
                 self.details = Some(Arc::new(details));
-                self.show_hint("This entry was deleted. Your local draft is retained.", cx);
+                self.show_hint("Playbit kept your local draft after this entry was deleted.", cx);
                 return None;
             }
         }
@@ -605,7 +615,7 @@ impl Browser {
                 || !details.readable
                 || !matches!(details.entry.info.kind, EntryKind::KvDb {})
             {
-                self.error = "The reference does not identify an accessible database.".into();
+                self.error = "This reference doesn’t point to a database you can access.".into();
                 self.details = None;
                 self.selected = None;
                 return true;
@@ -808,7 +818,7 @@ impl Render for Browser {
             .kv_status_hint()
             .or({
                 if self.changed_during_edit {
-                    Some("Permissions changed on another device. Review before saving.")
+                    Some("Permissions changed on another device. Review the changes before saving.")
                 } else {
                     None
                 }

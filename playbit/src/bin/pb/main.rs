@@ -8,6 +8,7 @@ mod bloblog;
 mod control;
 mod developer;
 mod digest;
+mod doctor;
 mod files;
 mod help;
 #[cfg(target_os = "macos")]
@@ -349,6 +350,7 @@ fn run() -> Result<()> {
             signed_in
         }
         "sync" => output(Request::Sync)?,
+        "doctor" => doctor::run(&args[1..], &call, channel)?,
         "disconnect" => output(Request::Disconnect)?,
         "offline" => {
             let enabled = match (args.get(1).map(String::as_str), args.len()) {
@@ -373,9 +375,11 @@ fn run() -> Result<()> {
             reason: argument(&args, 3)?.into(),
         })?,
         "status" => output(Request::Status)?,
-        "stop" | "frame" | "input" | "logs" | "screenshot" => {
-            control::run(&args, &profile, &call, channel)?
+        "logs" => {
+            control::logs(&args, &profile, &call, channel)?;
+            return Ok(());
         }
+        "stop" | "frame" | "input" | "screenshot" => control::run(&args, &profile, &call, channel)?,
         "invite" => {
             let value = call(Request::Invitation {
                 session: session_argument(argument(&args, 1)?, channel)?,
@@ -579,7 +583,7 @@ fn join(
             let owner = control::wait_owner(&session, instance, call)?;
             let logs = logs::Follow::start(profile, &owner)?;
             playbit::diagnostic!("Following app logs. Ctrl-C detaches; the app keeps running.");
-            logs.wait();
+            logs.wait_exit();
         }
         Ok(())
     }

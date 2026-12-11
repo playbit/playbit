@@ -122,21 +122,21 @@ fn prepare_open(kind: OpenKind) -> crate::engine::Result<(CString, OpenVolume)> 
     let contents = executable
         .parent()
         .and_then(std::path::Path::parent)
-        .ok_or("Open in Finder requires the packaged Playbit application")?;
+        .ok_or("To open this item in Finder, use the packaged Playbit app.")?;
     let path =
         CString::new(contents.join("Frameworks/PlaybitDrives.dylib").as_os_str().as_bytes())?;
     // SAFETY: the fixed library is inside this executable's signed bundle. Keep
     // its image loaded for the process lifetime, including native callbacks.
     let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if library.is_null() {
-        return Err("Could not load packaged File Provider integration".into());
+        return Err("Playbit couldn’t load its File Provider integration.".into());
     }
     // SAFETY: Drives.swift exports this fixed symbol with the OpenVolume C ABI.
     let symbol = unsafe { libc::dlsym(library, symbol_name.as_ptr()) };
     if symbol.is_null() {
         // SAFETY: no callback or function pointer escaped this owned image.
         unsafe { libc::dlclose(library) };
-        return Err("Packaged File Provider integration cannot open volumes in Finder".into());
+        return Err("This installation of Playbit can’t open volumes in Finder.".into());
     }
     // SAFETY: the fixed exported symbol has the declared C signature.
     let open: OpenVolume = unsafe { std::mem::transmute(symbol) };
@@ -177,7 +177,7 @@ extern "C" fn complete_open(context: *mut libc::c_void, error: *const libc::c_ch
         // that stays alive through this callback. Copy it before returning.
         let count = unsafe { libc::strnlen(error, OPEN_ERROR_BYTES_MAX + 1) };
         if count > OPEN_ERROR_BYTES_MAX {
-            Err("Finder returned an oversized error message.".into())
+            Err("Finder sent more error information than Playbit can display.".into())
         } else {
             let bytes = unsafe { std::slice::from_raw_parts(error.cast::<u8>(), count) };
             Err(String::from_utf8_lossy(bytes).into_owned())
@@ -242,7 +242,7 @@ pub fn run() -> crate::engine::Result<()> {
     // signature. Retain the loaded image for the entire foreign call.
     let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if library.is_null() {
-        return Err("Could not load packaged File Provider integration".into());
+        return Err("Playbit couldn’t load its File Provider integration.".into());
     }
     let name =
         if management { c"playbit_manage_file_provider" } else { c"playbit_run_file_provider" };

@@ -34,7 +34,9 @@ pub(super) fn execute(
 ) -> Result<key_value::Root, DataFailure> {
     let result: crate::engine::Result<key_value::Root> = (|| {
         let DataOperation::KvPut { entry_id, key, value } = &call.operation else {
-            return Err("Invalid desktop KV rename effect".into());
+            return Err(
+                "Playbit couldn’t verify the result of the rename in the key-value store.".into()
+            );
         };
         let address = EntryAddress {
             volume: Id::from_bytes(call.volume),
@@ -53,7 +55,7 @@ pub(super) fn execute(
         // call_archive verifies exact address and both keys before materializing.
         let Reply::KvRenamed { receipt } = ipc::call_archive(profile, &request)?.into_owned()?
         else {
-            return Err("Unexpected KV rename receipt".into());
+            return Err("The key-value store returned an unexpected rename confirmation.".into());
         };
         Ok(receipt.root)
     })();

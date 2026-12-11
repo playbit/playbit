@@ -167,7 +167,7 @@ final class ProviderRuntime: NSObject {
                 } else {
                     let result = Result { try self.execute(fields, source: copy?.volume) }
                     if case .failure(let error) = result,
-                       error.localizedDescription == "file content is unavailable offline"
+                       error.localizedDescription == "This file’s contents aren’t available offline."
                         || (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue {
                         // Cached hydration completes above without waiting for
                         // network startup. An uncached read can race the new

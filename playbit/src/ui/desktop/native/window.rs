@@ -99,6 +99,23 @@ struct Presentation<'a> {
     background: Option<gpui::Rgba>,
 }
 
+/// A single scroll view filling the window owns the window's permanent rails.
+fn root_scroll_id(node: &ViewNode) -> Option<u32> {
+    match node {
+        ViewNode::Scroll { id, .. } => Some(*id),
+        ViewNode::Theme { child, .. } | ViewNode::ContextMenu { child, .. } => {
+            root_scroll_id(child)
+        }
+        ViewNode::Column(nodes) | ViewNode::List(nodes) | ViewNode::Row(nodes) => {
+            match nodes.as_slice() {
+                [child] => root_scroll_id(child),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn presentation(view: Option<&ViewNode>) -> Presentation<'_> {
     const DEFAULT: Theme = Theme::light();
     match view {
@@ -270,7 +287,7 @@ impl AppWindow {
         // recovering a retired window. Its cause still reaches the Log.
         if !self.stopped || self.error.is_empty() {
             self.error =
-                "This app couldn’t complete an action. See Window → Show Log for details.".into();
+                "The app couldn’t finish this action. Choose Window > Show Log for details.".into();
         }
         self.feedback = None;
     }
@@ -661,8 +678,18 @@ impl Render for AppWindow {
                 .map(|_| self.focus.is_focused(window)),
         );
         let mut observe_surface = false;
-        let padding = if whole_window { 0. } else { super::super::surface::CONTENT_PADDING };
+        let window_scroll = self
+            .view
+            .as_ref()
+            .filter(|_| !self.closing && !cx.should_auto_hide_scrollbars())
+            .and_then(root_scroll_id);
+        let padding = if whole_window || window_scroll.is_some() {
+            0.
+        } else {
+            super::super::surface::CONTENT_PADDING
+        };
         let viewport_canvas = !self.closing && extent != CanvasExtent::Inline;
+        let host_scrolls = !viewport_canvas && window_scroll.is_none();
         let mut content = div()
             .id("native-app-content")
             .relative()
@@ -670,13 +697,14 @@ impl Render for AppWindow {
             .flex_1()
             .min_h(px(0.))
             .p(super::super::zoom::length(padding))
-            .when(!viewport_canvas, |element| {
+            .when(host_scrolls, |element| {
                 element.overflow_scroll().track_scroll(&self.scrollbars.read(cx).handle())
             });
         if self.closing {
             content = content.child(text("Closing…".into(), &self.closing_id, false));
         } else {
-            let scene = self.scene.render(self.view.as_ref(), window, cx);
+            let scene =
+                self.scene.render_with_window_scroll(self.view.as_ref(), window_scroll, window, cx);
             content = if viewport_canvas {
                 // SurfaceChanged is asynchronous. Keep clipping even while the
                 // last accepted canvas still has the previous window dimensions.
@@ -764,7 +792,7 @@ impl Render for AppWindow {
             .flex()
             .child(content)
             .when(observe_surface, |v| v.child(self.scene.surface_observer(extent)))
-            .when(!viewport_canvas, |element| {
+            .when(host_scrolls, |element| {
                 element.child(crate::ui::desktop::scrollbar::Scrollbars::overlay(&self.scrollbars))
             });
         // Measure raw window coordinates against the viewport, outside the scrolling document.
@@ -1065,7 +1093,7 @@ fn show(
     static NEXT_OBJECT_ID: AtomicU32 = AtomicU32::new(1);
     let object_id = NEXT_OBJECT_ID
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| "Guest window IDs exhausted")?;
+        .map_err(|_| "Playbit has run out of app window IDs.")?;
     let _timing = crate::trace::Span::new("ui.native.open_window");
     // Before admission a slow foreground launch has only its recovery message.
     let dimensions = if entity.read(cx).handle.is_none() && !entity.read(cx).error.is_empty() {
@@ -1165,7 +1193,7 @@ fn restore_window(owner: &mut OwnedWindow, presentation: Option<u64>, cx: &mut A
         let _ = (this, presentation);
     });
     let result = if owner.entity.read(cx).closing || owner.entity.read(cx).stopped {
-        Err("The app interface is stopping or has failed. Inspect the session log.".into())
+        Err("The app is stopping or couldn’t display its interface. Check the session log.".into())
     } else if owner.visible.get() {
         owner
             .window
@@ -1259,7 +1287,7 @@ fn report_startup_delay(windows: &mut Windows, foreground: bool, cx: &mut App) {
         return;
     }
     let kind = alert::Kind::RecoverySlow;
-    let details = "App owner startup has not completed after 10 seconds";
+    let details = "The app is still starting after 10 seconds.";
     if !foreground || !windows.owners.is_empty() || popup::non_menu_window_count(cx) != 0 {
         alert::show(kind, details, cx);
         return;
@@ -1373,7 +1401,7 @@ pub(super) fn receive(
             }
             if windowless {
                 show_failure(
-                    "The app worker stopped without confirming its accepted work.".into(),
+                    "The app’s background process stopped before confirming whether it finished its work.".into(),
                     acknowledged,
                     focus_window,
                     cx,
@@ -1381,7 +1409,7 @@ pub(super) fn receive(
                 return;
             }
             show_failure(
-                "The native app worker stopped before confirming its accepted work.".into(),
+                "The native app’s background process stopped before confirming whether it finished its work.".into(),
                 acknowledged,
                 focus_window,
                 cx,
@@ -1413,9 +1441,9 @@ fn deliver(
                 crate::engine::profile::current().1,
                 enrolled,
                 Rc::new(move |work, _| {
-                    actions
-                        .try_send(super::worker::setup::SignInAction::Work(work))
-                        .map_err(|_| "Account worker unavailable".into())
+                    actions.try_send(super::worker::setup::SignInAction::Work(work)).map_err(|_| {
+                        "The background process for account requests is unavailable.".into()
+                    })
                 }),
                 Rc::new(move |_| {
                     let _ = complete.try_send(super::worker::setup::SignInAction::Complete);
@@ -1602,7 +1630,7 @@ fn deliver(
                                 0,
                                 Properties {
                                     kind: Kind::Button(playbit_api::ui::ButtonStyle::Default),
-                                    label: "Retry sync",
+                                    label: "Retry Sync",
                                     disabled: false,
                                     theme: &Theme::light(),
                                 },
@@ -1682,7 +1710,7 @@ fn deliver(
                             let _ = owner.update(cx, |owner, cx| {
                                 owner.report_action(
                                     alert::Kind::RecoverySlow,
-                                    "App reconstruction has not completed after 10 seconds",
+                                    "Playbit is still restoring the app after 10 seconds.",
                                     cx,
                                 )
                             });
@@ -1814,9 +1842,9 @@ mod tests {
                 assert!(window.accessibility_nodes_for_test().any(|(id, node)| {
                     id == bell
                         && node.live() == Some(gpui::accesskit::Live::Polite)
-                        && node.value().is_some_and(|text| text.contains("Retry zoom or Quit"))
+                        && node.value().is_some_and(|text| text.contains("quitting Playbit again"))
                 }));
-                assert!(this.feedback.as_ref().unwrap().0.contains("Retry zoom or Quit"));
+                assert!(this.feedback.as_ref().unwrap().0.contains("quitting Playbit again"));
                 assert!(this.logs.back().unwrap().0.contains("read-only fixture"));
                 assert!(this.error.is_empty());
                 this.click(1, None, cx);
@@ -1956,6 +1984,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn root_scrollbar_reaches_window_edge_in_permanent_mode(cx: &mut gpui::TestAppContext) {
+        // Switch modes on a live guest window and measure its actual scrollbar hit region.
+        let view = ViewNode::Column(vec![ViewNode::Scroll {
+            id: 1,
+            complex_background: false,
+            child: Box::new(ViewNode::Canvas {
+                id: 2,
+                width: 100,
+                height: 900,
+                frames: playbit_api::ui::CanvasFrames::Static,
+                extent: CanvasExtent::Inline,
+                clear_color: None,
+                items: vec![],
+            }),
+        }]);
+        let window = cx.add_window(|_, cx| AppWindow::new(None, Some(view), cx));
+        let visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(640.), px(400.)));
+        for (auto_hide, inset) in [(true, 16.), (false, 0.), (true, 16.)] {
+            cx.set_auto_hide_scrollbars(auto_hide);
+            cx.update(App::refresh_windows);
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, _| {
+                    let mut rails = window
+                        .accessibility_nodes_for_test()
+                        .filter(|(_, node)| node.role() == gpui::accesskit::Role::ScrollBar);
+                    let (_, rail) = rails.next().expect("vertical rail");
+                    assert_eq!(rail.label(), Some("Vertical scroll"));
+                    let bounds = rail.bounds().expect("scrollbar hit region");
+                    assert_eq!(bounds.x1, 640. - inset);
+                    assert_eq!(bounds.y1, 400. - inset);
+                    assert!(
+                        rails.next().is_none(),
+                        "the root guest owns the only overflowing axis"
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
     fn viewport_canvas_clips_the_previous_scene_during_resize(cx: &mut gpui::TestAppContext) {
         use crate::runtime::{CanvasItem, MenuEntry};
         use playbit_api::ui::{CanvasFrames, CanvasRect, Color};
@@ -2087,7 +2157,7 @@ mod tests {
             })
             .unwrap();
         cx.dispatch_action(first_window.into(), ToggleLog);
-        errors.try_send("Input could not be queued. Try the action again.").unwrap();
+        errors.try_send("Playbit couldn’t send your input. Try the action again.").unwrap();
         cx.run_until_parked();
         first_window
             .update(cx, |this, _, _| {
@@ -2096,14 +2166,14 @@ mod tests {
                 assert!(!style.resizable);
                 assert_eq!(style.size_constraints.max.height, 8.);
                 assert_eq!(style.size_constraints.aspect_ratio, 30.);
-                assert!(this.logs.back().unwrap().0.contains("could not be queued"));
+                assert!(this.logs.back().unwrap().0.contains("couldn’t send your input"));
             })
             .unwrap();
         assert_eq!(
             cx.update(crate::ui::desktop::alert::take_presented),
             vec![(
                 crate::ui::desktop::alert::Kind::InputRejected,
-                "Input could not be queued. Try the action again.".into()
+                "Playbit couldn’t send your input. Try the action again.".into()
             )],
         );
         send.try_send(Output::ContextUnavailable(10)).unwrap();
@@ -2177,7 +2247,7 @@ mod tests {
                     "retired generation cannot restart its timer"
                 );
                 assert!(this.error.contains("reopen the session from your library"));
-                assert!(this.error.contains("Earlier accepted changes may have been saved"));
+                assert!(this.error.contains("Earlier changes may have been saved"));
                 assert_eq!(this.logs.back().unwrap().0, this.error);
                 let footer = text_editor::accessibility_text_ids(this.error_id.entity_id()).0;
                 assert!(window.accessibility_nodes_for_test().any(|(id, node)| {
@@ -2197,8 +2267,14 @@ mod tests {
         });
         first_window
             .read_with(cx, |this, _| {
-                assert!(this.error.contains("Earlier accepted changes may have been saved"));
-                assert!(this.logs.back().unwrap().0.contains("stopping or has failed"));
+                assert!(this.error.contains("Earlier changes may have been saved"));
+                assert!(
+                    this.logs
+                        .back()
+                        .unwrap()
+                        .0
+                        .contains("stopping or couldn’t display its interface")
+                );
             })
             .unwrap();
         assert_eq!(windows.borrow().retained.get(), 1);
@@ -2320,7 +2396,7 @@ mod tests {
                     replaces: None,
                     handle,
                     errors: error_receive,
-                    title: "Set up app".into(),
+                    title: "Set Up App".into(),
                     view: None,
                     logs: vec![],
                     quit_on_last_window: true,

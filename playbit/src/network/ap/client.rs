@@ -565,12 +565,14 @@ impl ApStream {
         Ok(())
     }
 
-    #[cfg(all(
-        feature = "connected-engine",
-        any(feature = "native-runtime", feature = "wasm-runtime")
-    ))]
     pub(super) async fn write_frame_bytes(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
-        self.send.write_all(bytes).await?;
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let count = tokio::time::timeout(self.response_timeout(), self.send.write(remaining))
+                .await
+                .map_err(|_| ClientError::ResponseTimeout)??;
+            remaining = &remaining[count..];
+        }
         Ok(())
     }
 

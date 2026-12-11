@@ -185,7 +185,7 @@ export async function mergeCatalog(remote: RecoveryCatalog, local: RecoveryCatal
     for (const item of local.volumes) {
         const old = volumes.get(item.volume.id);
         if (old && (old.volume.owner !== item.volume.owner || old.volume.personal !== item.volume.personal
-            || old.volume.share_key_with_service !== item.volume.share_key_with_service || !sameKeys(old.credentials, item.credentials))) throw new Error("Recovered volume keys conflict with this web browser");
+            || old.volume.share_key_with_service !== item.volume.share_key_with_service || !sameKeys(old.credentials, item.credentials))) throw new Error("The recovered volume keys conflict with the keys saved in this browser.");
         volumes.set(item.volume.id, item);
     }
     const invitations = new Map<string, Invitation>();
@@ -193,17 +193,17 @@ export async function mergeCatalog(remote: RecoveryCatalog, local: RecoveryCatal
         const before = invitations.get(after.session.id);
         if (before) {
             for (const field of ["id", "root_volume", "shared_volume", "creator", "update_authority"] as const) {
-                if (before.session[field] !== after.session[field]) throw new Error("Recovered session identity conflicts with this web browser");
+                if (before.session[field] !== after.session[field]) throw new Error("The recovered session ID conflicts with the one saved in this browser.");
             }
             if (before.session.app.publisher !== after.session.app.publisher || before.session.app.app_id !== after.session.app.app_id
-                || !same(before.seed, after.seed) || !sameKeys(replicaCapability(before).credentials, replicaCapability(after).credentials)) throw new Error("Recovered session keys conflict with this web browser");
+                || !same(before.seed, after.seed) || !sameKeys(replicaCapability(before).credentials, replicaCapability(after).credentials)) throw new Error("The recovered session keys conflict with the keys saved in this browser.");
         }
         invitations.set(after.session.id, after);
     }
     const scopes = new Map<string, AppScope>();
     for (const scope of [...remote.scopes ?? [], ...local.scopes ?? []]) {
         const key = scopeKey(scope), previous = scopes.get(key);
-        if (previous && !sameScope(previous, scope)) throw Error('Recovered app scope conflicts with this web browser');
+        if (previous && !sameScope(previous, scope)) throw Error('The recovered app scope conflicts with the one saved in this browser.');
         scopes.set(key, scope);
     }
     return {
@@ -278,7 +278,7 @@ export class RecoveryClient {
         return this.lock(async () => {
             const snapshot = await this.snapshot(), state = snapshot.state;
             if (!state.secret) throw new Error("Save the displayed account key first");
-            if (!state.acknowledged && (await this.vault()).revision) throw new Error("An account backup already exists. Recover it instead of replacing it");
+            if (!state.acknowledged && (await this.vault()).revision) throw new Error("This account already has a backup. Recover it using the existing account key.");
             state.acknowledged = true; await this.store(snapshot);
             await this.backupUnlocked(); return this.status();
         });
@@ -288,7 +288,7 @@ export class RecoveryClient {
         this.recovering = true;
         try {
             const secret = parseAccountKey(text), vault = await this.vault();
-            if (!vault.revision) throw new Error("No private credential backup exists for this account");
+            if (!vault.revision) throw new Error("This account has no backup of its private credentials.");
             const remote = await validateCatalog(JSON.parse(decoder.decode(await open(this.account, vault.revision, await backupKey(this.account, secret), vault.ciphertext))), this.account, true);
             // Even an empty vault can be merged with invitations retained while locked.
             const fences = await readDeletions(this.account, secret);

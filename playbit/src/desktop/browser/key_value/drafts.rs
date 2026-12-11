@@ -109,7 +109,7 @@ impl Browser {
         if retired.account != self.local_draft_account()
             || !repository::ready_for(retired.account, cx)
         {
-            return Err("The account owning these retained local changes is not ready.".into());
+            return Err("The account that owns these saved changes isn’t ready yet.".into());
         }
         let mut draft = retired.draft.clone();
         if retired.existing.is_none() {

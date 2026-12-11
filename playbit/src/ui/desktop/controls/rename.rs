@@ -148,14 +148,14 @@ mod tests {
 
     #[gpui::test]
     fn selecting_a_row_does_not_arm_rename(cx: &mut gpui::TestAppContext) {
-        // Selection during mousedown cannot turn the initial click into a rename candidate.
+        // Rename eligibility is captured before the click selects the row.
         let (window, renamed, activated) = fixture(cx, false);
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         visual.simulate_mouse_down(point(px(12.), px(12.)), MouseButton::Left, Default::default());
-        assert_eq!(activated.get(), 1, "initial selection dispatches on pointer down");
-        window.update(cx, |control, _, _| assert_eq!(control.navigation, Some(true))).unwrap();
+        assert_eq!(activated.get(), 0);
         visual.simulate_mouse_up(point(px(12.), px(12.)), MouseButton::Left, Default::default());
-        assert_eq!(activated.get(), 1, "release cannot repeat the selection action");
+        assert_eq!(activated.get(), 1);
+        window.update(cx, |control, _, _| assert_eq!(control.navigation, Some(true))).unwrap();
         visual.executor().advance_clock(RENAME_DELAY);
         visual.run_until_parked();
         assert_eq!(renamed.get(), 0);

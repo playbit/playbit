@@ -127,7 +127,7 @@ impl Drop for Dialog {
 
 pub fn launch_error(message: &str) {
     crate::diagnostic!("Playbit couldn't open: {message}");
-    modal_error("Playbit couldn't open", message);
+    modal_error("App Launch Failure", message);
 }
 
 pub fn update_error(message: &str) {

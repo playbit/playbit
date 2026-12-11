@@ -80,7 +80,7 @@ fn add_font(cx: &gpui::TestAppContext) {
 fn copy_button_bounds(window: &Window) -> Option<gpui::Bounds<gpui::Pixels>> {
     let (_, node) = window
         .accessibility_nodes_for_test()
-        .find(|(_, node)| node.label() == Some("Copy session link"))?;
+        .find(|(_, node)| node.label() == Some("Copy Session Link"))?;
     assert_eq!(node.role(), gpui::accesskit::Role::Button);
     let bounds = node.bounds().unwrap();
     Some(gpui::Bounds::from_corners(

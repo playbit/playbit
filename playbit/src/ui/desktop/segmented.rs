@@ -264,7 +264,7 @@ impl Render for Segmented {
                     lines.iter().fold(px(0.), |w, line| w.max(line.unwrapped_layout.width))
                 }
                 Err(error) => {
-                    crate::diagnostic!("Cannot shape segment label: {error}");
+                    crate::diagnostic!("Playbit couldn’t display the segment label: {error}");
                     px(0.)
                 }
             };
@@ -299,7 +299,9 @@ impl Render for Segmented {
                         0.9
                     },
                 ))
-                .when(pressed, |v| v.bg(rgba(0x00000026)))
+                .when(pressed, |v| {
+                    v.bg(Hsla::from(rgba(self.theme.color(ThemeColor::Text).0)).alpha(0.18))
+                })
                 .child(label);
             if !disabled {
                 child = child

@@ -217,7 +217,7 @@ test("replacement resets last-window intent only after the old owner drains", as
         assert.equal(operations.pb_quit_on_last_window(choice), 0);
         assert.equal(operations.pb_quit_on_last_window(1 - choice), -10);
         const slot = operations.data.begin(9, 1, async () => ({ status: 0, value: {} }), () => 0);
-        assert.throws(() => operations.reset(), /accepted work/);
+        assert.throws(() => operations.reset(), /finishing work it already started/);
         assert.equal(operations.quitOnLastWindow, Boolean(choice));
         assert.equal(operations.pb_quit_on_last_window(1 - choice), -10);
         await operations.data.wait();

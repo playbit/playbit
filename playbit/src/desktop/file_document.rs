@@ -29,8 +29,8 @@ pub(super) fn begin() -> Result<ReadGuard, String> {
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .map(|_| ReadGuard)
         .map_err(|_| {
-            "A database reference is already being downloaded or opened. \
-             Try again when it finishes."
+            "Playbit is already downloading or opening a database reference. Try again when it \
+             finishes."
                 .into()
         })
 }
@@ -121,7 +121,7 @@ unsafe fn coordinated<T: 'static>(
         output
             .borrow_mut()
             .take()
-            .unwrap_or_else(|| Err("The document could not be opened.".into()))
+            .unwrap_or_else(|| Err("Playbit couldn’t open the document.".into()))
     }
 }
 

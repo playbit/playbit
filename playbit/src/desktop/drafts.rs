@@ -103,7 +103,7 @@ impl Drafts {
 
     fn upsert(&mut self, mut draft: BrowserDraft) -> Result<Id, String> {
         if !self.ready || self.erasure.is_some() {
-            return Err("Local drafts have not finished loading. Your editor is unchanged.".into());
+            return Err("Local drafts are still loading. Your editor hasn’t changed.".into());
         }
         let old = self.records.get(&draft.id);
         let target = Target::of(&draft);
@@ -124,7 +124,7 @@ impl Drafts {
         let bytes = draft.retained_bytes().map_err(|error| error.to_string())?;
         let generation = old
             .map_or(Some(1), |record| record.generation.checked_add(1))
-            .ok_or("The local draft revision counter is exhausted.")?;
+            .ok_or("The local draft revision counter has reached its limit.")?;
         let old_bytes = old.map_or(0, |record| record.bytes);
         let held = self.active.as_ref().or(self.failed.as_ref());
         let detached = held
@@ -189,7 +189,7 @@ impl Drafts {
                 && record.disk_revision.is_some_and(|revision| revision == u64::MAX)
             {
                 self.pending.insert(id, generation);
-                return Err("The saved draft revision counter is exhausted.".into());
+                return Err("The saved draft revision counter has reached its limit.".into());
             }
             return Ok(Some(Write {
                 id,
@@ -230,8 +230,8 @@ impl Drafts {
         };
         let record = self.records.get(&write.id).expect("active draft has retained state");
         if record.draft.is_some() {
-            return Err("Another local copy changed this draft. Your current edit is retained. \
-                Discard it to keep the other local copy."
+            return Err("Another local copy changed this draft. Your edit is still here. Discard your edit to \
+                keep the other copy."
                 .into());
         }
         let bytes = peer
@@ -239,8 +239,8 @@ impl Drafts {
             .map_or(Ok(0), BrowserDraft::retained_bytes)
             .map_err(|error| error.to_string())?;
         if self.retained_bytes() + bytes > MAX_ACCOUNT_BYTES {
-            return Err("The other local copy exceeds the 8 MiB draft memory limit. \
-                Save or discard another draft, then retry."
+            return Err("The other local copy exceeds the 8 MiB draft memory limit. Save or discard another \
+                draft, then try again."
                 .into());
         }
         // A tombstone is the user's decision to retire this local intent. Never send
@@ -272,7 +272,8 @@ pub(super) fn configure(account: Id, profile: PathBuf, cx: &mut App) -> Result<(
         }
         if state.loading.is_some() || state.busy() {
             return Err(
-                "Local drafts are still being saved. Keep this profile open and retry.".into()
+                "Playbit is still saving local drafts. Keep this profile open and try again."
+                    .into(),
             );
         }
     }
@@ -468,7 +469,7 @@ fn invoke(profile: &std::path::Path, account: Id, operation: Operation) -> Resul
         {
             Ok(result)
         }
-        _ => Err("The local draft reply does not match this account.".into()),
+        _ => Err("The draft Playbit received doesn’t match this account.".into()),
     }
 }
 
@@ -493,7 +494,7 @@ fn read_all(
         }
     }
     let Outcome::List(summaries) = invoke(profile, account, Operation::List)? else {
-        return Err("The local draft list reply is invalid.".into());
+        return Err("Playbit couldn’t read the list of local drafts.".into());
     };
     if summaries.len() > MAX_DRAFTS {
         return Err("The local draft count exceeds its limit.".into());
@@ -504,17 +505,17 @@ fn read_all(
         let Outcome::Draft { id, draft: Some(draft) } =
             invoke(profile, account, Operation::Get { id: summary.id })?
         else {
-            return Err("A local draft changed while it was loading. Retry loading drafts.".into());
+            return Err("A draft changed while it was loading. Load your drafts again.".into());
         };
         if id != summary.id || draft.summary() != summary || records.contains_key(&id) {
-            return Err("A local draft changed while it was loading. Retry loading drafts.".into());
+            return Err("A draft changed while it was loading. Load your drafts again.".into());
         }
         draft.validate().map_err(|error| error.to_string())?;
         draft.encoded_len().map_err(|error| error.to_string())?;
         let retained = draft.retained_bytes().map_err(|error| error.to_string())?;
         bytes = bytes.checked_add(retained).ok_or("Local draft memory exceeds its limit.")?;
         if bytes > MAX_ACCOUNT_BYTES {
-            return Err("Local drafts exceed the 8 MiB memory limit.".into());
+            return Err("Local drafts use more than the 8 MiB memory limit.".into());
         }
         records.insert(
             id,
@@ -595,7 +596,7 @@ fn execute(profile: &std::path::Path, account: Id, write: &Write) -> Result<Opti
         {
             Ok(None)
         }
-        _ => Err("The local draft acknowledgment does not match its save.".into()),
+        _ => Err("Playbit couldn’t match the save confirmation to the local draft.".into()),
     }
 }
 
@@ -603,10 +604,10 @@ fn execute(profile: &std::path::Path, account: Id, write: &Write) -> Result<Opti
 fn reconcile(profile: &std::path::Path, account: Id, write: &Write) -> Result<Completion, String> {
     let Outcome::Draft { id, draft } = invoke(profile, account, Operation::Get { id: write.id })?
     else {
-        return Err("The local draft readback is invalid.".into());
+        return Err("Playbit couldn’t verify the local draft it read back.".into());
     };
     if id != write.id {
-        return Err("The local draft readback names another draft.".into());
+        return Err("The saved result names a different draft.".into());
     }
     readback(write, draft)
 }
@@ -614,12 +615,12 @@ fn reconcile(profile: &std::path::Path, account: Id, write: &Write) -> Result<Co
 fn readback(write: &Write, draft: Option<Box<BrowserDraft>>) -> Result<Completion, String> {
     if let Some(draft) = &draft {
         if draft.id != write.id {
-            return Err("The local draft readback contains another draft.".into());
+            return Err("The saved result contains a different draft.".into());
         }
         draft.validate().map_err(|error| error.to_string())?;
         draft.encoded_len().map_err(|error| error.to_string())?;
         if draft.retained_bytes().map_err(|error| error.to_string())? > MAX_ACCOUNT_BYTES {
-            return Err("The local draft readback exceeds its memory limit.".into());
+            return Err("The saved draft is too large to read back.".into());
         }
     }
     let revision = draft.as_ref().map(|draft| draft.revision);
@@ -693,7 +694,7 @@ fn complete(result: Result<Completion, String>, recovering: bool, cx: &mut App) 
     match result.and_then(|completion| state.complete(&write, completion)) {
         Ok(true) => crate::ui::desktop::alert::show(
             crate::ui::desktop::alert::Kind::DraftRetained,
-            "Your local edit was discarded. Another local copy of this draft remains available.",
+            "Your edit was discarded. Another local copy of the draft is still available.",
             cx,
         ),
         Ok(false) => {}
@@ -719,7 +720,7 @@ fn report(error: &str, cx: &mut App) {
     crate::ui::desktop::alert::show(
         crate::ui::desktop::alert::Kind::LocalDraft,
         &format!(
-            "Playbit couldn’t save or restore local drafts. Current edits are retained. Retry saving drafts or quitting. {error}"
+            "Playbit couldn’t save or restore your drafts. Your edits are still here. Try saving or quitting again. {error}"
         ),
         cx,
     );

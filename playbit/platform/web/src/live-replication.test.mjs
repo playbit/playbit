@@ -269,7 +269,7 @@ test('empty publications validate their binding before acknowledging without an 
 test('held checkpoint is pending rather than live and its deadline retires streams', async () => {
     const f = fixture({ checkpoint: async () => {}, timeout: 10 });
     await f.actor.start([scope]); await new Promise(resolve => setTimeout(resolve, 30));
-    assert.equal(f.states.at(-1).kind, 'reconnecting'); assert.match(f.states.at(-1).message, /deadline/);
+    assert.equal(f.states.at(-1).kind, 'reconnecting'); assert.match(f.states.at(-1).message, /checkpoint response timed out/);
     assert.equal(f.readers.size, 0); assert(!f.states.some(state => state.kind === 'live')); await f.actor.stop();
 });
 test('stream gaps, revocation and apply failure cannot acknowledge unread state', async () => {

@@ -55,6 +55,8 @@ pub fn terminal(error: &str) -> bool {
             | super::ipc::PROFILE_OPEN_ERROR
             | super::ipc::INCOMPATIBLE_ENGINE
             | "The Playbit installation is incomplete. Reinstall Playbit."
+            | super::offline_mode::ISOLATED_ERROR
+            | super::offline_mode::MISMATCH_ERROR
     )
 }
 

@@ -28,7 +28,7 @@ impl Cancellation {
 
     pub(super) fn check(&self, gate: &Gate, epoch: u64) -> crate::engine::Result<()> {
         if self.stopped.load(Ordering::Acquire) || !gate.accepts(epoch) {
-            return Err("Browser read was retired".into());
+            return Err("Browser read was ended.".into());
         }
         Ok(())
     }

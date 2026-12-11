@@ -138,8 +138,8 @@ fn append_log_view_preserves_pending_and_denied_status(cx: &mut gpui::TestAppCon
     let window = cx.add_window(|_, cx| Browser::new(volume(1), send, cx));
     cx.simulate_window_resize(window.into(), gpui::size(px(800.), px(640.)));
     for (ready, readable, message) in [
-        (false, true, "Content has not arrived on this device yet."),
-        (true, false, "You do not have permission to read this entry."),
+        (false, true, "The content hasn’t reached this device yet."),
+        (true, false, "You don’t have permission to read this entry."),
     ] {
         window
             .update(cx, |browser, _, cx| {
@@ -411,7 +411,7 @@ fn database_document_intent_waits_for_account_and_preserves_native_drafts(
         assert_eq!(host.browser.as_ref().unwrap().read(cx).volume.id, reference.volume);
         host.trashed_volumes.clear();
         host.open_url_result(Ok(trashed.to_string()), cx);
-        assert!(host.pending_database.is_none() && host.error.contains("not available"));
+        assert!(host.pending_database.is_none() && host.error.contains("isn’t available"));
     });
     cx.run_until_parked();
 }
@@ -2073,6 +2073,13 @@ fn entry_selection_keeps_rows_contiguous_and_retirement_preserves_focus_modality
     while requests.try_recv().is_ok() {}
     let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
     visual.simulate_mouse_down(position, gpui::MouseButton::Left, Default::default());
+    visual.simulate_mouse_up(
+        gpui::point(px(300.), px(500.)),
+        gpui::MouseButton::Left,
+        Default::default(),
+    );
+    assert!(requests.try_recv().is_err(), "dragging out cancels navigation");
+    visual.simulate_click(position, Default::default());
     window
         .update(&mut visual, |browser, window, _| {
             assert_eq!(browser.selected, Some(entries[2].id));
@@ -2093,11 +2100,6 @@ fn entry_selection_keeps_rows_contiguous_and_retirement_preserves_focus_modality
         request: Request::EntryDetails { entry: id, .. }, ..
     }) if id == entries[2].id));
     assert!(requests.try_recv().is_err());
-    visual.simulate_mouse_up(
-        gpui::point(px(300.), px(500.)),
-        gpui::MouseButton::Left,
-        Default::default(),
-    );
     window
         .update(&mut visual, |browser, _, _| assert_eq!(browser.selected, Some(entries[2].id)))
         .unwrap();

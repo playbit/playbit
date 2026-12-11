@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -31,7 +31,26 @@ pub(crate) struct Order {
     pub mutation: u64,
 }
 
+pub(crate) struct Input {
+    pub(super) call: DataCall,
+    stream: Option<std::os::unix::net::UnixStream>,
+}
+
+impl Input {
+    pub(crate) fn new(call: DataCall, stream: Option<std::os::unix::net::UnixStream>) -> Self {
+        Self { call, stream }
+    }
+}
+impl From<DataCall> for Input {
+    fn from(call: DataCall) -> Self {
+        Self { call, stream: None }
+    }
+}
+
 struct Mailbox {
+    page_stream: Mutex<Option<std::os::unix::net::UnixStream>>,
+    memory: Arc<Reservation>,
+    result_bytes: usize,
     cancel: tokio::sync::Notify,
     ready: AtomicBool,
     abandoned: AtomicBool,
@@ -53,6 +72,9 @@ pub(crate) struct Ticket {
     mailbox: Arc<Mailbox>,
 }
 impl Ticket {
+    pub(crate) fn page_stream(&self) -> Option<std::os::unix::net::UnixStream> {
+        self.mailbox.page_stream.lock().expect("completion owner").take()
+    }
     pub(crate) fn persisted(&self) -> bool {
         self.append_persisted.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
     }
@@ -87,6 +109,7 @@ impl Drop for Ticket {
     }
 }
 pub(crate) struct Work {
+    input_stream: Option<std::os::unix::net::UnixStream>,
     bloblog: Option<crate::engine::bloblog::CallBoundary>,
     call: DataCall,
     host: LocalHost,
@@ -142,6 +165,24 @@ impl Work {
     pub(crate) fn run(mut self) {
         let _span = crate::trace::Span::new("engine.service.execute");
 
+        if let Some(stream) = self.input_stream.take() {
+            let volume = Id::from_bytes(self.call.volume);
+            if let Err(error) = self
+                .binding
+                .check(&self.host, volume, self.call.operation.rights())
+                .and_then(|_| {
+                    crate::engine::ipc::bloblog::read_append(
+                        stream,
+                        &mut self.call.operation,
+                        |bytes| self.mailbox.memory.grow(bytes),
+                    )?;
+                    self.call.operation.validate()
+                })
+            {
+                Self::complete(&self.mailbox, Err(error), None);
+                return;
+            }
+        }
         if self.bloblog.is_some() {
             self.run_bloblog();
             return;
@@ -169,7 +210,11 @@ impl Work {
                         drop(publish);
                     });
                 }
-                Err(_) => Self::complete(&self.mailbox, Err(HostError::Unavailable), None),
+                Err(error) => Self::complete(
+                    &self.mailbox,
+                    Err(crate::engine::session_channels::host_error(error)),
+                    None,
+                ),
             }
             return;
         }
@@ -205,6 +250,22 @@ impl Work {
         revision: Option<(Id, u64)>,
     ) {
         if let Ok(mut output) = mailbox.result.lock() {
+            let result = result.and_then(|mut result| {
+                mailbox.memory.grow(result.completion_growth(mailbox.result_bytes)?)?;
+                if let DataResult::BloblogPage(page) = &mut result
+                    && crate::engine::ipc::bloblog::large(
+                        page.entries.iter().map(|entry| entry.data.len()),
+                    )
+                {
+                    let stream = crate::engine::ipc::bloblog::send_page(
+                        std::mem::take(&mut page.entries),
+                        mailbox.memory.clone(),
+                    )
+                    .map_err(|_| HostError::LimitExceeded)?;
+                    *mailbox.page_stream.lock().map_err(|_| HostError::Internal)? = Some(stream);
+                }
+                Ok(result)
+            });
             *output = Some(Completion { revision, result });
         }
     }
@@ -295,11 +356,8 @@ impl Delivery {
             }
             *revision = Some(before);
         }
-        if result.retained_bytes().is_none_or(|bytes| bytes > self.result_bytes) {
-            Err(HostError::LimitExceeded)
-        } else {
-            Ok(result)
-        }
+        result.completion_growth(self.result_bytes)?;
+        Ok(result)
     }
 }
 struct Pool {
@@ -388,13 +446,58 @@ fn admits_credit(
 ) -> bool {
     count < MAX_CALLS
         && context_count < MAX_CONTEXT_CALLS
-        && bytes.checked_add(charge).is_some_and(|sum| sum <= MAX_BYTES)
+        && fits_bytes(bytes, context_bytes, charge)
+}
+
+fn fits_bytes(bytes: usize, context_bytes: usize, charge: usize) -> bool {
+    bytes.checked_add(charge).is_some_and(|sum| sum <= MAX_BYTES)
         && context_bytes.checked_add(charge).is_some_and(|sum| sum <= MAX_CONTEXT_BYTES)
+}
+
+#[derive(Default)]
+struct Memory {
+    total: usize,
+    contexts: BTreeMap<Key, usize>,
+}
+
+pub(in crate::engine) struct Reservation {
+    pool: Arc<Mutex<Memory>>,
+    context: Key,
+    bytes: AtomicUsize,
+}
+
+impl Reservation {
+    fn grow(&self, extra: usize) -> HostResult<()> {
+        if extra == 0 {
+            return Ok(());
+        }
+        let mut pool = self.pool.lock().map_err(|_| HostError::Internal)?;
+        let current = pool.contexts.get(&self.context).copied().unwrap_or(0);
+        if !fits_bytes(pool.total, current, extra) {
+            return Err(HostError::LimitExceeded);
+        }
+        pool.contexts.insert(self.context, current + extra);
+        pool.total += extra;
+        self.bytes.fetch_add(extra, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut pool = self.pool.lock().expect("storage memory budget poisoned");
+        let bytes = *self.bytes.get_mut();
+        pool.total -= bytes;
+        let held = pool.contexts.get_mut(&self.context).expect("accepted work owns memory");
+        *held -= bytes;
+        if *held == 0 {
+            pool.contexts.remove(&self.context);
+        }
+    }
 }
 struct Accepted {
     context: Key,
     mailbox: Arc<Mailbox>,
-    bytes: usize,
     scratch: usize,
     bulk: bool,
     kind: DataKind,
@@ -420,7 +523,7 @@ pub(crate) struct Executor {
     order: VecDeque<u64>,
     sequences: BTreeMap<Key, Sequence>,
     next: u64,
-    bytes: usize,
+    memory: Arc<Mutex<Memory>>,
     storage_scratch: usize,
     bulk_scratch: usize,
 }
@@ -433,7 +536,7 @@ impl Default for Executor {
             order: VecDeque::new(),
             sequences: BTreeMap::new(),
             next: 1,
-            bytes: 0,
+            memory: Default::default(),
             storage_scratch: 0,
             bulk_scratch: 0,
         }
@@ -495,45 +598,69 @@ impl Executor {
         &mut self,
         context: impl Into<Context>,
         order: Order,
-        call: DataCall,
+        input: impl Into<Input>,
         host: LocalHost,
         binding: impl Into<Binding>,
         wake: Arc<Wake>,
     ) -> HostResult<Ticket> {
         let context = context.into();
         let binding = binding.into();
+        let Input { call, stream } = input.into();
         let Order { operation, mutation } = order;
-        call.operation.validate()?;
+        if stream.is_some() {
+            if !matches!(&call.operation, DataOperation::BloblogAppend { log, blobs, .. } if *log != [0; 15] && blobs.is_empty())
+            {
+                return Err(HostError::InvalidArgument);
+            }
+        } else {
+            call.operation.validate()?;
+        }
         let result_bytes = call.completion_bytes();
         let bytes = call
             .retained_bytes()
             .and_then(|input| input.checked_add(result_bytes))
             .ok_or(HostError::LimitExceeded)?;
-        let held: Vec<_> =
-            self.accepted.values().filter(|work| work.context == context.key()).collect();
-        let context_bytes: usize = held.iter().map(|work| work.bytes).sum();
-        if !admits_credit(self.accepted.len(), self.bytes, held.len(), context_bytes, bytes) {
-            return Err(HostError::LimitExceeded);
-        }
+        let held = self.accepted.values().filter(|work| work.context == context.key()).count();
+        let memory = {
+            let mut pool = self.memory.lock().map_err(|_| HostError::Internal)?;
+            let current = pool.contexts.get(&context.key()).copied().unwrap_or(0);
+            if !admits_credit(self.accepted.len(), pool.total, held, current, bytes) {
+                return Err(HostError::LimitExceeded);
+            }
+            pool.contexts.insert(context.key(), current + bytes);
+            pool.total += bytes;
+            Reservation {
+                pool: self.memory.clone(),
+                context: context.key(),
+                bytes: AtomicUsize::new(bytes),
+            }
+        };
         let bloblog = (call.operation.kind().bloblog() && !host.data.store.is_incognito())
             .then(|| host.blobs.bloblog_boundary(&call))
             .transpose()?;
         let id = self.next;
         self.next = id.checked_add(1).ok_or(HostError::LimitExceeded)?;
-        let bulk = matches!(
-            call.operation,
-            DataOperation::FileRead { .. }
-                | DataOperation::FileWrite { .. }
-                | DataOperation::FileTransferStart { .. }
-                | DataOperation::FileTransferChunk { .. }
-                | DataOperation::FileTransferCommit { .. }
-        );
-        let scratch = if bulk {
+        let bulk = stream.is_some()
+            || matches!(
+                call.operation,
+                DataOperation::FileRead { .. }
+                    | DataOperation::FileWrite { .. }
+                    | DataOperation::FileTransferStart { .. }
+                    | DataOperation::FileTransferChunk { .. }
+                    | DataOperation::FileTransferCommit { .. }
+            );
+        // Attachment reads go directly into the charged payload on the bulk pool.
+        let scratch = if stream.is_some() {
+            0
+        } else if bulk {
             3 * crate::engine::blob::MAX_FILE_BYTES as usize
         } else {
             STORAGE_CALL_SCRATCH
         };
         let mailbox = Arc::new(Mailbox {
+            page_stream: Mutex::new(None),
+            memory: Arc::new(memory),
+            result_bytes,
             cancel: Default::default(),
             ready: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
@@ -563,7 +690,6 @@ impl Executor {
             Accepted {
                 context: context.key(),
                 mailbox: mailbox.clone(),
-                bytes,
                 scratch,
                 bulk,
                 kind: call.operation.kind(),
@@ -572,6 +698,7 @@ impl Executor {
                 started: false,
                 finished: false,
                 work: Some(Work {
+                    input_stream: stream,
                     bloblog,
                     call,
                     host,
@@ -583,7 +710,6 @@ impl Executor {
             },
         );
         self.order.push_back(id);
-        self.bytes += bytes;
 
         Ok(ticket)
     }
@@ -674,8 +800,7 @@ impl Executor {
             })
     }
     fn remove(&mut self, id: u64) {
-        let work = self.accepted.remove(&id).expect("completed work owns credit");
-        self.bytes -= work.bytes;
+        self.accepted.remove(&id).expect("completed work owns credit");
         self.order.retain(|entry| *entry != id);
     }
     pub fn take(&mut self, ticket: Ticket) -> HostResult<Outcome> {
@@ -1112,6 +1237,76 @@ mod tests {
         assert_eq!(sequence.admit(5, 1, false), Err(HostError::StaleHandle));
         sequence.admit(5, 0, false).unwrap();
     }
+    #[test]
+    fn bloblog_attachment_reserves_before_input_and_holds_output_until_delivery() {
+        use crate::{
+            engine::ipc,
+            store::{EntryId, bloblog},
+        };
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+        };
+
+        let key = Context::from(context(Id::generate().unwrap())).key();
+        let base = DataCall {
+            volume: [1; 16],
+            operation: DataOperation::BloblogRead { log: [2; 15], cursor: None },
+        }
+        .completion_bytes();
+        let pool =
+            Arc::new(Mutex::new(Memory { total: base, contexts: BTreeMap::from([(key, base)]) }));
+        let memory = Arc::new(Reservation {
+            pool: pool.clone(),
+            context: key,
+            bytes: AtomicUsize::new(base),
+        });
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        sender.write_all(&1u16.to_le_bytes()).unwrap();
+        sender.write_all(&(MAX_CONTEXT_BYTES as u64).to_le_bytes()).unwrap();
+        let mut operation =
+            DataOperation::BloblogAppend { log: [2; 15], append_id: [3; 16], blobs: vec![] };
+        assert_eq!(
+            ipc::bloblog::read_append(receiver, &mut operation, |bytes| memory.grow(bytes)),
+            Err(HostError::LimitExceeded)
+        );
+        assert!(
+            matches!(operation, DataOperation::BloblogAppend { blobs, .. } if blobs.is_empty())
+        );
+
+        let id = Id::generate().unwrap();
+        let log = EntryId::generate().unwrap();
+        let entries =
+            bloblog::append_entries(id, id, log, id, &[vec![7; ipc::codec::MAX_MESSAGE]]).unwrap();
+        let expected = entries[0].id;
+        let cursor = bloblog::Cursor::parse(&format!(
+            "1/{id}/{log}/{}/1/{expected}",
+            crate::identifier::encode(&1u64.to_be_bytes())
+        ))
+        .unwrap();
+        let result = DataResult::BloblogPage(bloblog::Page { entries, cursor, more: false });
+        let bytes = result.retained_bytes().unwrap();
+        let mailbox = Arc::new(Mailbox {
+            page_stream: Mutex::new(None),
+            memory,
+            result_bytes: base,
+            cancel: Default::default(),
+            ready: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            result: Mutex::new(None),
+            wake: Arc::new(Wake::unix(sender)),
+        });
+        Work::complete(&mailbox, Ok(result), None);
+        let mut stream = mailbox.page_stream.lock().unwrap().take().unwrap();
+        drop(mailbox);
+        assert_eq!(pool.lock().unwrap().total, bytes);
+        stream.write_all(&[1]).unwrap();
+        let mut encoded = Vec::new();
+        stream.read_to_end(&mut encoded).unwrap();
+        assert_eq!(bloblog::decode(&encoded).unwrap()[0].id, expected);
+        assert_eq!(pool.lock().unwrap().total, 0);
+    }
+
     #[test]
     fn credits_enforce_counts_both_byte_caps_and_overflow() {
         assert!(admits_credit(0, 0, 0, 0, MAX_CONTEXT_BYTES));

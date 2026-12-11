@@ -887,7 +887,7 @@ fn initial_keys_share_the_selection_delay_then_fill_the_table(cx: &mut gpui::Tes
                 let _ = window.draw(cx);
                 window
                     .accessibility_nodes_for_test()
-                    .filter(|(_, node)| node.value() == Some("Loading..."))
+                    .filter(|(_, node)| node.value() == Some("Loading…"))
                     .count()
             })
             .unwrap()
@@ -3543,11 +3543,11 @@ fn kv_safety_hints_survive_cleared_guidance_and_emit_a_visual_notice(
             true,
             true,
             true,
-            "The write outcome could not be confirmed. Inspect the value or discard the draft before another save.",
+            "Playbit couldn’t confirm that the value was saved. Check the value or discard the draft before saving again.",
         ),
         (false, true, true, RETIRED_READ_HINT),
         (false, false, true, "This value changed. Review your draft before saving."),
-        (false, false, false, "Read-only preview. This value is too large to edit here."),
+        (false, false, false, "This value is too large to edit here. You can still preview it."),
     ] {
         window
             .update(cx, |browser, _, cx| {

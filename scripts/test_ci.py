@@ -33,6 +33,7 @@ class Planner(unittest.TestCase):
             'service/infra/release_state.py': {'export'},
             'service/infra/test_release_state.py': {'export'},
             'docs/manual/getting-started.md': {'website', 'export'},
+            'release-notes.md': {'macos', 'website', 'export'},
             'playbit/src/desktop/sidebar_view.rs': {'macos', 'clippy', 'style', 'service', 'export'},
             'playbit/src/platform/ios/account.rs': {'macos', 'clippy', 'style', 'service', 'export'},
             'playbit/src/platform/web/account.rs': {'linux', 'web', 'style', 'service', 'export'},

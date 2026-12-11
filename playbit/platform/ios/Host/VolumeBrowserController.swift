@@ -168,7 +168,7 @@ final class VolumeBrowserController: DatabaseTableController {
     }
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
         guard path.row < rows.count else {
-            return cell(path.row == rows.count && nextPage != nil ? "Next page" : "First page", disclosure: false)
+            return cell(path.row == rows.count && nextPage != nil ? "Next Page" : "First Page", disclosure: false)
         }
         let row = rows[path.row]
         let cell = cell(row["filename"] as? String ?? row["name"] as? String ?? "Entry")
@@ -203,7 +203,7 @@ final class VolumeBrowserController: DatabaseTableController {
             tableView.reloadData()
             navigationController?.pushViewController(DatabaseController(reference: DatabaseBrowser.reference(volume: volume, entry: id)), animated: true)
         } else {
-            alert("File opening is not available in this iOS browser yet.")
+            alert("This iOS browser can’t open files yet.")
         }
     }
 }
@@ -237,7 +237,7 @@ final class DatabaseController: DatabaseTableController {
                       let entry = details["entry"] as? [String: Any], let id = entry["id"] as? String,
                       let info = entry["info"] as? [String: Any], let kind = info["kind"] as? [String: Any], kind["type"] as? String == "kv_db" else {
                     self.busy = false
-                    self.alert("The database response could not be read.")
+                    self.alert("Playbit couldn’t read the database response.")
                     return
                 }
                 self.address = DatabaseBrowser.address(volumeID, id)
@@ -248,12 +248,12 @@ final class DatabaseController: DatabaseTableController {
                 }
                 self.title = info["name"] as? String ?? "Database"
                 self.writable = details["writable"] as? Bool ?? false
-                self.navigationItem.prompt = self.writable ? nil : "Read only"
+                self.navigationItem.prompt = self.writable ? nil : "Read Only"
                 if info["protocol"] as? String == "blob_log" {
                     self.keys = []
                     self.nextPage = nil
                     self.after = nil
-                    self.message.text = "Append log editing is not available in this browser."
+                    self.message.text = "This browser can’t edit append logs."
                     self.navigationItem.rightBarButtonItem = nil
                     self.busy = false
                     self.tableView.reloadData()
@@ -289,7 +289,7 @@ final class DatabaseController: DatabaseTableController {
         keys.count + (nextPage == nil ? 0 : 1) + (after == nil ? 0 : 1)
     }
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
-        guard path.row < keys.count else { return cell(path.row == keys.count && nextPage != nil ? "Next page" : "First page", disclosure: false) }
+        guard path.row < keys.count else { return cell(path.row == keys.count && nextPage != nil ? "Next Page" : "First Page", disclosure: false) }
         let key = keys[path.row]["bytes"] as? [UInt8] ?? []
         return cell(String(bytes: key, encoding: .utf8) ?? DatabaseBrowser.hex(key), detail: "\(keys[path.row]["len_bytes"] ?? 0) bytes")
     }
@@ -304,12 +304,12 @@ final class DatabaseController: DatabaseTableController {
         }
     }
     @objc private func addKey() {
-        let alert = UIAlertController(title: "New key", message: nil, preferredStyle: .alert)
+        let alert = UIAlertController(title: "New Key", message: nil, preferredStyle: .alert)
         alert.addTextField { $0.placeholder = "Key"; $0.autocapitalizationType = .none }
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Create", style: .default) { [weak self, weak alert] _ in
             guard let self, let name = alert?.textFields?.first?.text, !name.isEmpty else { return }
-            guard name.utf8.count <= 511 else { self.alert("A key must contain at most 511 UTF-8 bytes."); return }
+            guard name.utf8.count <= 511 else { self.alert("A key can contain up to 511 UTF-8 bytes."); return }
             let key = Array(name.utf8)
             self.navigationController?.pushViewController(DatabaseValueController(address: self.address, key: key, writable: true, creating: true), animated: true)
         })
@@ -377,7 +377,7 @@ final class DatabaseValueController: UIViewController, DatabaseDraft, UITextView
                 if (value["total_bytes"] as? NSNumber)?.uint64Value != UInt64(bytes.count) {
                     self.editor.isEditable = false
                     self.navigationItem.rightBarButtonItem?.isEnabled = false
-                    self.message.text = "Showing the first 16 KiB. Editing this large value is not available here."
+                    self.message.text = "This value is too large to edit here. You can preview the first 16 KiB."
                 }
             case .failure(let error): self.editor.isEditable = false; self.message.text = error.localizedDescription
             }

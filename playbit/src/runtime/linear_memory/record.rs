@@ -63,8 +63,13 @@ impl Memory<'_> {
         input: bool,
         excluded: Option<Region>,
     ) -> HostResult<Region> {
-        let header = self.admit(pointer, 1, 4, layout.alignment, 1)?;
-        let size = header.u32(self.data, 0);
+        let width = layout.fields[0].1 as u32;
+        let header = self.admit(pointer, 1, width, layout.alignment, 1)?;
+        let size = if width == 8 {
+            u32::try_from(header.u64(self.data, 0)).map_err(|_| Error::LimitExceeded)?
+        } else {
+            header.u32(self.data, 0)
+        };
         layout.admit(size, input)?;
         let record = self.admit(pointer, size, 1, layout.alignment, MAX_RECORD_BYTES)?;
         if let Some(excluded) = excluded {

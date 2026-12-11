@@ -45,18 +45,18 @@ final class AccountNameController: UIViewController, UITextFieldDelegate {
         message.font = .preferredFont(forTextStyle: .body)
         message.adjustsFontForContentSizeCategory = true
         save.configuration = .filled()
-        save.setTitle("Save display name", for: .normal)
+        save.setTitle("Save Display Name", for: .normal)
         save.accessibilityIdentifier = "account-display-name-save"
         save.addTarget(self, action: #selector(submit), for: .touchUpInside)
         let explanation = UILabel()
-        explanation.text = "Hello friend and welcome. Please tell us what we should call you. You can change your display name later in account settings."
+        explanation.text = "Enter the name you’d like to use. You can change it later in account settings."
         explanation.numberOfLines = 0
         explanation.font = .preferredFont(forTextStyle: .body)
         explanation.adjustsFontForContentSizeCategory = true
         backup.numberOfLines = 0
         backup.font = .preferredFont(forTextStyle: .footnote)
         backup.adjustsFontForContentSizeCategory = true
-        retryBackup.setTitle("Retry saving account key", for: .normal)
+        retryBackup.setTitle("Retry Saving Account Key", for: .normal)
         retryBackup.addTarget(self, action: #selector(retryAccountKeyBackup), for: .touchUpInside)
         retryBackup.isHidden = true
         let stack = UIStackView(arrangedSubviews: [field, message, save, explanation, backup, retryBackup])
@@ -94,7 +94,7 @@ final class AccountNameController: UIViewController, UITextFieldDelegate {
             case .success(let state):
                 self.backup.isHidden = pb_ios_saved_account_available() == 0
                 let backupState = state["account_key_backup"] as? String ?? "unavailable"
-                self.backup.text = ["unavailable": "Account key recovery copy unavailable", "pending": "Saving account key recovery copy…", "saved": "Account key recovery copy saved", "failed": "Couldn’t save the account key recovery copy. Your local account is ready."][backupState]
+                self.backup.text = ["unavailable": "Backup copy of your account key unavailable", "pending": "Saving a backup copy of your account key…", "saved": "Backup copy of your account key saved", "failed": "Your local account is ready, but Playbit couldn’t save a backup copy of your account key."][backupState]
                 self.retryBackup.isHidden = backupState != "failed" || self.backup.isHidden
                 self.loadFailure = nil
                 self.navigationItem.rightBarButtonItem = nil
@@ -129,10 +129,10 @@ final class AccountNameController: UIViewController, UITextFieldDelegate {
         field.isEnabled = available && !working
         let valid = Self.valid(field.text ?? "")
         save.isEnabled = available && !working && field.markedTextRange == nil && valid
-        save.setTitle(working ? "Saving display name…" : "Save display name", for: .normal)
+        save.setTitle(working ? "Saving display name…" : "Save Display Name", for: .normal)
         let invalid = (field.text ?? "").utf8.prefix(257).count > 256
-            ? "Use a shorter display name." : "Enter a display name using one line of text."
-        message.text = failure ?? loadFailure ?? (!available ? "Your account data is still loading. Your existing name will be preserved."
+            ? "Use a shorter display name." : "Enter a display name on one line."
+        message.text = failure ?? loadFailure ?? (!available ? "Your account is still loading. Your current name will stay the same."
             : (!valid && !(field.text ?? "").isEmpty ? invalid : nil))
     }
     @objc private func retryAccountKeyBackup() {
@@ -227,7 +227,7 @@ final class UserAgreementController: UIViewController {
         let source = pb_ios_user_agreement()
         guard let bytes = source.bytes, (1...8192).contains(source.len),
               let markdown = String(bytes: UnsafeBufferPointer(start: bytes, count: source.len), encoding: .utf8) else {
-            body.text = "The user agreement could not be opened."
+            body.text = "Playbit couldn’t open the user agreement."
             body.frame = view.bounds
             body.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             view.addSubview(body)
@@ -246,7 +246,7 @@ final class UserAgreementController: UIViewController {
         }
         body.attributedText = document
         accept.configuration = .filled()
-        accept.setTitle("Agree and continue", for: .normal)
+        accept.setTitle("Agree and Continue", for: .normal)
         accept.accessibilityIdentifier = "user-agreement-accept"
         accept.addTarget(self, action: #selector(acceptAgreement), for: .touchUpInside)
         view.addSubview(body)
@@ -274,7 +274,7 @@ final class UserAgreementController: UIViewController {
             switch result {
             case .success: AccountNameController.finish(from: self, onContinue: self.onContinue)
             case .failure(let error):
-                let alert = UIAlertController(title: "Couldn’t save acceptance", message: error.localizedDescription, preferredStyle: .alert)
+                let alert = UIAlertController(title: "Couldn’t save your agreement acceptance", message: error.localizedDescription, preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "OK", style: .default))
                 self.present(alert, animated: true)
             }

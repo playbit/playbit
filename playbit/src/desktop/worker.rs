@@ -354,7 +354,7 @@ impl Worker {
         if queued.credit.as_ref().is_some_and(worker_queue::Credit::cancelled) {
             let epoch = queued.epoch;
             let mut response = retired_response(queued);
-            response.result = Err("Size calculation cancelled".into());
+            response.result = Err("Size calculation canceled".into());
             response.recovery_epoch = Some(epoch);
             return self.respond(response);
         }

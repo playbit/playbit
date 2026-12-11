@@ -176,7 +176,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             } else {
                 guard node.volume == parent.volume, node.volume != nil else {
                     throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.cannotSynchronize.rawValue,
-                        userInfo: [NSLocalizedDescriptionKey: "Moving between Playbit volumes is not supported. Copy the item instead."])
+                        userInfo: [NSLocalizedDescriptionKey: "To move an item between Playbit volumes, copy it to the other volume."])
                 }
                 var modify = try node.entryRequest("modify")
                 modify.merge(try parent.parentFields()) { _, new in new }

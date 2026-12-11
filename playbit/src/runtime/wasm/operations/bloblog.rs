@@ -13,8 +13,8 @@ pub(super) fn append_begin(
     volume: u64,
     log: u32,
     blobs: u32,
-    count: u32,
-    stride: u32,
+    count: u64,
+    stride: u64,
     append_id: u32,
 ) -> i64 {
     call(caller, |state, memory| {
@@ -29,7 +29,16 @@ pub(super) fn append_begin(
             ..Default::default()
         };
         pending_data::admit_entry(state, entry, Opcode::BloblogAppendBegin)?;
-        let blobs = input::bloblog_blobs(memory, blobs, count, stride, None)?;
+        let count = u32::try_from(count).map_err(|_| HostError::LimitExceeded)?;
+        let stride = u32::try_from(stride).map_err(|_| HostError::LimitExceeded)?;
+        let blobs = input::bloblog_blobs(
+            memory,
+            blobs,
+            count,
+            stride,
+            None,
+            crate::runtime::host::MAX_RETAINED_DATA_BYTES.saturating_sub(state.pending_data_bytes),
+        )?;
         let handle = pending_data::begin_entry(
             state,
             entry,
@@ -45,7 +54,8 @@ pub(super) fn read_begin(
     volume: u64,
     log: u32,
     cursor: u32,
-    length: u32,
+    length: u64,
+    offset: u64,
 ) -> i64 {
     call(caller, |state, memory| {
         let log = memory.input(log, 15, 1, 1, 15, None)?;
@@ -55,6 +65,7 @@ pub(super) fn read_begin(
             ..Default::default()
         };
         pending_data::admit_entry(state, entry, Opcode::BloblogReadBegin)?;
+        let length = u32::try_from(length).map_err(|_| HostError::LimitExceeded)?;
         let bytes = memory.input(cursor, length, 1, 1, abi::MAX_CURSOR_BYTES as u32, None)?;
         let cursor = if length == 0 {
             None
@@ -67,7 +78,7 @@ pub(super) fn read_begin(
         let handle = pending_data::begin_entry(
             state,
             entry,
-            DataOperation::BloblogRead { log: entry.entry_id, cursor },
+            DataOperation::BloblogReadChunk { log: entry.entry_id, cursor, offset },
             Opcode::BloblogReadBegin,
         )?;
         Ok(playbit_api::abi::dispatch::pack_handle(handle.generation, handle.slot) as i64)
@@ -80,27 +91,29 @@ pub(super) fn take(
     slot: u32,
     opcode: Opcode,
     pointer: u32,
-    capacity: u32,
+    capacity: u64,
     count: u32,
 ) -> i64 {
     call(caller, |state, memory| {
         let handle = OperationHandle { generation, slot };
         pending_data::admit_take(state, handle, opcode)?;
-        let count = memory.admit(count, 1, 4, 4, 1)?;
-        let limit = match opcode {
-            Opcode::BloblogAppendTake => abi::MAX_CURSOR_BYTES,
-            Opcode::BloblogReadTake => abi::MAX_PAGE_BYTES,
-            _ => return Err(HostError::Unsupported),
+        let limit = if opcode == Opcode::BloblogAppendTake {
+            abi::MAX_CURSOR_BYTES as u32
+        } else {
+            u32::MAX
         };
-        let bytes = memory.admit(pointer, capacity, 1, 1, limit as u32)?;
+        let count = memory.admit(count, 1, 8, 8, 1)?;
+        let capacity = u32::try_from(capacity).map_err(|_| HostError::LimitExceeded)?;
+        let bytes = memory.admit(pointer, capacity, 1, 1, limit)?;
         disjoint(&[count, bytes])?;
         pending_data::take(state, handle, opcode, |_, result| {
-            let length = result.bloblog_output_bytes()?;
-            count.write(memory.data, 0, &(length as u32).to_le_bytes());
-            if length > capacity as usize {
+            let frame = result.bloblog_bytes()?;
+            let length = frame.len() as u64;
+            count.write(memory.data, 0, &length.to_le_bytes());
+            if length > u64::from(capacity) {
                 return Err(HostError::BufferTooSmall);
             }
-            result.encode_bloblog(bytes.sub(0, length).bytes_mut(memory.data))?;
+            bytes.sub(0, frame.len()).bytes_mut(memory.data).copy_from_slice(frame);
             Ok(0)
         })
     })

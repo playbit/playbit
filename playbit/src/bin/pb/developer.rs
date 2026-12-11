@@ -71,6 +71,11 @@ pub(super) fn init(
         {
             return Err("existing source identity differs from initialization options".into());
         }
+        if options.template.is_some() {
+            return Err("--template selects the starter for a new project; \
+                this directory already contains a Playbit project"
+                .into());
+        }
         let _api = crate::project::prepare_sdk(&directory, executable)?;
         playbit::package::metadata::generate(&directory, &manifest)?;
         let declaration = playbit::package::read_volume_initializers(&directory)?
@@ -85,6 +90,7 @@ pub(super) fn init(
         options.name,
         options.app_id,
         options.language,
+        options.template,
         executable,
         profile,
     )?;
@@ -99,10 +105,14 @@ pub(super) fn init(
     })()
     .map_err(|error| project.recovery_error(error))?;
     project.finish()?;
-    playbit::diagnostic!("Created src, playbit.toml, the app icon and README.md");
-    playbit::diagnostic!(
-        "Run the app with `pb run` and use `pb schema-gen src/schema.pbdoc-schema` if you change the schema"
-    );
+    playbit::diagnostic!("Created src, playbit.toml and README.md");
+    if directory.join("src/schema.pbdoc-schema").is_file() {
+        playbit::diagnostic!(
+            "Run the app with `pb run` and use `pb schema-gen src/schema.pbdoc-schema` if you change the schema"
+        );
+    } else {
+        playbit::diagnostic!("Run the app with `pb run`");
+    }
     Ok(
         json!({"source":directory,"volume":root,"timing_us":{"total":started.elapsed().as_micros()}}),
     )
@@ -183,6 +193,7 @@ struct InitOptions<'a> {
     name: Option<&'a str>,
     app_id: Option<&'a str>,
     language: Option<playbit::package::Language>,
+    template: Option<crate::project::Template>,
 }
 
 impl<'a> InitOptions<'a> {
@@ -191,7 +202,7 @@ impl<'a> InitOptions<'a> {
         let mut arguments = args.iter();
         while let Some(argument) = arguments.next() {
             let (flag, value) = argument.split_once('=').unwrap_or((argument, ""));
-            if matches!(flag, "--name" | "--app-id" | "--lang") {
+            if matches!(flag, "--name" | "--app-id" | "--lang" | "--template") {
                 let value = if argument.contains('=') {
                     value
                 } else {
@@ -201,9 +212,9 @@ impl<'a> InitOptions<'a> {
                     "--name" if options.name.is_none() => options.name = Some(value),
                     "--app-id" if options.app_id.is_none() => {
                         if !playbit::package::valid_app_id(value) {
-                            return Err("invalid --app-id: expected 1–64 lowercase ASCII \
-                                letters/digits in nonempty components separated by dots or \
-                                hyphens"
+                            return Err("invalid --app-id: use a 16-byte base58 ID or lowercase \
+                                ASCII letters and digits separated by single dots or hyphens. \
+                                An optional .namespace counts toward the 64-byte limit."
                                 .into());
                         }
                         options.app_id = Some(value);
@@ -211,16 +222,22 @@ impl<'a> InitOptions<'a> {
                     "--lang" if options.language.is_none() => {
                         options.language = Some(crate::sdk::language(value)?);
                     }
+                    "--template" if options.template.is_none() => {
+                        options.template = Some(crate::project::Template::parse(value)?);
+                    }
                     _ => return Err(format!("repeated {flag}").into()),
                 }
             } else if !argument.starts_with('-') && options.path.is_none() {
                 options.path = Some(argument);
             } else {
-                return Err(
-                    "expected pb init [PATH] [--name NAME] [--app-id ID] [--lang rust|ocaml]"
-                        .into(),
-                );
+                return Err("expected pb init [PATH] [--name NAME] [--app-id ID] \
+                    [--lang rust|ocaml] [--template list|canvas|multiplayer]"
+                    .into());
             }
+        }
+        if options.language == Some(playbit::package::Language::Ocaml) && options.template.is_some()
+        {
+            return Err("--template selects a Rust starter; omit it with --lang ocaml".into());
         }
         Ok(options)
     }
@@ -416,20 +433,23 @@ fn parse_gas_limit(value: &str) -> Result<Option<NonZeroU64>> {
 }
 
 fn build(directory: &Path, command: &str) -> Result<u128> {
-    crate::sdk::before_build(directory, &Manifest::read(directory)?)?;
+    let manifest = Manifest::read(directory)?;
+    crate::sdk::before_build(directory, &manifest)?;
     let _api = crate::project::prepare_sdk(directory, &std::env::current_exe()?)?;
     playbit::diagnostic!("Building app from source: {command}");
     let started = Instant::now();
-    playbit::package::metadata::generate(directory, &Manifest::read(directory)?)?;
-    if Manifest::read(directory)?.lang == Some(playbit::package::Language::Ocaml) {
+    playbit::package::metadata::generate(directory, &manifest)?;
+    if manifest.lang == Some(playbit::package::Language::Ocaml) {
         crate::sdk::build_ocaml(directory, command == "release")?;
-        return Ok(started.elapsed().as_micros());
+    } else {
+        let mut child = Command::new("sh");
+        crate::sdk::configure(&mut child);
+        child.arg("-c").arg(command).current_dir(directory);
+        execute(child)?;
     }
-    let mut child = Command::new("sh");
-    crate::sdk::configure(&mut child);
-    child.arg("-c").arg(command).current_dir(directory);
-    execute(child)?;
-    Ok(started.elapsed().as_micros())
+    let compiler_us = started.elapsed().as_micros();
+    playbit::diagnostic!("{} built successfully.", manifest.name);
+    Ok(compiler_us)
 }
 
 pub(super) fn artifact(
@@ -1090,7 +1110,7 @@ fn watch_updates(
             }
             Ok(None) => {}
             Err(error) => playbit::diagnostic!(
-                "Development update failed: {error}. The last working build is still running. Watching continues."
+                "Development update failed: {error}. The last working build is still running. Watching continues; save an edit to try again. For a synchronization failure, run pb doctor."
             ),
         }
     }

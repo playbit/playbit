@@ -115,7 +115,7 @@ test('finite timeout releases the owner queue and retirement drops a parked stac
     await guest.deadline.enter();
     guest.deadline.retire();
     assert.equal(guest.deadline.canEnter(true),false);
-    assert.throws(() => guest.deadline.enter(), /retired/);
+    assert.throws(() => guest.deadline.enter(), /Guest deadline owner ended/);
     assert.equal(memory.getUint32(0,true),2);
 });
 

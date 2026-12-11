@@ -18,6 +18,9 @@ struct Intent {
     // Distinguish an existing .git directory from one left by an interrupted setup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     preserve_git: bool,
+    // The starter that supplied `files`. Omitted for the default list starter.
+    #[serde(default, skip_serializing_if = "Template::is_list")]
+    template: Template,
     files: BTreeMap<PathBuf, Vec<u8>>,
 }
 
@@ -46,7 +49,7 @@ impl<'a> Initialization<'a> {
         executable: &Path,
         profile: &Path,
     ) -> Result<Self> {
-        Self::begin_with_language(directory, name, None, None, executable, profile)
+        Self::begin_with_language(directory, name, None, None, None, executable, profile)
     }
 
     pub(crate) fn begin_with_language(
@@ -54,6 +57,7 @@ impl<'a> Initialization<'a> {
         name: Option<&str>,
         app_id: Option<&str>,
         language: Option<playbit::package::Language>,
+        starter: Option<Template>,
         executable: &Path,
         profile: &Path,
     ) -> Result<Self> {
@@ -85,23 +89,33 @@ impl<'a> Initialization<'a> {
                 preserve_git = true;
             }
             let resolved = directory.canonicalize()?;
-            let directory_name = resolved.file_name().and_then(|name| name.to_str());
             let name = name
-                .or(directory_name)
+                .or_else(|| resolved.file_name()?.to_str())
                 .ok_or("directory name is not valid UTF-8; provide --name")?;
             let app_id = match app_id {
                 Some(app_id) => app_id.to_owned(),
-                None => directory_app_id(
-                    directory_name.ok_or("directory name is not valid UTF-8; provide --app-id")?,
-                ),
+                None => {
+                    let mut bytes = [0; 16];
+                    getrandom::fill(&mut bytes)
+                        .map_err(|error| format!("could not generate app ID: {error}"))?;
+                    playbit::identifier::encode(&bytes)
+                }
             };
+            let template_choice = starter.unwrap_or_default();
             let files = template(
                 name,
-                &app_id,
+                app_id,
                 executable,
                 language.unwrap_or(playbit::package::Language::Rust),
+                template_choice,
             )?;
-            Intent { profile: profile.clone(), prepared: false, preserve_git, files }
+            Intent {
+                profile: profile.clone(),
+                prepared: false,
+                preserve_git,
+                template: template_choice,
+                files,
+            }
         };
         let value = Self { directory, intent, _lock: lock };
         value.check_intent().map_err(|error| {
@@ -148,6 +162,12 @@ impl<'a> Initialization<'a> {
                 "retained initialization uses a different language; retry without --lang".into()
             );
         }
+        if starter.is_some_and(|starter| starter != value.intent.template) {
+            return Err(
+                "retained initialization uses a different template; retry without --template"
+                    .into(),
+            );
+        }
         // An atomic, synced intent is published before any project file or IPC.
         if !retained {
             publish(&path, &serde_json::to_vec(&value.intent)?, false).map_err(|e| {
@@ -185,7 +205,9 @@ impl<'a> Initialization<'a> {
         }
         self.bytes(".gitignore")?;
         let manifest = self.original_manifest()?;
-        self.bytes(manifest.icon.as_deref().ok_or("project template is missing its icon path")?)?;
+        if let Some(icon) = &manifest.icon {
+            self.bytes(icon)?;
+        }
         if manifest.lang == Some(playbit::package::Language::Ocaml) {
             self.bytes("src/app.ml")?;
         } else {
@@ -336,21 +358,6 @@ impl<'a> Initialization<'a> {
             self.directory.display()
         )
     }
-}
-
-fn directory_app_id(name: &str) -> String {
-    let mut app_id = String::new();
-    for byte in name.bytes().map(|byte| byte.to_ascii_lowercase()) {
-        let separator = matches!(byte, b'.' | b'-')
-            && app_id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric);
-        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || separator {
-            app_id.push(char::from(byte));
-        }
-    }
-    if app_id.ends_with(['.', '-']) {
-        app_id.pop();
-    }
-    app_id
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {

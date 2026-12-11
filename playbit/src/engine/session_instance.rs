@@ -34,11 +34,11 @@ impl StartupPhase {
         match self {
             Self::PreparingApp | Self::Loading => "Preparing app…",
             Self::CreatingSession => "Creating session…",
-            Self::PreparingApplication => "Preparing application…",
+            Self::PreparingApplication => "Preparing app…",
             Self::Starting => "Starting app…",
             Self::Instantiating | Self::OpeningWindow => "Opening window…",
             Self::Ready => "Ready",
-            Self::Failed => "The app could not finish opening. Inspect the session log.",
+            Self::Failed => "Playbit couldn’t open the app. Check the session log.",
         }
     }
 }

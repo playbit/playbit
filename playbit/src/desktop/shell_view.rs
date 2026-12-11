@@ -1,5 +1,6 @@
 //! Main window layout, navigation, and shared UI controls.
 use super::*;
+use crate::desktop::theme::{color as theme_color, color_or as theme_color_or};
 use crate::ui::desktop::zoom::length as ui;
 use playbit_api::ui::{Theme, ThemeColor as Role};
 
@@ -12,6 +13,7 @@ pub(super) struct Shell {
     pub(super) account_name_focus: bool,
     pub(super) visual_bell: Option<feedback::Bell>,
     pub(super) update_notice: Option<(String, crate::engine::UpdateStatus)>,
+    pub(super) whats_new: whats_new::State,
     pub(super) trash_volume_prompt: bool,
     pub(super) volume_rename: Option<sidebar_view::VolumeRename>,
     pub(super) pending_volume: Option<volume_creation::Pending>,
@@ -19,7 +21,11 @@ pub(super) struct Shell {
     pub(super) sign_out_error: Option<String>,
     pub(super) sign_in: Option<Entity<crate::ui::desktop::sign_in::SignIn>>,
     pub(super) sign_in_opening: bool,
+    /// Launch settings for the first sign-in form, if the profile needs one.
+    pub(super) sign_in_automation: crate::ui::desktop::sign_in::automation::Automation,
     pub(super) channel: crate::release_channel::ReleaseChannel,
+    /// PLAYBIT_OFFLINE_MODE: local use without sign-in, AP, updates or crash uploads.
+    pub(super) offline_mode: bool,
     pub(super) focus: gpui::FocusHandle,
     pub(super) focus_window: bool,
     pub(super) send: RequestSender,
@@ -154,8 +160,10 @@ impl Shell {
         let host = cx.new(|cx| {
             let mut host = Self::new(worker, urls, cx);
             host.channel = crate::engine::profile::current().1;
+            host.offline_mode = offline_mode();
             host.focus_window = focus_window;
             host.initial_link = opening_link;
+            host.check_whats_new(cx);
             host
         });
         // The application action owns the host while an initial link is being
@@ -264,15 +272,25 @@ impl Shell {
             },
             |window, cx| {
                 window.focus(&entity.read(cx).focus);
+                entity.update(cx, |_, cx| {
+                    cx.observe_window_activation(window, |host, window, cx| {
+                        host.track_whats_new_reading(window, cx);
+                    })
+                    .detach();
+                });
                 let host = entity.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     host.update(cx, |host, cx| {
                         if host.modal_open(cx) {
                             return false;
                         }
-                        host.browser.as_ref().is_none_or(|browser| {
+                        let can_close = host.browser.as_ref().is_none_or(|browser| {
                             browser.update(cx, |browser, cx| browser.retain_local_drafts(cx))
-                        })
+                        });
+                        if can_close {
+                            host.leave_whats_new(cx);
+                        }
+                        can_close
                     })
                     .unwrap_or(true)
                 });
@@ -292,9 +310,15 @@ impl Shell {
     }
 }
 
+/// Startup validated the variable before any window or engine request.
+pub(super) fn offline_mode() -> bool {
+    crate::engine::offline_mode::from_environment().expect("startup validated offline mode")
+}
+
 pub(super) fn maybe_send_crash_reports(cx: &mut Context<Shell>, shell: &mut Shell) {
     // The distributed collector credential is only configured for Public and Testing.
     if shell.channel.is_personal()
+        || shell.offline_mode
         || shell.crash_reports_pending
         || shell.signing_out
         || shell.sign_out_prompt
@@ -406,7 +430,7 @@ impl Shell {
         } else if self.selected_session_id().is_some() {
             "Session".into()
         } else {
-            "New session".into()
+            "New Session".into()
         }
     }
     fn panel_header(
@@ -430,7 +454,7 @@ impl Shell {
             .items_center()
             .px(ui(16.))
             .bg(rgba(theme.color(Role::WindowBackground).0))
-            .when(!new_session, |header| {
+            .when(!new_session || theme::has_custom_palette(), |header| {
                 header.border_b_1().border_color(rgba(theme.color(Role::Separator).0))
             })
             .font_family(UI_FONT_FAMILY)
@@ -463,7 +487,42 @@ impl Shell {
             return div().h_full().flex_1().min_w_0().flex().flex_col().child(main);
         }
         if self.sidebar_volumes && self.browser.is_none() && !inline_form {
-            return div().h_full().flex_1().bg(rgba(theme.color(Role::PanelBackground).0));
+            if !theme::has_custom_palette() {
+                return div().h_full().flex_1().bg(rgba(theme.color(Role::PanelBackground).0));
+            }
+            let (title, hint) = if self.sidebar_volume_count() == 0 {
+                ("No volumes yet", "Use + to create a place for your app data.")
+            } else {
+                ("Select a volume", "Choose a volume from the sidebar to browse its data.")
+            };
+            return div()
+                .h_full()
+                .flex_1()
+                .min_w_0()
+                .bg(rgba(theme.color(Role::WindowBackground).0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(ui(10.))
+                .px(ui(24.))
+                .text_center()
+                .child(
+                    gpui::svg()
+                        .path("volume-cell")
+                        .size(ui(28.))
+                        .text_color(theme_color(Role::FocusRing)),
+                )
+                .child(
+                    self.host_text(HostText::EmptyVolumesTitle, title, cx)
+                        .text_size(ui(16.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD),
+                )
+                .child(
+                    self.host_text(HostText::EmptyVolumesHint, hint, cx)
+                        .text_size(ui(13.))
+                        .text_color(theme_color(Role::TextSecondary)),
+                );
         }
         let panel_title = self.panel_title(cx);
         let header = self.panel_header(window, theme, panel_title, cx);
@@ -483,10 +542,12 @@ impl Shell {
         if self.modal_open(cx) {
             return;
         }
-        if self.host_controls.iter().any(|(id, control)| {
-            !self.rendered_host_controls.contains(id) && control.read(cx).focused(window)
-        }) || self.personal.is_none()
-            && self.personal_controls.values().any(|control| control.read(cx).focused(window))
+        if self.whats_new.hidden_reader_has_focus(window, cx)
+            || self.host_controls.iter().any(|(id, control)| {
+                !self.rendered_host_controls.contains(id) && control.read(cx).focused(window)
+            })
+            || self.personal.is_none()
+                && self.personal_controls.values().any(|control| control.read(cx).focused(window))
         {
             window.focus(&self.focus);
         }
@@ -549,6 +610,7 @@ impl Render for Shell {
                 .then_some(account_menu::dialog_action as fn(&dyn gpui::Action) -> bool),
         );
         self.present_feedback(window, cx);
+        self.track_whats_new_reading(window, cx);
         crate::ui::desktop::zoom::apply(window, cx);
         window.set_min_size(sessions_min_size(crate::ui::desktop::zoom::factor(cx)));
         self.rendered_host_controls.clear();
@@ -568,7 +630,8 @@ impl Render for Shell {
                 .flex_col()
                 .gap_4()
                 .font_family(UI_FONT_FAMILY)
-                .bg(gpui::rgb(0xf5f5f5));
+                .when(theme::has_custom_palette(), |v| v.text_color(theme_color(Role::Text)))
+                .bg(theme_color_or(Role::PanelBackground, gpui::rgb(0xf5f5f5)));
             if let Some(error) = self.sign_out_error.clone() {
                 content = content
                     .child("Couldn’t finish signing out")
@@ -602,7 +665,10 @@ impl Render for Shell {
         let theme = theme();
         let status = self.status_bar(window, &theme, cx);
 
-        let content = if self.sidebar_volumes && self.trash_open {
+        let content = if let Some(reader) = self.whats_new.reader().cloned() {
+            self.sync_application_details(None, cx);
+            div().h_full().flex_1().min_w_0().child(reader)
+        } else if self.sidebar_volumes && self.trash_open {
             self.sync_application_details(None, cx);
             self.trash_panel(window, cx)
         } else if let Some(content) = self.application_browser_content(window, cx) {

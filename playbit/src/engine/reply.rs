@@ -41,7 +41,7 @@ pub enum TransferProgress {
 impl TransferProgress {
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::Connecting { hostname } => format!("Connecting to {hostname}"),
+            Self::Connecting { hostname } => format!("Connecting to {hostname}…"),
             Self::Account => "Syncing account…".into(),
             Self::Registrations { current, total } => {
                 format!("Publishing item {current} of {total}…")
@@ -442,6 +442,7 @@ pub enum Reply {
         #[rkyv(with = rkyv::with::AsBox)]
         context: super::service_call::Context,
     },
+    BloblogPageStream(#[rkyv(with = rkyv::with::AsBox)] super::service_call::Outcome),
     Syscall(#[rkyv(with = rkyv::with::AsBox)] super::service_call::Outcome),
     FileCall(#[rkyv(with = rkyv::with::AsBox)] super::file_service::Outcome),
     InstanceEvents(#[rkyv(with = rkyv::with::AsBox)] super::service_events::Notice),
@@ -766,7 +767,7 @@ impl ArchivedReply {
                     && reply.operation.to_native() == *operation && reply.kind.to_native() == request.kind())
             }
             Q::Syscall { context, operation, mutation, call } => {
-                matches!(self, Self::Syscall(reply) if reply.context.matches(*context) && reply.operation.to_native() == *operation
+                matches!(self, Self::Syscall(reply) | Self::BloblogPageStream(reply) if reply.context.matches(*context) && reply.operation.to_native() == *operation
                 && reply.volume.0 == call.volume && reply.mutation.to_native() == *mutation && reply.kind.to_native() == call.operation.kind() as u32)
             }
             Q::ToolContextOpen { .. } => {

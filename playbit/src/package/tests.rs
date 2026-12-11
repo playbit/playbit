@@ -81,6 +81,29 @@ fn required_features_gate_execution_without_blocking_retention_or_display() {
 }
 
 #[test]
+fn source_features_need_no_manual_order_and_each_fault_is_identified() {
+    let source = "app_id='counter'\nname='Counter'\nlang='ocaml'\n";
+    let features = |list: &str| {
+        Manifest::from_source(&format!("{source}required_host_features={list}\n"))
+            .map(|manifest| manifest.required_host_features)
+    };
+    // An appended name must not fail a later update for its position alone.
+    assert_eq!(
+        features("['wake.after','clock.read','session.info','clock.read']").unwrap(),
+        ["clock.read", "session.info", "wake.after"]
+    );
+    let error = features("['clock.read','Session.Info']").unwrap_err().to_string();
+    assert!(error.contains("\"Session.Info\""), "{error}");
+    let names = (0..=codec::MAX_REQUIRED_HOST_FEATURES).map(|index| format!("'f{index:02}'"));
+    let error = features(&format!("[{}]", names.collect::<Vec<_>>().join(","))).unwrap_err();
+    assert!(error.to_string().contains("65 given"), "{error}");
+    // A package keeps the canonical order, so its decoder names the misplaced pair.
+    let package = br#"{"app_id":"test","name":"Example","required_host_features":["z","a"]}"#;
+    let error = Package::from_bytes(&with_metadata(package, &[])).unwrap_err().to_string();
+    assert!(error.contains("\"a\" cannot follow \"z\""), "{error}");
+}
+
+#[test]
 fn optional_trace_annotations_preserve_executable_trace_ids_and_original_bytes() {
     let trace = b"{\"future\":{\"color\":\"blue\"},\"names\":[{\"description\":\"Start\",\
         \"future\":true,\"kind\":\"mark\",\"name\":\"app.start\"}],\"version\":1}";
@@ -301,6 +324,63 @@ fn packaging_sorts_sources_and_requires_the_initializer() {
     codec::write(&sources, &mut bytes).unwrap();
     assert_eq!(Package::from_bytes(&bytes).unwrap().read("a", 0, 99).unwrap(), b"one");
 }
+#[test]
+fn packaging_collects_docdb_schemas_and_preserves_their_exact_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest =
+        Manifest::from_source("app_id='test'\nname='App'\nbuild_cmd='cargo build'\n").unwrap();
+    fs::write(root.join(VOLUME_INITIALIZERS_FILE), b"{}").unwrap();
+    fs::create_dir_all(root.join("src/lists")).unwrap();
+    let schemas =
+        [("root.pbdoc-schema", b"[ ]\n".as_slice()), ("src/lists/tasks.PBDOC-SCHEMA", b"[]")];
+    for (path, bytes) in schemas {
+        fs::write(root.join(path), bytes).unwrap();
+    }
+    let recovery = root.join("src").join(format!("{DOCDB_SCHEMA_SAVE_DIRECTORY_PREFIX}fixture"));
+    fs::create_dir(&recovery).unwrap();
+    fs::write(recovery.join("previous.pbdoc-schema"), b"[\n]\n").unwrap();
+    fs::write(root.join("src/lists/tasks.rs"), b"// local source").unwrap();
+    let wasm = b"\0asm\x01\0\0\0".to_vec();
+    let package = manifest.bundle(root, wasm.clone()).unwrap();
+    let entries = &package.index().entries;
+    for (path, bytes) in schemas {
+        assert_eq!(package.read(&format!("{DOCDB_SCHEMA_PREFIX}{path}"), 0, 20).unwrap(), bytes);
+    }
+    assert_eq!(entries.len(), 5);
+    let path = root.join(schemas[0].0);
+    fs::write(&path, b"[]").unwrap();
+    assert_ne!(manifest.bundle(root, wasm.clone()).unwrap().digest(), package.digest());
+    fs::File::create(&path).unwrap().set_len(DOCDB_SCHEMA_MAX_BYTES as u64 + 1).unwrap();
+    assert!(
+        manifest
+            .bundle(root, wasm.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("schema exceeds 1 MiB")
+    );
+
+    let destination = format!("{DOCDB_SCHEMA_PREFIX}tasks.PBDOC-SCHEMA");
+    let source = format!("resources/{destination}");
+    fs::create_dir_all(root.join("resources").join(DOCDB_SCHEMA_PREFIX)).unwrap();
+    fs::rename(path, root.join(&source)).unwrap();
+    for resources in
+        [format!("[files]\n'{destination}'='{source}'"), "files_dir='resources'".into()]
+    {
+        let manifest = Manifest::from_source(&format!(
+            "app_id='test'\nname='App'\nbuild_cmd='cargo build'\n{resources}\n"
+        ))
+        .unwrap();
+        assert!(
+            manifest
+                .bundle(root, wasm.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("schema exceeds 1 MiB")
+        );
+    }
+}
+
 #[test]
 fn large_unused_payloads_stay_file_backed() {
     // Sparse files exercise maximum-size streaming without retaining resources.

@@ -19,9 +19,7 @@ pub(super) struct Change {
 impl Changes {
     pub fn compare(saved: &[Declaration], draft: &Draft) -> Self {
         let mut changes = Self::default();
-        if saved.len() == draft.schema.len()
-            && saved.iter().zip(draft.schema.iter()).all(|(before, after)| same(before, after))
-        {
+        if matches_saved(saved, draft, None, None) {
             return changes;
         }
 
@@ -38,6 +36,9 @@ impl Changes {
                 );
                 changes.fields(&name, &[], declaration, draft, index);
             }
+        }
+        if !positions.iter().flatten().is_sorted() {
+            changes.push(&Arc::from("Schema"), "Reordered types".into(), false);
         }
         for (before, position) in saved.iter().zip(positions) {
             let Some(index) = position else {
@@ -147,6 +148,37 @@ impl Changes {
     }
 }
 
+// Check the selected member first so typing into a large schema normally needs
+// only one property comparison. Callers cache the result between mutations.
+pub(super) fn matches_saved(
+    saved: &[Declaration],
+    draft: &Draft,
+    selected_type: Option<usize>,
+    selected_field: Option<usize>,
+) -> bool {
+    if saved.len() != draft.schema.len() {
+        return false;
+    }
+    if let Some(index) = selected_type {
+        let before = &saved[index];
+        let after = &draft.schema[index];
+        if before.name != after.name
+            || before.mode != after.mode
+            || before.fields.len() != after.fields.len()
+        {
+            return false;
+        }
+        if let Some(position) = selected_field {
+            let before = &before.fields[position];
+            let after = &after.fields[position];
+            if before.key != after.key || before.kind != after.kind {
+                return false;
+            }
+        }
+    }
+    saved.iter().zip(draft.schema.iter()).all(|(before, after)| same(before, after))
+}
+
 fn same(before: &Declaration, after: &Declaration) -> bool {
     before.name == after.name
         && before.mode == after.mode
@@ -186,10 +218,10 @@ mod tests {
         .expect("schema");
         let mut draft = Draft::from_saved_schema(&saved);
         draft.edit_field(0, 0, "label", FieldKind::Utf8String).expect("rename field");
-        draft.swap_fields(0, 0, 1);
+        draft.move_field(0, 0, 1);
         draft.remove_field(0, 2);
         let (inserted, _) = draft.add_field(0).expect("field to insert");
-        draft.swap_fields(0, inserted, 2);
+        draft.move_field(0, inserted, 2);
         let (appended, _) = draft.add_field(0).expect("field to append");
         draft.edit_field(0, appended, "footer", FieldKind::Utf8String).expect("name the append");
 
@@ -220,8 +252,8 @@ mod tests {
             {"name":"Task","mode":"root","fields":[{"key":"title","type":"bytes"},{"key":"count","type":"u8"}]}]"#)
             .expect("schema");
         let mut draft = Draft::from_saved_schema(&saved);
-        draft.swap_fields(1, 0, 1);
-        draft.swap_fields(1, 0, 1);
+        draft.move_field(1, 0, 1);
+        draft.move_field(1, 0, 1);
         assert!(Changes::compare(&saved, &draft).rows.is_empty());
         draft.remove_type(0);
         draft.edit_type(0, "Todo", Mode::Table).expect("rename type and change mode");

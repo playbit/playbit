@@ -160,7 +160,7 @@ impl App {
                         self.subscribed[channel] = true;
                     }
                     self.channel_status =
-                        "Live messages are ephemeral. Save keeps the note in this session’s \
+                        "Live messages disappear. Choose Save to keep the note in this session’s \
                          Shared data."
                             .into();
                 }
@@ -303,16 +303,16 @@ impl App {
         if let Err(error) = result {
             self.error = match error {
                 Error::Unavailable => {
-                    "File unavailable. Reconnect and choose Reload to read current data.".into()
+                    "The file is unavailable. Reconnect and choose Reload to read the latest version.".into()
                 }
                 Error::AccessDenied => {
                     "This account cannot access the shared note. Ask the owner for access.".into()
                 }
                 Error::LimitExceeded => "This note can contain up to 8,192 UTF-8 bytes.".into(),
                 Error::Conflict => {
-                    "A note operation is still finishing. Your draft is retained.".into()
+                    "The app is still working on the note. Your draft is still here.".into()
                 }
-                error => format!("Could not open or save the note: {error:?}"),
+                error => format!("Couldn’t open or save the note: {error:?}"),
             };
             context.log(&self.error);
         }
@@ -346,7 +346,7 @@ impl App {
                 TextStyle::Muted,
                 &format!("{} connected app instances · {} waves", self.participants, self.waves),
             );
-            view.button(4, "Send live preview", ButtonStyle::Default, !self.subscribed[0]);
+            view.button(4, "Send Live Preview", ButtonStyle::Default, !self.subscribed[0]);
             view.button(5, "Wave", ButtonStyle::Default, !self.subscribed[1]);
             if !self.preview.is_empty() {
                 view.text(TextStyle::Body, &format!("Live preview: {}", self.preview));

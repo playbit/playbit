@@ -61,7 +61,7 @@ impl SubscriptionLimit {
                 "This shared data has reached its synchronization limit. Your local changes are saved. Reconnect after another participant disconnects."
             }
             Self::Service => {
-                "The synchronization service is full. Your local changes are saved. Reconnect to try again later."
+                "The sync service is full. Your changes are saved on this device. Try reconnecting later."
             }
         }
     }

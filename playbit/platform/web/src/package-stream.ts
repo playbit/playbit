@@ -25,7 +25,7 @@ export async function* downloadPackage(transport: Transport, operation: ApOperat
         const response = await transport.streamResponse(handle);
         const length = (response.data as { content_length?: unknown } | undefined)?.content_length;
         if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0 || length > MAX_PACKAGE_BYTES) {
-            throw new Error('App exceeds download limit');
+            throw new Error('This app is too large to download.');
         }
         let received = 0;
         while (received < length) {
@@ -51,7 +51,7 @@ export async function* fetchPackage(url: string): AsyncGenerator<Uint8Array> {
     let reader: ReadableStreamBYOBReader | undefined;
     try {
         const response = await fetch(url, { signal: abort.signal });
-        if (!response.ok || !response.body) throw new Error('Cannot load app package');
+        if (!response.ok || !response.body) throw new Error('Playbit couldn’t load the app package.');
         reader = response.body.getReader({ mode: 'byob' });
         let buffer = new ArrayBuffer(PACKAGE_CHUNK_BYTES);
         for (;;) {
@@ -81,10 +81,10 @@ export async function writePackage(
         file.truncate(0);
         let offset = 0;
         for await (const bytes of source) {
-            if (bytes.length > MAX_PACKAGE_BYTES - offset) throw new Error('App exceeds download limit');
+            if (bytes.length > MAX_PACKAGE_BYTES - offset) throw new Error('This app is too large to download.');
             for (let start = 0; start < bytes.length; start += PACKAGE_CHUNK_BYTES) {
                 const chunk = bytes.subarray(start, start + PACKAGE_CHUNK_BYTES);
-                if (file.write(chunk, { at: offset }) !== chunk.length) throw new Error('Incomplete app write; web browser storage may be full');
+                if (file.write(chunk, { at: offset }) !== chunk.length) throw new Error('Playbit couldn’t finish saving the app. Your browser storage may be full.');
                 offset += chunk.length;
                 await yieldWork();
             }
@@ -92,7 +92,7 @@ export async function writePackage(
         file.flush();
     } catch (error) {
         if ((error as { name?: unknown })?.name === 'QuotaExceededError') {
-            throw new Error('Not enough web browser storage to install this app', { cause: error });
+            throw new Error('This browser doesn’t have enough storage to install the app.', { cause: error });
         }
         throw error;
     }

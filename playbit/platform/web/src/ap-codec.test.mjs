@@ -19,7 +19,7 @@ test("public Rust frame golden vector and malformed inputs", () => {
     assert.throws(() => encodeFrame({ type: AP.DIRECT }), /destination/);
     assert.throws(() => encodeFrame({ type: 42 }), /type/);
     assert.throws(() => encodeFrame({ type: 9 }), /type/);
-    assert.throws(() => encodeFrame({ type: AP.HELLO, body: new Uint8Array(1024 * 1024) }), /limit/);
+    assert.throws(() => encodeFrame({ type: AP.HELLO, body: new Uint8Array(1024 * 1024) }), /too large/);
 });
 
 test("stream reads preserve framing across arbitrary chunk boundaries", async () => {
@@ -49,7 +49,7 @@ test("registration fields use byte lengths and response bounds", () => {
     assert.deepEqual(Array.from(parsed.instanceId), [13]);
     assert.deepEqual(Array.from(parsed.caCertificate), [14]);
     assert.deepEqual(Array.from(parsed.instanceCertificate), [15]);
-    assert.throws(() => registrationResponse({ type: AP.REGISTER, flags: 1, body: Uint8Array.of(255, 1, 1, 0) }), /Truncated/);
+    assert.throws(() => registrationResponse({ type: AP.REGISTER, flags: 1, body: Uint8Array.of(255, 1, 1, 0) }), /registration response is incomplete/);
 });
 
 test("the agreement offered by the page identifies the exact archived bytes", () => {

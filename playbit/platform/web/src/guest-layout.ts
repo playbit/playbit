@@ -93,9 +93,9 @@ export const ABI = {
         offsets: { size: 0, written: 4, offset: 8, limit: 16, has_root: 20, root_level: 24, root_digest: 28, reserved: 60 },
     },
     bloblogBlob: {
-        minimum: 16, size: 16, alignment: 4,
-        fields: [[0, 4], [4, 4], [8, 4], [12, 4]],
-        offsets: { size: 0, written: 4, data: 8, length: 12 },
+        minimum: 32, size: 32, alignment: 8,
+        fields: [[0, 8], [8, 8], [16, 4], [24, 8]],
+        offsets: { size: 0, written: 8, data: 16, length: 24 },
     },
     sessionInfo: {
         minimum: 64, size: 64, alignment: 4,

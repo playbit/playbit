@@ -97,16 +97,18 @@ impl Synchronization {
     fn registrations(&mut self, remote: &Remote, store: &LocalStore) -> Result<()> {
         // Account catch-up can overlap locally queued registrations. Preserve
         // the post-account pass before admitting this catalog's owner roots.
-        let result = remote.connection.as_ref().ok_or_else(|| "AP disconnected".into()).and_then(
-            |connection| {
+        let result = remote
+            .connection
+            .as_ref()
+            .ok_or_else(|| "Disconnected from the sync service".into())
+            .and_then(|connection| {
                 remote.sync_registrations(
                     store,
                     connection,
                     self.scope.selected(),
                     WorldRegistrations::Publish,
                 )
-            },
-        );
+            });
         match result {
             Ok(deferred) => {
                 if let Some(&first) = deferred.first() {

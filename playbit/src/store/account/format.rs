@@ -4,7 +4,7 @@ use crate::store::catalog::record::{self, Codec, Mode, View};
 use crate::store::{Error, Result};
 use serde::Serialize;
 
-pub const UNSUPPORTED: &str = "This account requires a newer version of Playbit. Its saved data has been kept; account access is paused.";
+pub const UNSUPPORTED: &str = "A newer version of Playbit is required to access this account. Your saved data is still available. Account access is paused.";
 pub const MAX_FEATURES: usize = 16;
 pub const MAX_FEATURE_BYTES: usize = 64;
 const MAX_DECODE_CHARGE: usize = 4 * 1024 * 1024;

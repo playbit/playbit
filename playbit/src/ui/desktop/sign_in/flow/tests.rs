@@ -376,7 +376,10 @@ fn invalid_service_envelope_is_retryable_and_does_not_blame_credentials() {
     assert_eq!(flow.step, Step::Entry);
     assert!(!flow.busy());
     assert!(flow.field_error.is_none());
-    assert_eq!(flow.error, "Unexpected sign-in service response.\nTry again later.");
+    assert_eq!(
+        flow.error,
+        "Playbit received an unexpected response while signing in.\nTry again later."
+    );
     assert!(matches!(submit(&mut flow).command, Command::RequestCode(_)));
     assert!(flow.error.is_empty());
 }

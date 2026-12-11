@@ -230,9 +230,11 @@ impl super::Engine {
         context: impl Into<Context>,
         operation: u64,
         mutation: u64,
-        call: DataCall,
+        input: impl Into<executor::Input>,
         peer: &std::os::unix::net::UnixStream,
     ) -> HostResult<executor::Ticket> {
+        let input = input.into();
+        let call = &input.call;
         let context = context.into();
         let (binding, access, session, store, blobs) = match context {
             Context::SessionInstance(context) => {
@@ -308,7 +310,7 @@ impl super::Engine {
             context,
             operation,
             mutation,
-            &call,
+            call,
             |key| match key {
                 Key::SessionInstance(handle) => registry.owns_handle(handle),
                 Key::Tool(handle) => tools.owns_handle(handle),
@@ -326,7 +328,7 @@ impl super::Engine {
         self.service_executor.begin(
             context,
             executor::Order { operation, mutation },
-            call,
+            input,
             host,
             binding,
             self.completion.wake.clone(),
@@ -973,6 +975,7 @@ mod tests {
 
     #[test]
     fn guest_bloblog_uses_authorized_storage_and_scoped_cursors() {
+        use playbit_api::abi::bloblog::decode_page;
         // An offline append stays pending while cached reads retain their scoped cursors.
         let mut f = Fixture::with_replication(true);
         let store = f.engine.services.store.clone();
@@ -989,30 +992,44 @@ mod tests {
         f.engine.maintain_service().unwrap();
         assert!(!pending.ready());
         let cursor = store.bloblog_put(&owner, volume, log, &[vec![0, 255, 128], vec![]]).unwrap();
-        let DataResult::BloblogPage(page) =
-            f.run(DataOperation::BloblogRead { log: *log.as_bytes(), cursor: None }).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            page.entries.iter().map(|entry| entry.data.as_slice()).collect::<Vec<_>>(),
-            [&[0, 255, 128][..], &[]]
-        );
-        assert_ne!(page.cursor, cursor);
-        let after = page.cursor;
-        assert_eq!(
-            f.run(DataOperation::BloblogRead { log: *log.as_bytes(), cursor: Some(after) }),
-            Err(HostError::Unavailable)
-        );
-        let DataResult::BloblogPage(page) = f
-            .run(DataOperation::BloblogRead { log: *log.as_bytes(), cursor: Some(cursor.clone()) })
+        let DataResult::BloblogFrame(frame) = f
+            .run(DataOperation::BloblogReadChunk { offset: 0, log: *log.as_bytes(), cursor: None })
             .unwrap()
         else {
             panic!()
         };
-        assert_eq!(page.entries.len(), 2);
+        let page = decode_page(&frame).unwrap();
         assert_eq!(
-            f.run(DataOperation::BloblogRead { log: *other.as_bytes(), cursor: Some(cursor) }),
+            page.entries.map(|entry| entry.data).collect::<Vec<_>>(),
+            [&[0, 255, 128][..], &[]]
+        );
+        assert_ne!(page.cursor, cursor.as_str());
+        let after = crate::store::bloblog::Cursor::parse(page.cursor).unwrap();
+        assert_eq!(
+            f.run(DataOperation::BloblogReadChunk {
+                offset: 0,
+                log: *log.as_bytes(),
+                cursor: Some(after)
+            }),
+            Err(HostError::Unavailable)
+        );
+        let DataResult::BloblogFrame(frame) = f
+            .run(DataOperation::BloblogReadChunk {
+                offset: 0,
+                log: *log.as_bytes(),
+                cursor: Some(cursor.clone()),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(decode_page(&frame).unwrap().entries.len(), 2);
+        assert_eq!(
+            f.run(DataOperation::BloblogReadChunk {
+                offset: 0,
+                log: *other.as_bytes(),
+                cursor: Some(cursor)
+            }),
             Err(HostError::InvalidArgument)
         );
         assert_eq!(
@@ -1036,7 +1053,8 @@ mod tests {
             Err(HostError::NotFound)
         );
         let log = store.create_bloblog(&owner, volume, "activity").unwrap().id;
-        let read = DataOperation::BloblogRead { log: *log.as_bytes(), cursor: None };
+        let read =
+            DataOperation::BloblogReadChunk { offset: 0, log: *log.as_bytes(), cursor: None };
         assert_eq!(f.run(read.clone()), Err(HostError::Unavailable));
 
         let entries = crate::store::bloblog::append_entries(
@@ -1048,12 +1066,18 @@ mod tests {
         )
         .unwrap();
         store.bloblog_receive(&owner, volume, log, &entries).unwrap();
-        let DataResult::BloblogPage(page) = f.run(read).unwrap() else {
+        let DataResult::BloblogFrame(frame) = f.run(read).unwrap() else {
             panic!("cached automatic-volume page")
         };
-        assert_eq!(page.entries, entries);
+        let page = decode_page(&frame).unwrap();
+        assert_eq!(page.entries.clone().next().unwrap().data, entries[0].data);
+        let cursor = crate::store::bloblog::Cursor::parse(page.cursor).unwrap();
         assert_eq!(
-            f.run(DataOperation::BloblogRead { log: *log.as_bytes(), cursor: Some(page.cursor) }),
+            f.run(DataOperation::BloblogReadChunk {
+                offset: 0,
+                log: *log.as_bytes(),
+                cursor: Some(cursor)
+            }),
             Err(HostError::Unavailable)
         );
     }

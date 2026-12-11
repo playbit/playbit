@@ -1,7 +1,7 @@
 //! Native application menu commands.
 //! Editing uses the same actions as keyboard input, preserving native focus/IME.
 #![allow(unexpected_cfgs)] // objc's macros check their optional cargo-clippy feature.
-use super::schema_editor;
+use super::{schema_editor, theme};
 use crate::ui::desktop::text_editor;
 use crate::ui::desktop::zoom;
 use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType};
@@ -76,6 +76,8 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("cmd-o", schema_editor::Open, Some("DocdbSchemaEditor")),
         KeyBinding::new("cmd-s", schema_editor::Save, Some("DocdbSchemaEditor")),
         KeyBinding::new("cmd-shift-s", schema_editor::SaveAs, Some("DocdbSchemaEditor")),
+        KeyBinding::new("alt-up", schema_editor::MoveTypeUp, Some("SchemaTypeList")),
+        KeyBinding::new("alt-down", schema_editor::MoveTypeDown, Some("SchemaTypeList")),
         KeyBinding::new("cmd-z", text_editor::Undo, Some("DocdbSchemaEditor")),
         KeyBinding::new("cmd-shift-z", text_editor::Redo, Some("DocdbSchemaEditor")),
     ]);
@@ -85,6 +87,8 @@ pub fn install(cx: &mut App) {
     drop(definitions_timing);
     let _native = crate::trace::Span::new("ui.menu.native_install");
     cx.set_menus(menus);
+    #[cfg(not(test))]
+    theme::update_menu(cx);
 }
 
 fn defer_active_window_action(
@@ -113,13 +117,15 @@ fn defer_active_window_action(
 }
 
 fn definitions() -> Vec<Menu> {
+    let mut view = zoom::menu();
+    view.items.extend([MenuItem::separator(), theme::menu()]);
     vec![
         Menu {
             name: "Playbit".into(),
             items: vec![
                 MenuItem::action("About Playbit", About),
                 #[cfg(target_os = "macos")]
-                MenuItem::action("Check for Updates...", super::update::CheckForUpdates),
+                MenuItem::action("Check for Updates", super::update::CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
@@ -127,9 +133,18 @@ fn definitions() -> Vec<Menu> {
                 MenuItem::action("Hide Others", HideOthers),
                 MenuItem::action("Show All", ShowAll),
                 MenuItem::separator(),
-                MenuItem::action("Sign out...", SignOut),
+                MenuItem::action("Sign Out…", SignOut),
                 MenuItem::separator(),
                 MenuItem::action("Quit Playbit", Quit),
+            ],
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New", schema_editor::New),
+                MenuItem::action("Open…", schema_editor::Open),
+                MenuItem::action("Review and Save…", schema_editor::Save),
+                MenuItem::action("Save As…", schema_editor::SaveAs),
             ],
         },
         Menu {
@@ -143,9 +158,12 @@ fn definitions() -> Vec<Menu> {
                 MenuItem::os_action("Paste", text_editor::Paste, OsAction::Paste),
                 MenuItem::action("Delete", text_editor::Backspace),
                 MenuItem::os_action("Select All", text_editor::SelectAll, OsAction::SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("Move Type Up", schema_editor::MoveTypeUp),
+                MenuItem::action("Move Type Down", schema_editor::MoveTypeDown),
             ],
         },
-        zoom::menu(),
+        view,
         Menu {
             name: "Window".into(),
             items: vec![
@@ -193,6 +211,23 @@ fn show_about(_: &About, _: &mut App) {
 #[allow(clippy::unwrap_used, reason = "Tests assert successful fixture operations.")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_menu_definitions_fit_the_static_item_budget() {
+        fn count_items(menu: &Menu) -> usize {
+            menu.items.len()
+                + menu
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        MenuItem::Submenu(submenu) => count_items(submenu),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+        }
+        let count: usize = definitions().iter().map(count_items).sum();
+        assert!(count <= 46, "{count} configured menu items exceed the static item budget");
+    }
 
     #[gpui::test]
     fn close_command_from_window_dispatch_closes_only_its_target(cx: &mut gpui::TestAppContext) {
@@ -264,10 +299,20 @@ mod tests {
             cx.add_window(|_, cx| text_editor::TextEditor::new("Recovery key", cx).read_only());
         window.update(cx, |editor, window, cx| editor.focus_handle(cx).focus(window)).unwrap();
         cx.run_until_parked();
-        for item in &definitions()[1].items {
+        let menus = definitions();
+        let edit = menus.iter().find(|menu| menu.name == "Edit").unwrap();
+        for item in &edit.items {
             if let MenuItem::Action { name, action, .. } = item {
-                let expected =
-                    !matches!(name.as_ref(), "Cut" | "Paste" | "Delete" | "Undo" | "Redo");
+                let expected = !matches!(
+                    name.as_ref(),
+                    "Cut"
+                        | "Paste"
+                        | "Delete"
+                        | "Undo"
+                        | "Redo"
+                        | "Move Type Up"
+                        | "Move Type Down"
+                );
                 window
                     .update(cx, |_, window, cx| {
                         assert_eq!(
@@ -290,8 +335,7 @@ mod tests {
             .unwrap();
         cx.update(text_editor::install_keybindings);
         let menus = definitions();
-        assert!(menus.iter().map(|menu| menu.items.len()).sum::<usize>() <= 34);
-        let edit = &menus[1];
+        let edit = menus.iter().find(|menu| menu.name == "Edit").unwrap();
         let action = |label: &str| {
             edit.items
                 .iter()

@@ -1362,6 +1362,7 @@ mod tests {
 
     #[cfg(any(feature = "native-runtime", feature = "wasm-runtime"))]
     #[test]
+    #[allow(deprecated, reason = "Tests cover released canvas input.")]
     fn original_named_canvas_receives_its_released_key_packet() {
         use playbit_api::abi::{input, syscall};
         let mut state = playbit_api::context::ContextState::default();

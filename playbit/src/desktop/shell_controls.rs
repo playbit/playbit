@@ -11,7 +11,8 @@ impl Shell {
         activate: controls::Activate,
         cx: &mut Context<Self>,
     ) -> Entity<controls::Control> {
-        let theme = playbit_api::ui::Theme::light();
+        let theme = crate::ui::desktop::appearance::management_theme()
+            .unwrap_or_else(playbit_api::ui::Theme::light);
         let properties = controls::Properties {
             kind: controls::Kind::Button(playbit_api::ui::ButtonStyle::Default),
             label: title,

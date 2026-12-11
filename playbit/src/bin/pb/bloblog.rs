@@ -89,21 +89,25 @@ fn append(command: &str, args: &[String], call: &dyn Fn(Request) -> Result<Reply
     for arg in &args[4..] {
         let data = if command == "put" {
             if arg.len() > bloblog::MAX_BLOB_BYTES {
-                return Err(usage_error("blob exceeds 32 KiB"));
+                return Err(usage_error("blob exceeds 4,294,967,295 bytes"));
             }
             arg.as_bytes().to_vec()
         } else {
             let reader: Box<dyn Read> = if arg == "-" {
                 Box::new(std::io::stdin())
             } else {
-                Box::new(std::fs::File::open(arg)?)
+                let file = std::fs::File::open(arg)?;
+                if file.metadata()?.len() > u64::from(u32::MAX) {
+                    return Err(usage_error("blob exceeds 4,294,967,295 bytes"));
+                }
+                Box::new(file)
             };
             let mut bytes = Vec::new();
             reader.take(bloblog::MAX_BLOB_BYTES as u64 + 1).read_to_end(&mut bytes)?;
             bytes
         };
         if data.len() > bloblog::MAX_BLOB_BYTES {
-            return Err("blob exceeds 32 KiB".into());
+            return Err("blob exceeds 4,294,967,295 bytes".into());
         }
         blobs.push(data);
     }
@@ -277,12 +281,18 @@ mod tests {
         let exchange = |_| -> Result<Reply> { panic!("invalid input must not reach the engine") };
         let mut too_many = vec!["put".into(), volume.clone(), log.clone(), append_id.clone()];
         too_many.extend(vec![String::new(); bloblog::MAX_BLOBS + 1]);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("oversized");
+        std::fs::File::create(&path)
+            .expect("create sparse file")
+            .set_len(u64::from(u32::MAX) + 1)
+            .expect("set oversized length");
         for args in [
             vec![],
             vec!["create".into(), volume.clone()],
             vec!["get".into(), "invalid".into(), log.clone()],
             vec!["watch".into(), volume.clone(), log.clone(), "invalid".into()],
-            vec!["put".into(), volume, log, append_id, "x".repeat(bloblog::MAX_BLOB_BYTES + 1)],
+            vec!["put-file".into(), volume, log, append_id, path.to_string_lossy().into_owned()],
             too_many,
         ] {
             assert!(run(&args, Path::new("/unused"), &exchange).is_err());

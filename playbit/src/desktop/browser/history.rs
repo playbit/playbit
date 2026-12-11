@@ -1,8 +1,10 @@
 //! Retained activity pages share the inspector's scroll viewport.
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::store::volume_index::{EntryAddress, EntryChange, EntryRevision, HistoryCursor};
 use crate::ui::desktop::typography::tabular_numerals;
 use crate::ui::desktop::zoom::{self, length as ui};
+use playbit_api::ui::ThemeColor;
 use std::ops::Range;
 
 const PAGE_ROWS: u32 = 64;
@@ -202,11 +204,11 @@ impl Browser {
             div().flex().flex_col().flex_none().child(self.history_header(window_active, cx));
         if !details.retained_readable {
             return section.child(
-                self.text("history-denied", "Read access is required to view history.", cx)
+                self.text("history-denied", "You need read access to view the history.", cx)
                     .pl(ui(12.))
                     .pr(ui(12. + self.scrolling.inspector_clearance(cx)))
                     .text_size(ui(11.))
-                    .text_color(rgba(0x00000066)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000066))),
             );
         }
         section = section.child(self.history_list(cx));
@@ -224,7 +226,7 @@ impl Browser {
                     .pl(ui(12.))
                     .pr(ui(12. + self.scrolling.inspector_clearance(cx)))
                     .text_size(ui(11.))
-                    .text_color(rgba(0x00000066)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000066))),
             );
         }
         section
@@ -282,7 +284,7 @@ impl Browser {
             .text_size(ui(11.))
             .line_height(ui(20.))
             .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(gpui::black().alpha(0.7))
+            .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::black().alpha(0.7)))
             .child(
                 self.text(&format!("history-row-{slot}"), label, cx)
                     .flex_1()

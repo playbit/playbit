@@ -22,7 +22,7 @@ test('cleanup removes account keys, databases, app files and caches, preserving 
 test('blocked deletion fails visibly rather than admitting a new account', async () => {
     await assert.rejects(deleteWebAccount({ indexedDB: { databases: async () => [], deleteDatabase() {
         const request = {}; queueMicrotask(() => request.onblocked()); return request;
-    } } }), /Close other Playbit tabs/);
+    } } }), /Close the other Playbit tabs/);
 });
 
 test('reset queues exclusive cleanup before reloading pages and drains old AP writes before deletion', async () => {

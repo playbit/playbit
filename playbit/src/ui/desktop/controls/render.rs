@@ -49,12 +49,100 @@ impl Render for Control {
                 && self.focus.is_focused(window),
             pressed: !self.disabled && (self.press.active() || self.popup_open),
         };
-        let mut root = if matches!(self.kind, Kind::Link(_)) {
+        #[cfg(feature = "desktop")]
+        if let Some((button, dark)) = self.update_banner_button {
+            let target = self.update_banner_surface(button, dark, &appearance);
+            return self.interactive(target, window, cx);
+        }
+        let root = if matches!(self.kind, Kind::Link(_) | Kind::NavigationLink | Kind::TableHeader)
+        {
             self.render_link(&appearance, window)
         } else {
             let surface = self.render_surface(&appearance, window);
+            if self.kind == Kind::Popup {
+                // A block parent can stretch the layout wrapper beyond the button.
+                // Use the painted surface for pointer, focus and accessibility bounds.
+                let target = self.interactive(surface.id("popup"), window, cx);
+                return self.render_root(target, &appearance, window);
+            }
             self.render_root(surface, &appearance, window)
         };
+        self.interactive(root, window, cx)
+    }
+}
+
+impl Control {
+    #[cfg(feature = "desktop")]
+    fn update_banner_surface(
+        &self,
+        button: UpdateBannerButton,
+        dark: bool,
+        appearance: &Appearance,
+    ) -> gpui::Stateful<gpui::Div> {
+        let sp = |logical| appearance.pixels(logical);
+        let color = |role, light| if dark { self.color(role) } else { rgba(light).into() };
+        let mut root = div().id("control").relative().flex().items_center().h(sp(32.));
+        root = match button {
+            UpdateBannerButton::Open => root
+                .flex_1()
+                .min_w_0()
+                .pl(sp(8.))
+                .gap(sp(6.))
+                .rounded_l(sp(6.))
+                .when(appearance.pressed, |v| v.bg(color(Role::ControlPressed, 0x0000000d)))
+                .font_family(crate::ui::desktop::UI_FONT_FAMILY)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(sp(14.))
+                .line_height(sp(20.))
+                .letter_spacing(px(0.14 * appearance.scale))
+                .text_color(color(Role::Text, 0x000000ff))
+                .child(
+                    svg()
+                        .path("give")
+                        .size(sp(16.))
+                        .flex_none()
+                        .text_color(color(Role::FocusRing, 0x000000ff)),
+                )
+                .child(div().min_w_0().truncate().child(self.label.clone())),
+            UpdateBannerButton::Dismiss => {
+                let highlighted = self.press.hovered || appearance.focused || appearance.pressed;
+                root.w(sp(32.))
+                    .flex_none()
+                    .justify_center()
+                    .rounded_r(sp(6.))
+                    .when(highlighted, |v| {
+                        v.bg(if appearance.pressed && dark {
+                            self.color(Role::Text).alpha(0.20)
+                        } else {
+                            color(Role::ControlPressed, 0x0000000d)
+                        })
+                    })
+                    .child(svg().path("cross").size(sp(16.)).text_color(color(
+                        if highlighted { Role::Text } else { Role::TextSecondary },
+                        if highlighted { 0x000000ff } else { 0x00000033 },
+                    )))
+            }
+        };
+        root.when(appearance.focused, |v| {
+            v.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(sp(6.))
+                    .border(sp(2.))
+                    .border_color(color(Role::FocusRing, Theme::light().color(Role::FocusRing).0)),
+            )
+        })
+    }
+
+    fn interactive(
+        &mut self,
+        root: gpui::Stateful<gpui::Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        // A disabled control still needs a dispatch ancestor for Tab traversal.
+        let mut root = root.track_focus(&self.focus);
         if !self.disabled {
             root = self.pointer_handlers(root, cx);
             root = self.keyboard_handlers(root, cx);
@@ -74,12 +162,10 @@ impl Render for Control {
                 |_, _, _, _| {},
             )
             .absolute()
-            .size_full(),
+            .inset_0(),
         )
     }
-}
 
-impl Control {
     /// AppKit draws and exposes the titlebar button to accessibility. Keep its
     /// place in GPUI's Tab order and reuse its ordinary press/release handling.
     #[cfg(all(target_os = "macos", feature = "desktop"))]
@@ -137,7 +223,7 @@ impl Control {
 
     fn background(&self, pressed: bool) -> gpui::Hsla {
         match self.kind {
-            Kind::Link(_) => gpui::transparent_black(),
+            Kind::Link(_) | Kind::NavigationLink | Kind::TableHeader => gpui::transparent_black(),
             Kind::Checkbox(_) => {
                 if self.disabled {
                     self.color(Role::ControlBackground).alpha(0.1)
@@ -182,7 +268,13 @@ impl Control {
             Kind::Popup => self.color(Role::Text).alpha(if self.disabled {
                 0.05
             } else if pressed {
-                0.15
+                if super::super::uses_management_light_style() {
+                    0.15
+                } else if self.press.active() {
+                    0.18
+                } else {
+                    0.12
+                }
             } else {
                 0.08
             }),
@@ -401,7 +493,11 @@ impl Control {
                 .items_center()
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .letter_spacing(px(0.))
-                .child(self.label.clone());
+                .child(match self.label_id_start {
+                    Some(start) => IdLabel { text: self.label.clone(), id_start: Some(start) }
+                        .into_any_element(),
+                    None => self.label.clone().into_any_element(),
+                });
         }
         surface
     }
@@ -411,6 +507,7 @@ impl Control {
         let compact_identity =
             self.popup_context.as_ref().is_some_and(|context| context.abbreviate);
         surface
+            .debug_selector(|| "popup-button-face".into())
             .h(sp(24.))
             .min_w(sp(86.))
             .pl(sp(if compact_identity { 10. } else { 12. }))
@@ -489,12 +586,28 @@ impl Control {
             )
     }
 
-    fn copy_surface(&self, copy: &CopyValue, appearance: &Appearance) -> gpui::Div {
+    fn color_or(&self, role: Role, light: u32) -> gpui::Hsla {
+        if super::super::has_custom_management_theme() {
+            self.color(role)
+        } else {
+            rgba(light).into()
+        }
+    }
+
+    fn copy_surface(
+        &self,
+        copy: &CopyValue,
+        appearance: &Appearance,
+        window: &Window,
+    ) -> gpui::Div {
         let sp = |logical| appearance.pixels(logical);
+        let custom =
+            super::super::has_custom_management_theme() && !super::super::is_sign_in_window(window);
+        let color = |role, light| if custom { self.color(role) } else { rgba(light).into() };
         let Appearance { focused, pressed, .. } = *appearance;
         let active = self.press.hovered || focused;
         let label = if active && copy.copied {
-            format!("✓ {} copied:", self.label)
+            format!("{} copied:", self.label)
         } else if active {
             format!(
                 "{}:",
@@ -511,21 +624,29 @@ impl Control {
             .px(sp(8.))
             .py(sp(4.))
             .rounded(sp(8.))
-            .bg(rgba(if pressed {
-                0x00000033
-            } else if active {
-                0x00000014
+            .bg(if pressed && custom {
+                self.color(Role::Text).alpha(0.20)
+            } else if active || pressed {
+                color(Role::ControlPressed, if pressed { 0x00000033 } else { 0x00000014 })
             } else {
-                0
-            }))
+                gpui::transparent_black()
+            })
             .when(focused, |v| v.border_2().border_color(self.color(Role::FocusRing)))
             .child(
-                div().text_color(rgba(if active { 0x00000052 } else { 0x00000080 })).child(label),
+                div()
+                    .text_color(color(
+                        Role::TextSecondary,
+                        if active { 0x00000052 } else { 0x00000080 },
+                    ))
+                    .child(label),
             )
             .child(
                 div()
                     .whitespace_nowrap()
-                    .text_color(rgba(if active { 0x000000cc } else { 0x00000080 }))
+                    .text_color(color(
+                        if active { Role::Text } else { Role::TextSecondary },
+                        if active { 0x000000cc } else { 0x00000080 },
+                    ))
                     .child(copy.value.clone()),
             );
         surface.text_style().get_or_insert_with(Default::default).font_features =
@@ -558,25 +679,42 @@ impl Control {
             let inactive = !window.is_window_active() || !self.navigation_selection_active;
             let foreground = if selected && inactive {
                 self.color(Role::ColumnSelectionInactiveText)
+            } else if selected {
+                self.color_or(Role::MenuSelectionText, 0xffffffff)
             } else {
-                rgba(if selected { 0xffffffff } else { 0x000000e6 }).into()
+                self.color_or(Role::Text, 0x000000e6)
             };
             let background = selected.then(|| {
                 if inactive {
                     self.color(Role::ColumnSelectionInactive)
                 } else {
-                    rgba(0x000000b3).into()
+                    self.color_or(Role::MenuSelection, 0x000000b3)
                 }
             });
             surface = super::super::table::row(
-                cells.values.clone(),
-                cells.binary_value,
+                cells,
                 foreground,
                 background,
                 appearance.focused.then(|| self.color(Role::FocusRing)),
                 self.navigation_accessory_slot(foreground, if inactive { 0.6 } else { 1. }, window)
                     .map(|slot| slot.into_any_element()),
                 window,
+            );
+        }
+        if appearance.pressed
+            && self.press.active()
+            && super::super::has_custom_management_theme()
+            && (self.navigation.is_some() || self.table_cells.is_some())
+        {
+            // Selection belongs to the row's owner. Paint the held press over
+            // that selection without changing it or moving the row contents.
+            surface = surface.relative().child(
+                div()
+                    .debug_selector(|| "row-pressed-overlay".into())
+                    .absolute()
+                    .inset_0()
+                    .rounded(appearance.pixels(4.))
+                    .bg(self.color(Role::Text).alpha(0.16)),
             );
         }
 
@@ -594,7 +732,7 @@ impl Control {
             surface = self.switch_surface(state, appearance);
         }
         if let Some(copy) = &self.copy_value {
-            surface = self.copy_surface(copy, appearance);
+            surface = self.copy_surface(copy, appearance, window);
         }
         if let Some(icon) = &self.sidebar_icon {
             surface = self.sidebar_surface(icon, window, appearance.focused, appearance.pressed);
@@ -624,7 +762,21 @@ impl Control {
                     .w(sp(36.))
                     .h(sp(22.))
                     .rounded(sp(12.))
-                    .bg(rgba(if on { 0x000000b3 } else { 0x00000014 })),
+                    .bg(if !super::super::has_custom_management_theme() {
+                        rgba(if on { 0x000000b3 } else { 0x00000014 }).into()
+                    } else if on {
+                        self.color(if appearance.pressed {
+                            Role::PrimaryPressed
+                        } else {
+                            Role::PrimaryBackground
+                        })
+                    } else {
+                        self.color(Role::TextSecondary).alpha(if appearance.pressed {
+                            0.58
+                        } else {
+                            0.34
+                        })
+                    }),
             )
             .child(
                 div()
@@ -634,9 +786,12 @@ impl Control {
                     .top(sp(3.))
                     .size(sp(18.))
                     .rounded(sp(9.))
-                    .bg(rgba(0xffffffff))
+                    .bg(self.color_or(
+                        if on { Role::PrimaryText } else { Role::ControlBackground },
+                        0xffffffff,
+                    ))
                     .shadow(vec![gpui::BoxShadow {
-                        color: rgba(0x00000033).into(),
+                        color: self.color_or(Role::Shadow, 0x00000033),
                         offset: gpui::point(px(0.), sp(1.)),
                         blur_radius: sp(1.),
                         spread_radius: px(0.),
@@ -658,21 +813,33 @@ impl Control {
     }
 
     fn session_surface(&self, style: SessionStyle, appearance: &Appearance) -> gpui::Div {
+        let custom = super::super::has_custom_management_theme();
         let sp = |value| appearance.pixels(value);
         let surface = div()
             .flex()
             .items_center()
             .justify_center()
             .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(rgba(if self.disabled { 0x00000055 } else { 0x000000e6 }))
+            .text_color(self.color_or(
+                if self.disabled { Role::TextDisabled } else { Role::Text },
+                if self.disabled { 0x00000055 } else { 0x000000e6 },
+            ))
             .when(appearance.focused, |v| v.border_2().border_color(self.color(Role::FocusRing)));
         match style {
             SessionStyle::Template => surface
                 .size_full()
-                .rounded(sp(5.))
-                .bg(rgb(if appearance.pressed { 0xaaaaaa } else { 0xbebebe }))
-                .text_size(sp(16.))
+                .rounded(sp(8.))
+                .bg(if !custom {
+                    rgb(if appearance.pressed { 0xaaaaaa } else { 0xbebebe }).into()
+                } else if appearance.pressed {
+                    self.color(Role::PanelBackground).blend(self.color(Role::Text).alpha(0.18))
+                } else {
+                    self.color(Role::PanelBackground)
+                })
+                .gap(sp(8.))
+                .text_size(sp(13.))
                 .line_height(sp(20.))
+                .child(svg().path("add").size(sp(16.)).text_color(self.color(Role::FocusRing)))
                 .child(self.label.clone()),
             SessionStyle::AppTile { bundled_icon } => {
                 let source = bundled_icon
@@ -685,26 +852,54 @@ impl Control {
                     None => svg()
                         .path("app-default")
                         .size(sp(APP_TILE_ICON_POINTS))
-                        .text_color(rgba(if self.disabled { 0x00000055 } else { 0x000000cc }))
+                        .text_color(self.color_or(
+                            if self.disabled { Role::TextDisabled } else { Role::TextSecondary },
+                            if self.disabled { 0x00000055 } else { 0x000000cc },
+                        ))
                         .into_any_element(),
                 };
                 surface
                     .size_full()
+                    .relative()
                     .flex_col()
                     .justify_start()
-                    .pt(sp(8.))
-                    .px(sp(if bundled_icon.is_some() { 8. } else { 4. }))
+                    .pt(sp(12.))
+                    .px(sp(8.))
                     // The 16-point line box supplies the rest of the gap to the caption's ink.
-                    .gap(sp(4.))
-                    .rounded(sp(6.))
-                    .when(!self.disabled, |v| v.text_color(rgb(0)))
+                    .gap(sp(6.))
+                    .rounded(sp(8.))
+                    .border_1()
+                    .border_color(self.color_or(Role::Separator, 0x0000001a))
+                    .when(!custom && !self.disabled, |card| card.text_color(rgb(0)))
+                    .when(appearance.focused, |card| {
+                        card.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(sp(8.))
+                                .border(sp(2.))
+                                .border_color(self.color(Role::FocusRing)),
+                        )
+                    })
+                    .bg(if appearance.pressed {
+                        if custom {
+                            self.color(Role::ColumnSelectionInactive)
+                                .blend(self.color(Role::Text).alpha(0.14))
+                        } else {
+                            rgba(0x00000033).into()
+                        }
+                    } else if bundled_icon.is_none() && self.press.hovered {
+                        self.color_or(Role::ColumnSelectionInactive, 0x00000014)
+                    } else {
+                        self.color_or(Role::ControlBackground, 0x00000000)
+                    })
                     .child(icon)
                     .child(
                         div()
                             .w_full()
                             .text_center()
                             .truncate()
-                            .text_size(sp(11.))
+                            .text_size(sp(12.))
                             .line_height(sp(16.))
                             .letter_spacing(px(0.))
                             .child(self.label.clone()),
@@ -718,7 +913,14 @@ impl Control {
                 .px(sp(12.))
                 .gap(sp(6.))
                 .rounded(sp(6.))
-                .bg(rgba(if appearance.pressed { 0x00000026 } else { 0x00000014 }))
+                .bg(if !custom {
+                    rgba(if appearance.pressed { 0x00000026 } else { 0x00000014 }).into()
+                } else if appearance.pressed {
+                    self.color(Role::ColumnSelectionInactive)
+                        .blend(self.color(Role::Text).alpha(0.14))
+                } else {
+                    self.color(Role::ColumnSelectionInactive)
+                })
                 .child(
                     div().w(sp(12.)).h(sp(16.)).relative().child(
                         svg()
@@ -735,24 +937,57 @@ impl Control {
     }
 
     fn render_link(&self, appearance: &Appearance, window: &Window) -> gpui::Stateful<gpui::Div> {
+        let custom =
+            super::super::has_custom_management_theme() && !super::super::is_sign_in_window(window);
         let text = self.color(Role::Text);
-        let mut link = div().id("link").relative().flex().track_focus(&self.focus);
+        let mut link = div().id("link").relative().flex();
         link.style().align_self = Some(gpui::AlignSelf::FlexStart);
         *link.text_style() = Some(label_style(window));
+        if self.kind == Kind::TableHeader {
+            return link
+                .w_full()
+                .h(appearance.pixels(30.))
+                .px(appearance.pixels(8.))
+                .items_center()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(text)
+                .when(
+                    self.press.hovered || appearance.focused || (custom && appearance.pressed),
+                    |v| v.bg(text.alpha(if custom && appearance.pressed { 0.16 } else { 0.07 })),
+                )
+                .child(div().min_w_0().truncate().child(self.label.clone()));
+        }
+        if self.kind == Kind::NavigationLink {
+            return link
+                .min_w_0()
+                .max_w_full()
+                .cursor_pointer()
+                .line_height(appearance.pixels(16.))
+                .text_color(self.color_or(Role::FocusRing, 0x1461adff))
+                .underline()
+                .when(appearance.focused, |v| v.bg(self.color(Role::TextSelection)))
+                .when(custom && appearance.pressed, |v| v.bg(text.alpha(0.18)))
+                .when(self.label_id_start == Some(0), |v| {
+                    v.font_family(ID_FONT).text_color(self.color_or(Role::FocusRing, 0x37658fff))
+                })
+                .child(div().min_w_0().truncate().child(self.label.clone()));
+        }
         link.line_height(appearance.pixels(12.))
             .whitespace_nowrap()
-            .text_color(text.alpha(0.4))
+            .text_color(if custom { self.color(Role::TextSecondary) } else { text.alpha(0.4) })
             .when(!self.disabled, |link| {
-                link.cursor_pointer().when(self.press.hovered || appearance.focused, |link| {
-                    link.text_color(text).underline()
-                })
+                link.cursor_pointer()
+                    .when(self.press.hovered || appearance.focused, |link| {
+                        link.text_color(text).underline()
+                    })
+                    .when(custom && appearance.pressed, |link| link.bg(text.alpha(0.16)))
             })
             .child(format!("{} →", self.label))
     }
 
     fn render_root(
         &self,
-        surface: gpui::Div,
+        surface: impl IntoElement,
         appearance: &Appearance,
         window: &Window,
     ) -> gpui::Stateful<gpui::Div> {
@@ -777,7 +1012,8 @@ impl Control {
             .pl(sp(if check && appearance.focused { 1. } else { 0. }))
             .gap(sp(if check && appearance.focused { 9. } else { 8. }))
             .child(surface);
-        if self.kind == Kind::Popup && self.popup_context.is_some() {
+        if (self.kind == Kind::Popup && self.popup_context.is_some()) || self.table_cells.is_some()
+        {
             root = root.w_full().min_w_0();
         }
         if self.navigation.is_some() && self.sidebar_icon.is_none() && self.session_style.is_none()
@@ -786,17 +1022,6 @@ impl Control {
         }
         if let Some((width, height)) = self.button_size {
             root = root.w(sp(width)).h(sp(height)).flex_none();
-        }
-        if matches!(self.session_style, Some(SessionStyle::AppTile { .. })) && !self.disabled {
-            // Resolve pointer feedback against the hitbox in this frame, including during a drag.
-            root = root.rounded(sp(6.));
-            if self.press.key.is_some() {
-                root = root.bg(rgba(0x00000033));
-            } else {
-                root = root.hover(|v| {
-                    v.bg(rgba(if self.press.pointer { 0x00000033 } else { 0x00000014 }))
-                });
-            }
         }
         if self.toolbar_icon.is_some()
             || self.sidebar_icon.is_some()
@@ -825,9 +1050,6 @@ impl Control {
             } else {
                 gpui::AlignSelf::FlexStart
             });
-        // Keep the dispatch ancestry when a focused control becomes disabled,
-        // so Tab can still reach the containing view's navigation handler.
-        root = root.track_focus(&self.focus);
         root
     }
 
@@ -864,10 +1086,15 @@ impl Control {
                 }
                 cx.notify();
             }
+            #[cfg(feature = "desktop")]
+            if let Some((UpdateBannerButton::Dismiss, _)) = this.update_banner_button {
+                cx.notify();
+            }
             if this.press.pointer
                 || this.copy_value.is_some()
                 || this.sidebar_icon.is_some()
-                || matches!(this.kind, Kind::Link(_))
+                || matches!(this.session_style, Some(SessionStyle::AppTile { bundled_icon: None }))
+                || matches!(this.kind, Kind::Link(_) | Kind::NavigationLink | Kind::TableHeader)
             {
                 cx.notify();
             }
@@ -889,21 +1116,12 @@ impl Control {
                     return;
                 }
                 this.show_focus_ring = false;
-                // Selected rows still need pointer focus when renaming is unavailable.
-                if this.is_navigation_row() {
-                    this.focus_intent =
-                        FocusIntent::PendingSelection { rename: this.rename_press.is_some() };
-                }
                 let _timing = crate::trace::Span::new("ui.control.press_update");
                 crate::trace::mark("ui.control.press");
                 this.press.pointer = true;
                 this.press.hovered = true;
                 if this.kind == Kind::Popup {
                     this.open_popup(window, cx);
-                } else if let Some(select) = this.single_click.clone() {
-                    select(this.id, cx);
-                } else if this.is_navigation_row() && this.rename_press.is_none() {
-                    this.activate(cx);
                 }
                 cx.notify();
             }),
@@ -914,13 +1132,22 @@ impl Control {
                 // This listener runs only for a release inside the control.
                 // Our press state also accounts for Escape, blur and disabling.
                 if std::mem::take(&mut this.press.pointer) && this.kind != Kind::Popup {
-                    if !this.arm_delayed_rename(event, window, cx)
-                        && (if this.single_click.is_some() {
-                            event.click_count >= 2
-                        } else {
-                            !this.is_navigation_row()
-                        })
-                    {
+                    if !this.bounds.is_some_and(|bounds| bounds.contains(&event.position)) {
+                        this.cancel_delayed_rename();
+                        cx.notify();
+                        return;
+                    }
+                    let rename = this.rename_press.is_some();
+                    if this.is_navigation_row() {
+                        this.focus_intent = FocusIntent::PendingSelection { rename };
+                    }
+                    let activate = if let Some(select) = this.single_click.clone() {
+                        select(this.id, cx);
+                        event.click_count >= 2
+                    } else {
+                        !rename
+                    };
+                    if !this.arm_delayed_rename(event, window, cx) && activate {
                         this.activate(cx);
                     }
                     cx.notify();
@@ -985,17 +1212,20 @@ impl Control {
         use gpui::accesskit::{Action, Node, Rect, Role, Toggled};
         let mut node = Node::new(match self.kind {
             Kind::Checkbox(_) => Role::CheckBox,
-            Kind::Button(_) => Role::Button,
-            Kind::Link(_) => Role::Link,
+            Kind::Button(_) | Kind::TableHeader => Role::Button,
+            Kind::Link(_) | Kind::NavigationLink => Role::Link,
             Kind::Popup => Role::ComboBox,
         });
         node.set_label(self.accessibility_label.as_ref().unwrap_or(&self.label).to_string());
+        if self.kind == Kind::Popup && self.accessibility_label.is_some() {
+            node.set_value(self.label.to_string());
+        }
         if let Kind::Link(url) = self.kind {
             node.set_url(url);
         }
         match &self.session_name {
             Some(SessionName::Loading(_)) => {
-                node.set_description("Loading app information".to_owned())
+                node.set_description("Loading app information…".to_owned())
             }
             Some(SessionName::Unavailable(_)) => {
                 node.set_description("App information unavailable".to_owned())
@@ -1147,6 +1377,38 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn popup_hit_area_follows_the_painted_button(cx: &mut gpui::TestAppContext) {
+        // A short label leaves space in its host. Only the painted face accepts a press.
+        let window = cx.add_window(|_, cx| {
+            Control::new(
+                1,
+                Properties {
+                    kind: Kind::Popup,
+                    label: "Root",
+                    disabled: false,
+                    theme: &Theme::light(),
+                },
+                Rc::new(|_, _| {}),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let face = visual.debug_bounds("popup-button-face").expect("painted button");
+        window
+            .update(cx, |control, _, _| assert_eq!(control.bounds, Some(face)))
+            .expect("accessible button and menu anchor");
+        for (x, pressed) in [(face.right() + px(1.), false), (face.right() - px(1.), true)] {
+            let at = point(x, face.center().y);
+            visual.simulate_mouse_down(at, MouseButton::Left, Default::default());
+            window
+                .update(cx, |control, _, _| assert_eq!(control.press.pointer, pressed))
+                .expect("popup pointer target");
+            visual.simulate_mouse_up(at, MouseButton::Left, Default::default());
+        }
+    }
+
+    #[gpui::test]
     fn compact_popups_keep_full_identity_and_fixed_glyph_geometry(cx: &mut gpui::TestAppContext) {
         // Narrow controls truncate long text without shrinking either glyph or losing the AX ID.
         const DETAIL: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -1244,7 +1506,7 @@ mod tests {
                     1,
                     Properties {
                         kind: Kind::Button(ButtonStyle::Default),
-                        label: "Remove permission",
+                        label: "Remove Permission",
                         disabled: false,
                         theme: &Theme::light(),
                     },
@@ -1274,7 +1536,7 @@ mod tests {
                     );
                     let node = control.accessibility_node(Bounds::default());
                     assert_eq!(node.role(), gpui::accesskit::Role::Button);
-                    assert_eq!(node.label(), Some("Remove permission"));
+                    assert_eq!(node.label(), Some("Remove Permission"));
                 })
                 .expect("icon button appearance");
             let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
@@ -1478,11 +1740,8 @@ mod tests {
     }
 
     #[gpui::test]
-    fn navigation_selects_on_down_and_retains_selection_after_an_outside_release(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        // The parent owns selection. A rejected change cannot gain pressed-row fill,
-        // and an accepted selection survives dragging away without another dispatch.
+    fn navigation_commits_selection_only_after_an_inside_release(cx: &mut gpui::TestAppContext) {
+        // The parent owns selection. Canceling a press must leave it intact.
         let window = cx.add_window(|_, cx| {
             let owner: gpui::WeakEntity<NavigationRows> = cx.weak_entity();
             let rows = std::array::from_fn(|index| {
@@ -1516,12 +1775,18 @@ mod tests {
         assert_navigation_selection(window, 0, 0, cx);
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         visual.simulate_mouse_down(point(px(12.), px(48.)), MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert_navigation_selection(window, 0, 0, cx);
+        visual.simulate_mouse_up(point(px(500.), px(500.)), MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert_navigation_selection(window, 0, 0, cx);
+        visual.simulate_click(point(px(12.), px(48.)), Default::default());
         assert_navigation_selection(window, 1, 1, cx);
         window
             .update(cx, |rows, window, cx| {
                 assert!(
                     rows.rows[1].read(cx).focused(window),
-                    "first down focuses the accepted row"
+                    "completed click focuses the accepted row"
                 );
                 assert!(!window.is_window_active(), "logical focus must not activate the app");
                 assert!(!rows.rows[1].read(cx).keyboard_focus_visible(window));
@@ -1535,13 +1800,6 @@ mod tests {
                 assert!(!rows.rows[1].read(cx).keyboard_focus_visible(window));
             })
             .expect("activation keeps pointer focus ring hidden");
-        visual.simulate_mouse_move(
-            point(px(500.), px(500.)),
-            MouseButton::Left,
-            Default::default(),
-        );
-        visual.simulate_mouse_up(point(px(500.), px(500.)), MouseButton::Left, Default::default());
-        assert_navigation_selection(window, 1, 1, cx);
         visual.simulate_keystrokes("down right up left");
         window
             .update(cx, |rows, window, cx| {
@@ -1551,7 +1809,7 @@ mod tests {
             .expect("list arrows do not reveal a pointer-focused row's ring");
 
         window.update(cx, |rows, _, _| rows.accepts_selection = false).expect("reject navigation");
-        visual.simulate_mouse_down(point(px(12.), px(16.)), MouseButton::Left, Default::default());
+        visual.simulate_click(point(px(12.), px(16.)), Default::default());
         assert_navigation_selection(window, 1, 2, cx);
         window
             .update(cx, |rows, window, cx| {
@@ -1559,8 +1817,7 @@ mod tests {
                 assert!(!rows.rows[0].read(cx).focused(window));
             })
             .expect("rejected pointer focus");
-        visual.simulate_mouse_up(point(px(12.), px(16.)), MouseButton::Left, Default::default());
-        assert_navigation_selection(window, 1, 2, cx);
+
         visual.simulate_keystrokes("tab");
         window
             .update(cx, |rows, window, cx| {
@@ -1675,11 +1932,7 @@ mod tests {
                 })
                 .expect("previous frame's rename eligibility");
             visual.run_until_parked();
-            visual.simulate_mouse_down(
-                point(px(12.), px(12.)),
-                MouseButton::Left,
-                Default::default(),
-            );
+            visual.simulate_click(point(px(12.), px(12.)), Default::default());
             window
                 .update(cx, |row, window, _| {
                     assert!(
@@ -1692,11 +1945,6 @@ mod tests {
                     assert!(row.rename_task.is_none());
                 })
                 .expect("revoked rename before render");
-            visual.simulate_mouse_up(
-                point(px(12.), px(12.)),
-                MouseButton::Left,
-                Default::default(),
-            );
         }
         revoke_rename.set(false);
         window
@@ -1712,10 +1960,10 @@ mod tests {
             .update(cx, |row, _, cx| row.set_navigation_selection_active(false, cx))
             .expect("inactive selected volume");
         visual.run_until_parked();
-        visual.simulate_mouse_down(point(px(12.), px(12.)), MouseButton::Left, Default::default());
+        visual.simulate_click(point(px(12.), px(12.)), Default::default());
         window
             .update(cx, |row, window, _| {
-                assert!(row.focused(window), "accepted active column focuses before release");
+                assert!(row.focused(window), "accepted active column receives pointer focus");
                 assert!(!row.keyboard_focus_visible(window));
             })
             .expect("accepted selected volume");
@@ -1752,7 +2000,9 @@ mod tests {
         cx.run_until_parked();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         visual.simulate_mouse_down(point(px(16.), px(12.)), MouseButton::Left, Default::default());
-        assert_eq!(actions.get(), 1, "table selection dispatches on down");
+        assert_eq!(actions.get(), 0);
+        visual.simulate_mouse_up(point(px(16.), px(12.)), MouseButton::Left, Default::default());
+        assert_eq!(actions.get(), 1);
         window
             .update(cx, |row, window, _| {
                 assert!(row.focused(window));
@@ -1768,8 +2018,7 @@ mod tests {
             .expect("selected table row");
         let key = visual.debug_bounds("table-key-cell").expect("key cell");
         let value = visual.debug_bounds("table-value-cell").expect("value cell");
-        visual.simulate_mouse_up(point(px(16.), px(12.)), MouseButton::Left, Default::default());
-        assert_eq!(actions.get(), 1, "release does not repeat the table selection");
+
         visual.simulate_keystrokes("down");
         window
             .update(cx, |row, window, _| {

@@ -270,7 +270,7 @@ impl NetworkTask {
                 let envelope = self.remote.read_invitation(&self.store, id)?;
                 self.store.receive_invitation(id, &envelope)?;
                 if self.canceled.raised() {
-                    return Err("Join canceled; your invitation is retained".into());
+                    return Err("Joining canceled. Your invitation is still available.".into());
                 }
                 self.store.import_invitation(id)?
             }
@@ -635,7 +635,7 @@ impl Engine {
     }
     pub(super) fn start_transfer(&mut self, session: Option<String>) -> Result<Reply> {
         if self.network.connection_status.offline() {
-            return Err("Work Offline is enabled. Turn it off to connect.".into());
+            return Err("Work Offline is on. Turn it off to connect.".into());
         }
         if let Some(id) = &session
             && (self.background_pending() || self.network_request_waiter.is_some())
@@ -688,7 +688,7 @@ impl Engine {
                     | NetworkWork::Developer(Request::CreateBuildSession { .. })
             )
         {
-            return Err("Work Offline is enabled. Turn it off to connect.".into());
+            return Err("Work Offline is on. Turn it off to connect.".into());
         }
         let continue_sync = matches!(
             work,
@@ -866,9 +866,9 @@ impl Engine {
                     } else if transfer.recovery_control.is_some() {
                         "Updating recovery…"
                     } else if transfer.session.is_some() {
-                        "Downloading app and synchronizing shared data…"
+                        "Downloading the app and syncing shared data…"
                     } else {
-                        "Synchronizing…"
+                        "Syncing…"
                     })
                     .into(),
                 ),
@@ -958,6 +958,9 @@ impl Engine {
     }
 
     pub(super) fn set_work_offline(&mut self, enabled: bool) -> Result<()> {
+        if !enabled && self.offline_mode {
+            return Err(super::offline_mode::ERROR.into());
+        }
         if self.network.connection_status.offline() == enabled {
             return Ok(());
         }
@@ -1170,7 +1173,7 @@ impl Engine {
             self.transfer_result = TransferStatus {
                 kind: TransferKind::Canceling,
                 message: Some(
-                    ("Canceling; your invitation and saved data are retained").to_string(),
+                    ("Canceling… Your invitation and saved data are still available.").to_string(),
                 ),
                 ..Default::default()
             };
@@ -1244,10 +1247,10 @@ impl Engine {
             Err(error) => {
                 let message = match error {
                     mpsc::TryRecvError::Disconnected => {
-                        "The background worker stopped without a result. Your local data is retained; restart Playbit to reconnect."
+                        "The background process stopped before reporting a result. Your data is still on this device. Restart Playbit to reconnect."
                     }
                     mpsc::TryRecvError::Empty => {
-                        "The background worker signaled completion without a result. Your local data is retained; restart Playbit to reconnect."
+                        "The background process finished without reporting a result. Your data is still on this device. Restart Playbit to reconnect."
                     }
                 };
                 if (transfer.recovery_control.is_some()
@@ -1398,7 +1401,7 @@ impl Engine {
                                 kind: UpdateKind::Paused,
                                 build_id: None,
                                 message:
-                                    "Local update canceled; publication may already have completed"
+                                    "Local update canceled. Publication may already have finished."
                                         .into(),
                             }),
                         );
@@ -1429,7 +1432,7 @@ impl Engine {
                 Ok(_) if canceled => TransferStatus {
                     kind: TransferKind::Paused,
                     message: Some(
-                        "Local update canceled; publication may already have completed".into(),
+                        "Local update canceled. Publication may already have finished.".into(),
                     ),
                     ..Default::default()
                 },
@@ -1485,7 +1488,9 @@ impl Engine {
             self.transfer_result = match &result {
                 Ok(Reply::Recovery(reply::RecoveryStatus::Canceled)) => TransferStatus {
                     kind: TransferKind::Paused,
-                    message: Some(("Recovery canceled; saved data is retained").to_string()),
+                    message: Some(
+                        ("Recovery canceled. Your saved data is still available.").to_string(),
+                    ),
                     ..Default::default()
                 },
                 Ok(_) => TransferStatus { kind: TransferKind::Complete, ..Default::default() },
@@ -1522,7 +1527,7 @@ impl Engine {
         if transfer.canceled.raised() {
             self.transfer_result = TransferStatus {
                 kind: TransferKind::Paused,
-                message: Some(("Paused. Resume when you’re ready").to_string()),
+                message: Some(("Paused. Resume when you’re ready.").to_string()),
                 ..Default::default()
             };
             return incoming_result;
@@ -3246,7 +3251,7 @@ pub(crate) mod tests {
         let Reply::Status(status) = engine.dispatch_reply(Request::Status).unwrap() else {
             panic!("status request returns status");
         };
-        assert_eq!(status.availability, "Waiting to synchronize");
+        assert_eq!(status.availability, "Waiting to sync");
         let observed = engine.change_token();
 
         engine.bootstrap_pending = false;
@@ -3326,7 +3331,7 @@ pub(crate) mod tests {
             engine.background.as_ref().unwrap().ready.clone(),
         ));
         let error = engine.complete_background().unwrap_err();
-        assert!(error.to_string().contains("without a result"));
+        assert!(error.to_string().contains("reporting a result"));
         assert!(engine.background.is_none());
         assert_eq!(engine.transfer_result.kind, crate::engine::reply::TransferKind::Failed);
         assert_ne!(engine.change_token(), initial);

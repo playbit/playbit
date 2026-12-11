@@ -25,7 +25,14 @@ pub fn wasm32_memory(bytes: &[u8]) {
     } else {
         None
     };
-    if let Ok(blobs) = input::bloblog_blobs(&mut memory, word(0), word(4), word(8), output) {
+    if let Ok(blobs) = input::bloblog_blobs(
+        &mut memory,
+        word(0),
+        word(4),
+        word(8),
+        output,
+        crate::runtime::host::MAX_RETAINED_DATA_BYTES,
+    ) {
         use playbit_api::abi::bloblog;
         assert!(blobs.len() <= bloblog::MAX_BLOBS);
         assert!(blobs.iter().all(|blob| blob.len() <= bloblog::MAX_BLOB_BYTES));

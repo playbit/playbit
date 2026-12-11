@@ -1,4 +1,10 @@
 app_id = "blobtest2"
+required_host_features = [
+    "bloblog.append.begin.v2",
+    "bloblog.append.take.v2",
+    "bloblog.read.begin.v2",
+    "bloblog.read.take.v2",
+]
 name = "blobtest2"
 lang = "rust"
 icon = "icon.svg"

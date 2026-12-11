@@ -26,6 +26,7 @@ pub struct SharedDoc {
     resolving: Option<OperationHandle>,
     log: Option<EntryHandle>,
     reading: Option<OperationHandle>,
+    read_buffer: Vec<u8>,
     read_requested: bool,
     appending: Option<OperationHandle>,
     retry_append: bool,
@@ -58,6 +59,7 @@ impl SharedDoc {
             resolving: None,
             log: None,
             reading: None,
+            read_buffer: Vec::new(),
             read_requested: false,
             appending: None,
             retry_append: false,
@@ -253,11 +255,16 @@ impl SharedDoc {
     }
 
     fn take_page(&mut self, context: &mut Context<'_>, op: OperationHandle) -> Result<(), Error> {
-        let mut bytes = vec![0; bloblog::MAX_PAGE_BYTES];
-        let Completion::Ready(page) = context.take_bloblog_read(op, &mut bytes)? else {
+        let Completion::Ready(page) =
+            context.take_bloblog_read_growing(op, &mut self.read_buffer)?
+        else {
             return Ok(());
         };
         for entry in page.entries {
+            // SharedDoc writes whole sync packets of at most 32 KiB.
+            if !entry.complete() {
+                return Err(Error::LimitExceeded);
+            }
             let mut packet = entry.data;
             self.replica.sync.import(&mut self.replica.doc, &mut packet, &mut TransactionId(None));
             // A replay can add a merge route without a visible document change.

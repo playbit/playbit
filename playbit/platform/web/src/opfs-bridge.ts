@@ -41,10 +41,10 @@ export function createStorageBridge(stores: Map<number, OpfsStore>, resources: P
     const transactions = new Map<number, OpfsTransaction>(), readers = new Map<number, OpfsReader>();
     let nextTransaction = 1, nextReader = 1;
     const bytes = (pointer: number, length: number): Uint8Array<ArrayBuffer> => {
-        if (!Number.isInteger(length) || length < 0 || length > 64 * 1024 * 1024) throw new Error("Host memory bounds");
+        if (!Number.isInteger(length) || length < 0 || length > 64 * 1024 * 1024) throw new Error("The operation exceeds the host’s memory bounds.");
         pointer >>>= 0;
         const buffer = memory().buffer;
-        if (pointer + length > buffer.byteLength) throw new Error("Host memory bounds");
+        if (pointer + length > buffer.byteLength) throw new Error("The operation exceeds the host’s memory bounds.");
         return new Uint8Array(buffer, pointer, length);
     };
     const id = (kind: "tx" | "reader"): number => {

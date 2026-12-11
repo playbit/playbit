@@ -278,7 +278,7 @@ impl Browser {
             || entries.iter().any(|entry| entry.parent != parent)
             || ancestors.last().map(|entry| entry.id) != parent
         {
-            self.error = "The directory listing exceeds the browser's bounds.".into();
+            self.error = "This directory is too large to display.".into();
             return true;
         }
         if cut_requested.is_none() {
@@ -320,7 +320,7 @@ impl Browser {
             .map(|(_, column)| column.page.as_ref().map_or(0, |page| page.entries.len()))
             .sum::<usize>();
         if retained + entries.len() > crate::store::volume_index::namespace::MAX_ENTRIES {
-            self.error = "The directory listing exceeds the browser's entry limit.".into();
+            self.error = "This directory has more entries than the browser can display.".into();
             return true;
         }
         self.catalog.columns[index].after = after;

@@ -26,6 +26,13 @@ pub use dialog::launch_error;
 pub use dialog::update_error;
 pub use install::{requested as installer_requested, run as run_installer};
 
+pub(super) fn previous_sequence(
+    installation: &Installation,
+    channel: ReleaseChannel,
+) -> Result<Option<u64>> {
+    Ok(install::Journal::read(installation, channel)?.map(|journal| journal.from.sequence))
+}
+
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone)]
@@ -44,6 +51,7 @@ enum State {
 enum DisabledReason {
     Development,
     PersonalTesting,
+    OfflineMode,
 }
 
 struct UpdateFailure {
@@ -59,17 +67,17 @@ impl UpdateFailure {
                 .to_owned()
         } else {
             format!(
-                "{error}\n\nTry Check for Updates again, or download and install the update manually."
+                "{error}\n\nChoose Check for Updates to try again, or download and install the update manually."
             )
         };
         match state {
             State::Preparing(version) | State::Ready(version) => Self {
                 diagnostic: format!(
-                    "could not install Playbit {version}: {}",
+                    "Playbit couldn’t install version {version}: {}",
                     error.replace(['\r', '\n'], " ")
                 ),
                 message: format!(
-                    "Playbit {version} is available, but the update couldn't be installed automatically.\n\n{recovery}"
+                    "Playbit {version} is available, but Playbit couldn’t install it automatically.\n\n{recovery}"
                 ),
                 notify: true,
             },
@@ -114,7 +122,7 @@ gpui::actions!(playbit_shell, [CheckForUpdates, Upgrade]);
 
 pub(super) fn setup(host: gpui::WeakEntity<super::Shell>, cx: &mut App) {
     let channel = crate::engine::profile::current().1;
-    setup_for(host, channel, cx);
+    setup_for(host, channel, super::shell_view::offline_mode(), cx);
     cx.on_quit_requested(move |cx| {
         let finish = if channel.is_personal() { finish_personal_quit } else { quit_requested };
         if !super::schema_editor::defer_quit(cx, finish, cancel_quit) {
@@ -124,18 +132,23 @@ pub(super) fn setup(host: gpui::WeakEntity<super::Shell>, cx: &mut App) {
     .expect("macOS deferred termination");
 }
 
-fn setup_for(host: gpui::WeakEntity<super::Shell>, channel: ReleaseChannel, cx: &mut App) {
+fn setup_for(
+    host: gpui::WeakEntity<super::Shell>,
+    channel: ReleaseChannel,
+    offline: bool,
+    cx: &mut App,
+) {
     let (choices, receive) = async_channel::bounded(1);
-    let personal = channel.is_personal();
+    let disabled = if offline {
+        Some(DisabledReason::OfflineMode)
+    } else {
+        channel.is_personal().then_some(DisabledReason::PersonalTesting)
+    };
     cx.set_global(Updates {
         _observer: None,
         refresh_pending: false,
         installation: None,
-        state: if personal {
-            State::Disabled(DisabledReason::PersonalTesting)
-        } else {
-            State::Starting
-        },
+        state: disabled.map_or(State::Starting, State::Disabled),
         busy: false,
         prepared: None,
         explicit: false,
@@ -154,7 +167,7 @@ fn setup_for(host: gpui::WeakEntity<super::Shell>, channel: ReleaseChannel, cx: 
         }
     })
     .detach();
-    if personal {
+    if disabled.is_some() {
         return;
     }
     cx.on_action(|_: &Upgrade, cx| {
@@ -300,6 +313,12 @@ fn present(cx: &mut App) {
             false,
             false,
         ),
+        State::Disabled(DisabledReason::OfflineMode) => (
+            "Updates unavailable",
+            "Playbit updates are unavailable in offline mode.".into(),
+            false,
+            false,
+        ),
         State::Checking => {
             ("Checking for updates", "Contacting the release server…".into(), true, false)
         }
@@ -307,8 +326,8 @@ fn present(cx: &mut App) {
             ("Preparing update", "Downloading and verifying Playbit…".into(), true, false)
         }
         State::Idle => (
-            "You're up to date",
-            format!("Playbit {} is currently the newest version available", crate::RELEASE_VERSION),
+            "You’re up to date.",
+            format!("You have the latest version of Playbit ({}).", crate::RELEASE_VERSION),
             false,
             false,
         ),
@@ -321,7 +340,9 @@ fn present(cx: &mut App) {
         State::Ready(version) => {
             ("Update available", format!("Playbit {version} is available"), false, true)
         }
-        State::Failed(message) => ("Couldn't update Playbit", message.clone(), false, false),
+        State::Failed(message) => {
+            ("Playbit couldn’t complete the update.", message.clone(), false, false)
+        }
     };
     let buttons: &[(&str, Choice)] = if available {
         &[("Install", Choice::Install), ("Install on Quit", Choice::Later)]
@@ -538,8 +559,8 @@ fn quit_requested(cx: &mut App) {
                 Ok(install::Handoff::ReopenReserved) => {
                     cx.global_mut::<Updates>().quitting = false;
                     present_notice(
-                        "Another Playbit window has already requested reopening after this update. \
-                         This window will stay open. Quit it normally to let that window reopen.",
+                        "Another Playbit window will reopen after the update. Quit this window \
+                         normally to let the other one reopen.",
                         cx,
                     );
                 }

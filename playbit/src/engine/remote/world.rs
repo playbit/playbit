@@ -128,7 +128,7 @@ impl Remote {
         session: &Session,
     ) -> Result<bool> {
         let volume = session.root_volume;
-        let connection = self.connection.as_ref().ok_or("AP disconnected")?;
+        let connection = self.connection.as_ref().ok_or("Disconnected from the sync service")?;
         let supported = self
             .runtime
             .block_on(connection.describe())?

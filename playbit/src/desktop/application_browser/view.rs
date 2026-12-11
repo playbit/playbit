@@ -1,7 +1,9 @@
 //! App, session, logical scope and instance columns reuse native controls and Browser.
 use super::scrolling::vertical_viewport;
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::ui::desktop::zoom::{length as ui, scaled};
+use playbit_api::ui::ThemeColor;
 
 impl Shell {
     pub(super) fn application_text(
@@ -191,9 +193,9 @@ impl Shell {
                 && selected
                 && self.browser.as_ref().is_some_and(|browser| browser.read(cx).is_showing_volume())
             {
-                rgba(0xffffffb3)
+                theme_color_or(ThemeColor::MenuSelectionText, gpui::rgba(0xffffffb3))
             } else {
-                rgba(0x00000080)
+                theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000080))
             };
             return div().h(ui(32.)).relative().child(control).when(private, |row| {
                 row.child(
@@ -215,12 +217,18 @@ impl Shell {
             .gap(ui(6.))
             .px(ui(8.))
             .text_size(ui(14.))
-            .child(gpui::svg().path(glyph).size(ui(16.)).flex_none().text_color(rgba(0x00000080)))
+            .child(
+                gpui::svg()
+                    .path(glyph)
+                    .size(ui(16.))
+                    .flex_none()
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000080))),
+            )
             .child(
                 self.application_text(&format!("{key}-label"), label, cx)
                     .flex_1()
                     .min_w_0()
-                    .text_color(rgba(0x00000080)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000066))),
             )
     }
 
@@ -342,7 +350,7 @@ impl Shell {
                     .py(ui(6.))
                     .text_size(ui(14.))
                     .line_height(ui(20.))
-                    .text_color(rgba(0x00000066)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, rgba(0x00000066))),
             );
         }
         if app.can_open {
@@ -371,11 +379,7 @@ impl Shell {
             && !self.applications.scope_in_session
             && let Some(browser) = self.browser.clone()
         {
-            let width = ui(browser::MIN_WIDTH);
-            return Some(self.application_columns_viewport(
-                content.child(div().flex_1().min_w(width).h_full().flex().child(browser)),
-                cx,
-            ));
+            return Some(self.embedded_browser(content, 1, browser, cx));
         }
         let Some(session) = selected
             .and_then(|id| self.applications.catalog.iter().find(|session| session.id == id))
@@ -384,13 +388,10 @@ impl Shell {
             if overview {
                 let inspector = self.app_overview_inspector(&app, window, cx);
                 let upper =
-                    self.application_columns_viewport(content.child(column()).child(inspector), cx);
+                    self.application_columns_viewport(content.child(filler()).child(inspector), cx);
                 return Some(split_content(upper, self.app_release_notes(&app, window, cx)));
             }
-            return Some(self.application_columns_viewport(
-                content.child(div().flex_1().min_w_0().bg(rgb(0xececec))),
-                cx,
-            ));
+            return Some(self.application_columns_viewport(content.child(filler()), cx));
         };
         let header = self
             .application_heading(
@@ -404,7 +405,7 @@ impl Shell {
             .when(!self.sidebar_volumes, |header| {
                 let add = self.host_callback(
                     "application-new-instance",
-                    "New instance",
+                    "New Instance",
                     busy,
                     |host, cx| host.create_application_instance(cx),
                     cx,
@@ -461,11 +462,7 @@ impl Shell {
         if self.applications.root_open
             && let Some(browser) = self.browser.clone()
         {
-            let width = ui(browser::MIN_WIDTH);
-            return Some(self.application_columns_viewport(
-                content.child(div().flex_1().min_w(width).h_full().flex().child(browser)),
-                cx,
-            ));
+            return Some(self.embedded_browser(content, 2, browser, cx));
         }
         if self.sidebar_volumes {
             return Some(self.application_columns_viewport(content, cx));
@@ -476,8 +473,30 @@ impl Shell {
             .and_then(|id| owners.iter().find(|owner| owner.instance.id == id))
             .cloned();
         let inspector = self.application_inspector(&session, owner.as_ref(), window, cx);
-        let upper = self.application_columns_viewport(content.child(inspector), cx);
+        let upper = self.application_columns_viewport(content.child(filler()).child(inspector), cx);
         Some(split_content(upper, self.application_log(cx)))
+    }
+
+    /// Place the app columns inside the volume browser's navigator, so its preview
+    /// spans every column right of the sidebar.
+    fn embedded_browser(
+        &mut self,
+        columns: gpui::Div,
+        count: usize,
+        browser: Entity<browser::Browser>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let leading = columns.w_auto().flex_none().into_any_element();
+        browser.update(cx, |browser, _| browser.leading = Some(leading));
+        let width = ui(browser::MIN_WIDTH + COLUMN_WIDTH * count as f32);
+        self.application_columns_viewport(
+            div()
+                .size_full()
+                .flex()
+                .bg(rgba(theme().color(playbit_api::ui::ThemeColor::PanelBackground).0))
+                .child(div().flex_1().min_w(width).h_full().flex().child(browser)),
+            cx,
+        )
     }
 
     fn session_list_title(&self, id: &str, siblings: &[String]) -> String {
@@ -491,7 +510,7 @@ impl Shell {
     fn application_log(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let clear = self.host_callback(
             "application-clear-log",
-            "Clear log",
+            "Clear Log",
             self.logs.read(cx).is_empty(),
             |shell, cx| shell.logs.update(cx, |logs, cx| logs.clear(cx)),
             cx,
@@ -511,7 +530,7 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(0xf6f6f6))
+            .bg(theme_color_or(ThemeColor::PanelBackground, gpui::rgb(0xf6f6f6)))
             .border_t_1()
             .border_color(theme::column_divider_color())
             .child(self.session_log_content(cx))
@@ -520,7 +539,7 @@ impl Shell {
                     .absolute()
                     .top(ui(8.))
                     .right(ui(8.))
-                    .bg(rgb(0xf6f6f6))
+                    .bg(theme_color_or(ThemeColor::PanelBackground, gpui::rgb(0xf6f6f6)))
                     .rounded(ui(6.))
                     .child(clear),
             )
@@ -533,11 +552,11 @@ impl Shell {
     ) -> Entity<controls::Control> {
         let target = self.application_stop_target();
         let label = if target.is_some() {
-            "Stop instance"
+            "Stop Instance"
         } else if self.selected_session_id().is_some() {
-            "Resume session"
+            "Resume Session"
         } else {
-            "Start new session"
+            "Start New Session"
         };
         let toggle = self.host_callback(
             if target.is_some() { "application-stop" } else { "application-play" },
@@ -621,7 +640,7 @@ impl Shell {
                     .py(ui(6.))
                     .line_height(ui(20.))
                     .text_size(ui(14.))
-                    .text_color(rgba(0x00000066)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000066))),
             );
         }
         instances
@@ -663,7 +682,7 @@ impl Shell {
                 self.application_text(&format!("{key}-label"), label.to_owned(), cx)
                     .w(ui(50.))
                     .flex_none()
-                    .text_color(rgba(0x00000080)),
+                    .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000080))),
             )
             .child(div().flex_1().min_w_0().flex().flex_col().child(editor))
     }
@@ -686,22 +705,48 @@ impl gpui::RenderOnce for Section {
             .pb(ui(4.))
             .text_size(ui(11.))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgba(0x00000066))
+            .text_color(theme_color_or(ThemeColor::TextSecondary, gpui::rgba(0x00000066)))
             .child(host_text::element(self.title.into(), self.id, false, false))
     }
 }
 
+const COLUMN_WIDTH: f32 = 240.;
+
 fn column() -> gpui::Div {
     div()
-        .w(ui(240.))
+        .w(ui(COLUMN_WIDTH))
         .h_full()
         .flex_none()
         .flex()
         .flex_col()
-        .bg(rgb(0xececec))
+        .bg(theme_color_or(ThemeColor::WindowBackground, gpui::rgb(0xececec)))
         .border_r_1()
         .border_color(theme::column_divider_color())
         .horizontal_focus_reveal_scope()
+}
+
+/// Takes the width between the columns and the inspector, which stays at the right edge.
+fn filler() -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .bg(theme_color_or(ThemeColor::WindowBackground, gpui::rgb(0xececec)))
+}
+
+/// Matches the volume inspector's width, shrinking to 260 pt before the columns scroll.
+pub(super) fn inspector_column() -> gpui::Div {
+    div()
+        .debug_selector(|| "application-inspector".into())
+        .w(ui(browser::INSPECTOR_WIDTH))
+        .min_w(ui(260.))
+        .flex_shrink()
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(theme_color_or(ThemeColor::PanelBackground, gpui::rgb(0xececec)))
+        .border_l_1()
+        .border_color(theme::column_divider_color())
 }
 
 fn split_content(upper: gpui::Div, lower: gpui::Div) -> gpui::Div {

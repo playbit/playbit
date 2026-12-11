@@ -4,12 +4,13 @@ impl Shell {
     pub(super) fn confirm_sign_out(host: &Entity<Self>, cx: &mut App) {
         if host.read(cx).crash_reports_pending {
             host.update(cx, |host, cx| {
-                host.error = "Finish handling the crash report before signing out".into();
+                host.error = "Finish reviewing the crash report before signing out.".into();
                 cx.notify();
             });
             return;
         }
         if !host.read(cx).account_ready()
+            || host.read(cx).offline_mode
             || host.read(cx).sign_out_prompt
             || host.read(cx).signing_out
         {
@@ -21,7 +22,7 @@ impl Shell {
             window.prompt(
                 gpui::PromptLevel::Info,
                 "Sign out?",
-                Some("Signing out leaves all local data as is"),
+                Some("Your local data stays on this device when you sign out."),
                 &[
                     gpui::PromptButton::Ok("Sign Out".into()),
                     gpui::PromptButton::Cancel("Cancel".into()),
@@ -45,7 +46,7 @@ impl Shell {
                 Self::show_sessions(&host, cx);
                 if host.read(cx).crash_reports_pending {
                     host.update(cx, |host, cx| {
-                        host.error = "Finish handling the crash report before signing out".into();
+                        host.error = "Finish reviewing the crash report before signing out.".into();
                         cx.notify();
                     });
                     return;
@@ -81,6 +82,11 @@ impl Shell {
             crate::engine::sign_out::keep_profile(&profile).map_err(|e| e.to_string())?;
             let mut reopen =
                 crate::engine::profile::gui_relaunch_command().map_err(|e| e.to_string())?;
+            // Launch sign-in settings end with this process: the reopened app
+            // shows the form instead of signing the same account in again.
+            for name in crate::ui::desktop::sign_in::automation::ENVIRONMENT {
+                reopen.env_remove(name);
+            }
             reopen.spawn().map_err(|e| e.to_string())?;
             Ok::<(), String>(())
         });

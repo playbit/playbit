@@ -1,10 +1,12 @@
 //! Device-local directory permissions take effect when the user starts a session.
 mod review;
 use super::*;
+use crate::desktop::theme::color_or as theme_color_or;
 use crate::engine::host_mount::{HostMount, MAX_LABEL_BYTES, MAX_MOUNTS, MAX_PATH_BYTES};
 use crate::ui::desktop::scrollbar::Scrollbars;
 use crate::ui::desktop::zoom::length as ui;
 use playbit_api::ui::CheckState;
+use playbit_api::ui::ThemeColor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -190,13 +192,13 @@ fn with_bundle<T: 'static>(
     }
 }
 
-fn prepare_bundle(profile: &Path, bundle: &Path) -> crate::engine::Result<()> {
+pub(super) fn prepare_bundle(profile: &Path, bundle: &Path) -> crate::engine::Result<()> {
     match ipc::call_archive(profile, &Request::PrepareApp { bundle: bundle.to_path_buf() })?
         .into_owned()?
     {
         Reply::Developer(crate::engine::reply::DeveloperReply::AppPrepared) => Ok(()),
         Reply::Error { error } => Err(error.into()),
-        _ => Err("Unexpected app preparation response".into()),
+        _ => Err("Playbit received an unexpected response while preparing the app.".into()),
     }
 }
 
@@ -361,7 +363,7 @@ pub(super) fn execute(
                 Reply::Error { error } => return Err(error.into()),
                 _ => {
                     return Err(
-                        "Folder changes could not be confirmed; reload to check them".into()
+                        "Playbit couldn’t confirm the folder changes. Reload to check them.".into(),
                     );
                 }
             }
@@ -394,6 +396,7 @@ pub(super) fn execute(
                 match response {
                     Reply::Developer(crate::engine::reply::DeveloperReply::Session(session)) => {
                         created(SessionRow {
+                            app: session.app,
                             reference: String::new(),
                             id: session.id.clone(),
                             resolved_build_id: session.resolved_build_id,
@@ -403,7 +406,12 @@ pub(super) fn execute(
                         session.id
                     }
                     Reply::Error { error } => return Err(error.into()),
-                    _ => return Err("Unexpected new-session reply".into()),
+                    _ => {
+                        return Err(
+                            "Playbit received an unexpected response while creating the session."
+                                .into(),
+                        );
+                    }
                 }
             }
             Target::Session(session) => session,
@@ -438,7 +446,7 @@ pub(super) fn execute(
                 Ok(Outcome::Opened(instance))
             }
             Reply::Error { error } => Err(error.into()),
-            _ => Err("The session is not ready to open".into()),
+            _ => Err("The session isn’t ready to open yet.".into()),
         }
     })();
     result.map_err(|error| Failure { message: error.to_string(), uncertain })
@@ -516,6 +524,7 @@ impl Shell {
     }
 
     pub(super) fn show_session_form(&mut self, form: Entity<Form>, cx: &mut Context<Self>) {
+        self.leave_whats_new(cx);
         let owner = cx.weak_entity();
         form.update(cx, |form, _| {
             if let Target::Session(session) = &form.target
@@ -620,7 +629,7 @@ impl Shell {
     ) {
         if !self.sessions.iter().any(|session| session.id == row.id) {
             if self.sessions.len() == 256 {
-                self.error = "Session list exceeds its 256-session display limit".into();
+                self.error = "Playbit can display up to 256 sessions.".into();
                 if let Some(form) = self.launch_forms.remove(&form) {
                     form.update(cx, |form, cx| form.finish_launch(Some(self.error.clone()), cx));
                 }
@@ -963,7 +972,7 @@ impl Form {
             Ok(credit) => credit,
             Err(_) => {
                 self.error =
-                    "A folder is already being checked. Try again when it finishes.".into();
+                    "Playbit is already checking a folder. Try again when it finishes.".into();
                 return;
             }
         };
@@ -972,7 +981,7 @@ impl Form {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Allow folder access".into()),
+            prompt: Some("Allow Folder Access".into()),
         });
         let existing = self.rows.iter().map(|row| (row.id, row.path.clone())).collect::<Vec<_>>();
         cx.spawn(async move |this, cx| {
@@ -985,7 +994,7 @@ impl Form {
                         .await
                 }
                 Ok(Ok(None)) => Ok(None),
-                _ => Err("Could not select a folder.".into()),
+                _ => Err("Playbit couldn’t select a folder.".into()),
             };
             let _ = this.update(cx, |this, cx| {
                 this.picker = false;
@@ -1131,7 +1140,7 @@ impl Form {
                             this.load(config, loaded.unavailable, cx);
                         } else {
                             this.error =
-                                "No saved GUI instances. Open a session to choose its folders."
+                                "There are no saved session windows. Open a session to choose its folders."
                                     .into();
                         }
                     }
@@ -1142,7 +1151,7 @@ impl Form {
                         if this.uncertain {
                             this.error.push_str(
                                 if matches!(this.target, Target::Configuration(_)) {
-                                    " Reload folders to check the saved state before editing again."
+                                    " Reload the folders to check what was saved before editing again."
                                 } else {
                                     " Check Sessions before opening again."
                                 },
@@ -1152,8 +1161,8 @@ impl Form {
                     Err(_) => {
                         this.busy = false;
                         this.uncertain = true;
-                        this.error = "The action could not be confirmed. \
-                            Reload folders or check Sessions before trying again."
+                        this.error = "Playbit couldn’t confirm the change. Reload the folders or check Sessions \
+                            before trying again."
                             .into();
                     }
                 }
@@ -1182,10 +1191,9 @@ impl Render for Form {
             .child(
                 self.text(
                     (0, 1),
-                    "Choose folders this session window can read on this Mac. \
-                     Each window has its own folder access. \
-                     Allow changes to let the app edit files. \
-                     The app may share folder contents with other people in the session."
+                    "Choose the folders this session window can read on your Mac. Each window has its \
+                     own permissions. Select Allow changes to let the app edit files. The app may \
+                     share folder contents with other people in the session."
                         .into(),
                     false,
                     false,
@@ -1199,7 +1207,7 @@ impl Render for Form {
         if matches!(self.target, Target::Folders { .. }) {
             let reload = self.button(
                 (0, 5),
-                "Reload folders",
+                "Reload Folders",
                 self.busy || self.picker,
                 |this, cx| this.reload(cx),
                 cx,
@@ -1212,21 +1220,21 @@ impl Render for Form {
             let label = format!("Instance {} of {} · {}", index + 1, count, config.instance.id);
             let previous = self.button(
                 (0, 3),
-                "Previous instance",
+                "Previous Instance",
                 self.busy || self.picker || index == 0,
                 move |this, cx| this.page(index - 1, cx),
                 cx,
             );
             let next = self.button(
                 (0, 4),
-                "Next instance",
+                "Next Instance",
                 self.busy || self.picker || index + 1 == count,
                 move |this, cx| this.page(index + 1, cx),
                 cx,
             );
             let reload = self.button(
                 (0, 5),
-                "Reload folders",
+                "Reload Folders",
                 self.busy || self.picker,
                 move |this, cx| this.page(index, cx),
                 cx,
@@ -1243,7 +1251,7 @@ impl Render for Form {
             })
             .collect::<Vec<_>>();
         for (id, path, label, write, unavailable) in rows {
-            label.update(cx, |editor, cx| editor.set_read_only(disabled, &theme(), cx));
+            label.update(cx, |editor, cx| editor.set_read_only(disabled, theme::light_theme(), cx));
             let access = self.access(id, write, disabled, cx);
             let path_label = path.display().to_string();
             let reveal = self.button(
@@ -1267,7 +1275,7 @@ impl Render for Form {
             );
             let repair = self.button(
                 (id, 3),
-                if unavailable.is_empty() { "Choose folder…" } else { "Repair…" },
+                if unavailable.is_empty() { "Choose Folder…" } else { "Repair…" },
                 disabled,
                 move |this, cx| this.pick(Some(id), cx),
                 cx,
@@ -1275,7 +1283,7 @@ impl Render for Form {
             let status_empty = unavailable.is_empty();
             let status = self
                 .text((id, 1), unavailable, false, false, cx)
-                .text_color(rgb(0xa32820))
+                .text_color(crate::desktop::theme::error_color(gpui::rgb(0xa32820)))
                 .text_size(ui(12.));
             body = body.child(
                 div()
@@ -1285,7 +1293,7 @@ impl Render for Form {
                     .min_w_0()
                     .gap_2()
                     .p_3()
-                    .bg(rgb(0xffffff))
+                    .bg(theme_color_or(ThemeColor::ControlBackground, gpui::rgb(0xffffff)))
                     .rounded_md()
                     .child(
                         div()
@@ -1311,12 +1319,12 @@ impl Render for Form {
         }
         let add = self.button(
             (0, 1),
-            "Add folder…",
+            "Add Folder…",
             disabled || self.rows.len() == MAX_MOUNTS,
             |this, cx| this.pick(None, cx),
             cx,
         );
-        let open = self.button((0, 2), "Save folders", disabled, |this, cx| this.open(cx), cx);
+        let open = self.button((0, 2), "Save Folders", disabled, |this, cx| this.open(cx), cx);
         let mut actions = div().flex().flex_wrap().items_center().gap_2().child(add).child(open);
         if self.busy {
             window.request_animation_frame();
@@ -1327,7 +1335,7 @@ impl Render for Form {
                 gpui::svg()
                     .path("progress-spinner")
                     .size(ui(16.))
-                    .text_color(rgb(0x000000))
+                    .text_color(theme_color_or(ThemeColor::Text, gpui::rgb(0x000000)))
                     .with_transformation(gpui::Transformation::rotate(gpui::Radians(angle))),
             );
             if let Some(progress) = self.progress.as_ref().filter(|progress| progress.visible) {
@@ -1340,7 +1348,8 @@ impl Render for Form {
         body = body.child(actions);
         if !self.error.is_empty() {
             body = body.child(
-                self.text((0, 2), self.error.clone(), false, true, cx).text_color(rgb(0xa32820)),
+                self.text((0, 2), self.error.clone(), false, true, cx)
+                    .text_color(crate::desktop::theme::error_color(gpui::rgb(0xa32820))),
             );
         }
         body
@@ -1589,6 +1598,7 @@ mod tests {
         let form = host.update(cx, |host, cx| {
             host.sessions = (0..=u8::MAX)
                 .map(|index| SessionRow {
+                    app: test_support::app_identity(),
                     reference: String::new(),
                     id: crate::identifier::encode(&[index; 32]),
                     resolved_build_id: crate::identifier::encode(&[1; 32]),
@@ -1608,6 +1618,7 @@ mod tests {
             host.session_created(
                 queued.form,
                 SessionRow {
+                    app: test_support::app_identity(),
                     reference: String::new(),
                     id: crate::identifier::encode(&[2, 3].repeat(16)),
                     resolved_build_id: crate::identifier::encode(&[1; 32]),
@@ -1636,7 +1647,7 @@ mod tests {
             assert!(!form.read(cx).busy);
             assert!(!form.read(cx).opened);
             assert!(form.read(cx).uncertain);
-            assert!(form.read(cx).error.contains("display limit"));
+            assert!(form.read(cx).error.contains("up to 256 sessions"));
         });
     }
 
@@ -1652,6 +1663,7 @@ mod tests {
             form.update(cx, |form, cx| form.open(cx));
             let Message::Launch(queued) = requests.try_recv().unwrap() else { panic!("launch") };
             let row = SessionRow {
+                app: test_support::app_identity(),
                 reference: String::new(),
                 id: "ab".repeat(32),
                 resolved_build_id: "cd".repeat(32),
@@ -1713,6 +1725,7 @@ mod tests {
         form.update(cx, |form, cx| form.open(cx));
         let Message::Launch(queued) = requests.try_recv().unwrap() else { panic!("launch") };
         let row = SessionRow {
+            app: test_support::app_identity(),
             reference: String::new(),
             id: "ab".repeat(32),
             resolved_build_id: "cd".repeat(32),
@@ -2014,6 +2027,7 @@ mod tests {
         let session = crate::identifier::encode(&[4; 32]);
         host.update(cx, |host, _| {
             host.sessions.push(SessionRow {
+                app: test_support::app_identity(),
                 reference: String::new(),
                 id: session.clone(),
                 resolved_build_id: crate::identifier::encode(&[5; 32]),
@@ -2097,7 +2111,7 @@ mod tests {
                     window
                         .accessibility_nodes_for_test()
                         .any(|(_, node)| node.role() == gpui::accesskit::Role::ComboBox
-                            && node.label() == Some("Read + Write"))
+                            && node.label() == Some("Read and Write"))
                 );
                 let changed = window
                     .accessibility_nodes_for_test()
@@ -2191,7 +2205,7 @@ mod tests {
                             };
                             let cancel = button("Cancel");
                             let start = button("Start Session");
-                            let add = button("Add folder…");
+                            let add = button("Add Folder…");
                             assert!((cancel.y0 - start.y0).abs() <= 1.);
                             assert!(cancel.x1 + f64::from(8. * scale) - 1. <= start.x0);
                             assert!(add.y1 <= start.y0, "overlap at {width}, {scale}, {folders}");
@@ -2272,12 +2286,12 @@ mod tests {
                     |node| node.role() == Role::Heading && node.label() == Some("Open Session")
                 ));
                 assert!(nodes.iter().any(|node| node.value() == Some("/tmp/Café")));
-                assert!(nodes.iter().any(|node| node.label() == Some("Remove folder")));
+                assert!(nodes.iter().any(|node| node.label() == Some("Remove Folder")));
                 assert!(
                     nodes
                         .iter()
                         .any(|node| node.role() == Role::ComboBox
-                            && node.label() == Some("Read only"))
+                            && node.label() == Some("Read Only"))
                 );
                 assert!(
                     nodes.iter().any(|node| node.value() == Some("Choose unique folder labels.")

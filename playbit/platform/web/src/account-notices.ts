@@ -19,7 +19,7 @@ export class AccountNotices {
             existing.dirty = true; this.deliver(port, existing);
             return;
         }
-        if (this.observers.size >= 32) throw Error('Too many open account observers; close another Playbit tab');
+        if (this.observers.size >= 32) throw Error('Close another Playbit tab. Too many tabs are monitoring this account.');
         const observer: AccountObserver = { account, ticket: 0, busy: false, dirty: true };
         this.observers.set(port, observer);
         this.deliver(port, observer);
@@ -44,7 +44,7 @@ export class AccountNotices {
         // Retire rather than wrap a ticket and accept a stale acknowledgment.
         if (observer.ticket === Number.MAX_SAFE_INTEGER) {
             this.detach(port);
-            throw Error('Account observer ticket exhausted; reopen this tab');
+            throw Error('Reopen this tab. The account observer has run out of tickets.');
         }
         observer.busy = true; observer.dirty = false; observer.ticket++;
         try { port.postMessage({ event: 'account', account: observer.account, ticket: observer.ticket }); }
